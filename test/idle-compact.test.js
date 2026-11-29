@@ -125,3 +125,17 @@ test("the gap is measured from the newest turn/end, not the oldest", async () =>
   ];
   assert.equal(engine.shouldSweepOnIdle(session, undefined), false, "an old gap followed by recent use is recent use");
 });
+
+test("a checkpoint written after the last turn/end already covers the gap", () => {
+  const engine = engineWith();
+  const session = sessionEnded(2 * DAY_MS);
+  session.log = [
+    ...session.log,
+    {
+      type: "user/message",
+      time: Date.now() - 90 * 60_000,
+      data: { message: { source: { kind: "compact-checkpoint", compactionId: "c-1" }, content: [] } }
+    }
+  ];
+  assert.equal(engine.shouldSweepOnIdle(session, undefined), false, "a nightly sweep that already ran must not be paid for twice");
+});

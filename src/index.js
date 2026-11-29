@@ -1314,6 +1314,11 @@ export class LcmCompactionEngine extends CompactionEngine {
     let lastTurnEnd = null;
     for (let index = events.length - 1; index >= 0; index -= 1) {
       const event = events[index];
+      // A checkpoint written after the newest turn/end means this idle window
+      // has already been compacted — by an earlier step, or by a nightly sweep
+      // that ran while the session was closed. Sweeping again would pay for a
+      // prompt that no longer holds anything the last pass left behind.
+      if (isCheckpointSource(event?.data?.message?.source) === true) return false;
       if (event?.type === "turn/end" && typeof event.time === "number") {
         lastTurnEnd = event.time;
         break;
