@@ -179,6 +179,16 @@ const DEFAULT_FULL_SWEEP_MAX_SECONDS = 120;
  * `0` disables the gate.
  */
 const DEFAULT_IDLE_COMPACT_SECONDS = 86_400;
+
+/**
+ * The nightly half of the idle gate: off by default, because it spends tokens
+ * while nobody is watching and a switch that silently starts doing that is a
+ * switch nobody asked for. The panel's `nightlySweep` toggle turns it on.
+ */
+const DEFAULT_NIGHTLY_SWEEP = false;
+const DEFAULT_NIGHTLY_HOUR = 3;
+const DEFAULT_NIGHTLY_MAX_SESSIONS = 3;
+const DEFAULT_NIGHTLY_MAX_AGE_DAYS = 7;
 /**
  * When the sweep stops STARTING leaves, leaving room to finish the one running.
  *
@@ -388,6 +398,10 @@ const LCM_KEYS = [
   "leafEstimateFloorSeconds",
   "stallCooldownMs",
   "idleCompactSeconds",
+  "nightlySweep",
+  "nightlyHour",
+  "nightlyMaxSessions",
+  "nightlyMaxAgeDays",
   "anchorPointers",
   "emptySummaryRetries",
   "backgroundLeafPrep",
@@ -511,6 +525,10 @@ export function resolveConfig(config = {}) {
     leafEstimateFloorSeconds: config.leafEstimateFloorSeconds ?? DEFAULT_LEAF_ESTIMATE_FLOOR_SECONDS,
     stallCooldownMs: config.stallCooldownMs ?? DEFAULT_STALL_COOLDOWN_MS,
     idleCompactSeconds: config.idleCompactSeconds ?? DEFAULT_IDLE_COMPACT_SECONDS,
+    nightlySweep: config.nightlySweep ?? DEFAULT_NIGHTLY_SWEEP,
+    nightlyHour: config.nightlyHour ?? DEFAULT_NIGHTLY_HOUR,
+    nightlyMaxSessions: config.nightlyMaxSessions ?? DEFAULT_NIGHTLY_MAX_SESSIONS,
+    nightlyMaxAgeDays: config.nightlyMaxAgeDays ?? DEFAULT_NIGHTLY_MAX_AGE_DAYS,
     anchorPointers: config.anchorPointers ?? DEFAULT_ANCHOR_POINTERS,
     emptySummaryRetries: config.emptySummaryRetries ?? DEFAULT_EMPTY_SUMMARY_RETRIES,
     backgroundLeafPrep: config.backgroundLeafPrep ?? DEFAULT_BACKGROUND_LEAF_PREP,
@@ -718,6 +736,10 @@ function validatePolicy(config, name) {
   // 0 is a legal value here and means "never sweep on idle" - the same shape as
   // `fullSweepSoftSeconds`, so the schema and this check both accept it.
   if (config.idleCompactSeconds !== undefined) assertNonNegativeInteger(`${name}.idleCompactSeconds`, config.idleCompactSeconds);
+  if (config.nightlySweep !== undefined && typeof config.nightlySweep !== "boolean") throw new Error(`${name}.nightlySweep must be a boolean`);
+  if (config.nightlyHour !== undefined) assertNightlyHour(`${name}.nightlyHour`, config.nightlyHour);
+  if (config.nightlyMaxSessions !== undefined) assertPositiveInteger(`${name}.nightlyMaxSessions`, config.nightlyMaxSessions);
+  if (config.nightlyMaxAgeDays !== undefined) assertPositiveInteger(`${name}.nightlyMaxAgeDays`, config.nightlyMaxAgeDays);
   if (config.summaryRatio !== undefined) assertRatio(`${name}.summaryRatio`, config.summaryRatio);
   if (config.anchorPointers !== undefined && typeof config.anchorPointers !== "boolean") throw new Error(`${name}.anchorPointers must be a boolean`);
   if (config.emptySummaryRetries !== undefined) assertNonNegativeInteger(`${name}.emptySummaryRetries`, config.emptySummaryRetries);
@@ -807,6 +829,17 @@ function assertPositiveInteger(name, value) {
 function assertCondensationFanin(name, value) {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 2) {
     throw new Error(`${name} (${String(value)}) must be an integer >= 2: below 2 the condensation branch and its skip over existing checkpoints are both off, so every compaction re-summarises its own last summary and the surface holds one checkpoint at a growing depth`);
+  }
+}
+
+/**
+ * A local hour of day. 0 and 23 are both legal, so this is a range, not a
+ * positivity check; a float or a string would produce an invalid Date and a
+ * timer that never fires.
+ */
+function assertNightlyHour(name, value) {
+  if (!Number.isInteger(value) || value < 0 || value > 23) {
+    throw new Error(`${name} must be an integer hour between 0 and 23`);
   }
 }
 

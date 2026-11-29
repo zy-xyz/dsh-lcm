@@ -33,6 +33,8 @@ import { appendRollup, buildRollupInstruction, buildRollupRecord, isChronology, 
 import { assertNoActiveCompaction, compactSurfaceRegion, prepareCompaction, selectCompactableRange, validateSurfaceRegion } from "./region.js";
 import { SUMMARY_SKELETON, summarizeLeaf } from "./summarize.js";
 import { HOT_KEYS, hotKeysFor, overlayFor, registerLiveConsumer } from "./live.js";
+import { sessionFiles } from "./insight.js";
+import { nightlyDelayMs, nightlyOptions, selectIdleSessions } from "./nightly.js";
 
 export { TargetPressureConfigError, resolveCompactSpec, resolveConfig, resolveTargetPolicy };
 
@@ -418,6 +420,10 @@ export class LcmCompactionEngine extends CompactionEngine {
     leafEstimateFloorSeconds: fullSweepMaxPassesSchema,
     stallCooldownMs: maxTokensSchema,
     idleCompactSeconds: compactionRetriesSchema,
+    nightlySweep: z.boolean(),
+    nightlyHour: z.number().step(1).min(0).max(23),
+    nightlyMaxSessions: fullSweepMaxPassesSchema,
+    nightlyMaxAgeDays: fullSweepMaxPassesSchema,
     summarizationProvider: summarizationProviderSchema,
     summarizationModel: summarizationModelSchema,
     compactionRetries: compactionRetriesSchema,
@@ -515,6 +521,10 @@ export class LcmCompactionEngine extends CompactionEngine {
     this.stallBySession = new Map();
     /** session id → the `turn/end` instant whose idle gap was already swept. */
     this.idleSweptAt = new Map();
+    /** Armed nightly timer; always scheduled so the panel toggle needs no restart. */
+    this.nightlyTimer = null;
+    this.nightlyRunning = false;
+    this.armNightlySweep();
     this._syncAuto();
     // The panel reaches this row through the live registry: the engine row and the
     // tool row are separate Cordis rows, so a key on one of them has no other way
@@ -1291,6 +1301,76 @@ export class LcmCompactionEngine extends CompactionEngine {
 /* v8 ignore next -- closed-union exhaustiveness guard */
       default: assertNever(trigger, "compaction trigger");
     }
+  }
+  /**
+   * (Re)arm the nightly timer.
+   *
+   * A timer beside a mutable config has one failure mode worth designing out:
+   * its delay is computed from `nightlyHour` at arm time, so a panel edit to
+   * that key would otherwise land only after a restart. The timer counts down to
+   * the hour it read when it armed and re-arms from the current config after
+   * every fire, so a changed hour takes effect within one day.
+   */
+  armNightlySweep() {
+    if (typeof setTimeout !== "function") return;
+    if (this.nightlyTimer !== null) clearTimeout(this.nightlyTimer);
+    const timer = setTimeout(() => {
+      this.nightlyTimer = null;
+      void this.runNightlySweep()
+        .catch((error) => engineDebug(this.config, `nightly sweep failed: ${describeError(error)}`))
+        .finally(() => this.armNightlySweep());
+    }, nightlyDelayMs(Date.now(), this.config.nightlyHour));
+    // A background chore must never be the reason this process stays alive.
+    if (typeof timer.unref === "function") timer.unref();
+    this.nightlyTimer = timer;
+  }
+  /**
+   * Compact the sessions that went quiet inside the idle window.
+   *
+   * Each one is resumed through `agents.resume`, compacted with the same manual
+   * sweep `/compact` runs, and disposed immediately: the session store must not
+   * keep a session open that nobody has on screen. A session with a live agent
+   * is skipped — it is in use, and resuming it would race the conversation.
+   *
+   * Every failure is contained per session: one unreadable log must not cancel
+   * the rest of the pass.
+   *
+   * @returns the per-session outcome, or null when the pass did not run.
+   */
+  async runNightlySweep() {
+    if (!this.config.nightlySweep) return null;
+    if (this.nightlyRunning) return null;
+    const agents = this.ctx.get("agents");
+    if (agents === undefined || typeof agents.resume !== "function") {
+      engineDebug(this.config, "nightly sweep skipped: no agents service to resume sessions with");
+      return null;
+    }
+    const picked = selectIdleSessions(sessionFiles(), nightlyOptions(this.config, Date.now()));
+    if (picked.length === 0) {
+      engineDebug(this.config, "nightly sweep: no session inside the idle window");
+      return null;
+    }
+    this.nightlyRunning = true;
+    const swept = [];
+    try {
+      for (const entry of picked) {
+        if (typeof agents.get === "function" && agents.get(entry.id) !== undefined) continue;
+        let handle = null;
+        try {
+          handle = await agents.resume({ resumeSessionId: entry.id });
+          const result = await this.compactNow(handle.agent, new AbortController().signal, undefined);
+          swept.push({ id: entry.id, compacted: result !== null });
+          engineDebug(this.config, `nightly sweep ${entry.id}: ${result === null ? "nothing worth compacting" : "compacted"}`);
+        } catch (error) {
+          engineDebug(this.config, `nightly sweep ${entry.id} failed: ${describeError(error)}`);
+        } finally {
+          if (handle !== null) await handle.dispose().catch(() => undefined);
+        }
+      }
+    } finally {
+      this.nightlyRunning = false;
+    }
+    return swept;
   }
   /**
    * Whether this request is the first one after an idle gap long enough to

@@ -118,6 +118,46 @@ export const HOT_KEYS = Object.freeze([
     desc: "一次 sweep 最多释放多少个叶。默认 12，按每叶 24000 token 算是 28.8 万 token，足够把一次越界拉回阈值内。这是花费上限，不是必须用完的额度。"
   },
   {
+    key: "idleCompactSeconds",
+    surface: "compaction",
+    type: "integer",
+    min: 0,
+    label: "闲置多久后开场先压一次（秒）",
+    desc: "会话静置超过这个秒数，下次发请求前先压一遍再发。默认 86400（一天），设 0 关闭。依据是 DeepSeek 前缀缓存分钟级就过期：隔一天后首个请求本来就要冷发整段前缀，改写它此刻不额外损失缓存。代价是这次请求要多等最多 fullSweepMaxSeconds 秒。"
+  },
+  {
+    key: "nightlySweep",
+    surface: "compaction",
+    type: "boolean",
+    label: "每晚定时压闲置会话",
+    desc: "打开后每晚在下面那个钟点，把落在「闲置窗口」内的会话逐个挂起、压缩、释放，白天打开时零等待。关闭时只有上面那条按需闸门生效。默认关闭：它会在没人看着的时候花 token。已经被夜间压过的会话，打开时不会重复压。"
+  },
+  {
+    key: "nightlyHour",
+    surface: "compaction",
+    type: "integer",
+    min: 0,
+    max: 23,
+    label: "夜间任务钟点（0-23）",
+    desc: "本地时间几点跑。默认 3，即凌晨三点。改完在一天内生效，不用重启：定时器每次触发后按当前值重新排下一次。"
+  },
+  {
+    key: "nightlyMaxSessions",
+    surface: "compaction",
+    type: "integer",
+    min: 1,
+    label: "每晚最多压几个会话",
+    desc: "一夜的花费上限。默认 3。窗口内按最近活动排序，新的优先——最可能被重新打开的会话先压缩。超出的留给第二天，或者留给打开时的按需闸门。"
+  },
+  {
+    key: "nightlyMaxAgeDays",
+    surface: "compaction",
+    type: "integer",
+    min: 1,
+    label: "超过几天就不管（天）",
+    desc: "闲置超过这么多天的会话不再进入夜间任务：它已经废弃，压它等于给不读的日志付一次摘要费。默认 7 天。已废弃的会话只有在被重新打开时才走按需闸门。"
+  },
+  {
     key: "fullSweepMaxSeconds",
     surface: "compaction",
     type: "integer",

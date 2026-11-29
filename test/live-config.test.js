@@ -261,7 +261,7 @@ test("every field carries a Chinese name and an explanation", async () => {
   // and a label without a sentence about what the value does leaves the reader
   // guessing at 39 compaction knobs.
   const keys = live.describeKeys();
-  assert.equal(keys.length, 56, "the whole surface is exposed");
+  assert.equal(keys.length, 61, "the whole surface is exposed");
   for (const entry of keys) {
     assert.equal(typeof entry.label, "string", entry.key + " has a label");
     assert.notEqual(entry.label, entry.key, entry.key + " must have a human name, not the raw key");
