@@ -181,6 +181,14 @@ const DEFAULT_FULL_SWEEP_MAX_SECONDS = 120;
 const DEFAULT_IDLE_COMPACT_SECONDS = 86_400;
 
 /**
+ * The switch that owns the on-demand idle sweep. On by default: it costs
+ * nothing until a session actually sits idle for a day, and at that point the
+ * prefix is cold anyway — refusing to sweep only makes the returning request
+ * slower. The panel exposes it so it can be turned off without a restart.
+ */
+const DEFAULT_IDLE_COMPACT = true;
+
+/**
  * The nightly half of the idle gate: off by default, because it spends tokens
  * while nobody is watching and a switch that silently starts doing that is a
  * switch nobody asked for. The panel's `nightlySweep` toggle turns it on.
@@ -397,6 +405,7 @@ const LCM_KEYS = [
   "fullSweepReserveSeconds",
   "leafEstimateFloorSeconds",
   "stallCooldownMs",
+  "idleCompact",
   "idleCompactSeconds",
   "nightlySweep",
   "nightlyHour",
@@ -524,6 +533,7 @@ export function resolveConfig(config = {}) {
     fullSweepReserveSeconds: config.fullSweepReserveSeconds ?? DEFAULT_FULL_SWEEP_RESERVE_SECONDS,
     leafEstimateFloorSeconds: config.leafEstimateFloorSeconds ?? DEFAULT_LEAF_ESTIMATE_FLOOR_SECONDS,
     stallCooldownMs: config.stallCooldownMs ?? DEFAULT_STALL_COOLDOWN_MS,
+    idleCompact: config.idleCompact ?? DEFAULT_IDLE_COMPACT,
     idleCompactSeconds: config.idleCompactSeconds ?? DEFAULT_IDLE_COMPACT_SECONDS,
     nightlySweep: config.nightlySweep ?? DEFAULT_NIGHTLY_SWEEP,
     nightlyHour: config.nightlyHour ?? DEFAULT_NIGHTLY_HOUR,
@@ -736,6 +746,7 @@ function validatePolicy(config, name) {
   // 0 is a legal value here and means "never sweep on idle" - the same shape as
   // `fullSweepSoftSeconds`, so the schema and this check both accept it.
   if (config.idleCompactSeconds !== undefined) assertNonNegativeInteger(`${name}.idleCompactSeconds`, config.idleCompactSeconds);
+  if (config.idleCompact !== undefined && typeof config.idleCompact !== "boolean") throw new Error(`${name}.idleCompact must be a boolean`);
   if (config.nightlySweep !== undefined && typeof config.nightlySweep !== "boolean") throw new Error(`${name}.nightlySweep must be a boolean`);
   if (config.nightlyHour !== undefined) assertNightlyHour(`${name}.nightlyHour`, config.nightlyHour);
   if (config.nightlyMaxSessions !== undefined) assertPositiveInteger(`${name}.nightlyMaxSessions`, config.nightlyMaxSessions);

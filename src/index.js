@@ -419,6 +419,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     fullSweepReserveSeconds: fullSweepMaxPassesSchema,
     leafEstimateFloorSeconds: fullSweepMaxPassesSchema,
     stallCooldownMs: maxTokensSchema,
+    idleCompact: z.boolean(),
     idleCompactSeconds: compactionRetriesSchema,
     nightlySweep: z.boolean(),
     nightlyHour: z.number().step(1).min(0).max(23),
@@ -1387,6 +1388,7 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @returns true when the caller should sweep before this request.
    */
   shouldSweepOnIdle(session, signal) {
+    if (this.config.idleCompact !== true) return false;
     const thresholdMs = this.config.idleCompactSeconds * 1000;
     if (thresholdMs <= 0) return false;
     if (signal?.aborted === true) return false;

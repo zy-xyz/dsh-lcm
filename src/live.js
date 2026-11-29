@@ -118,6 +118,13 @@ export const HOT_KEYS = Object.freeze([
     desc: "一次 sweep 最多释放多少个叶。默认 12，按每叶 24000 token 算是 28.8 万 token，足够把一次越界拉回阈值内。这是花费上限，不是必须用完的额度。"
   },
   {
+    key: "idleCompact",
+    surface: "compaction",
+    type: "boolean",
+    label: "闲置后先压一次",
+    desc: "打开后，会话静置超过下面那个阈值，下次发请求前先压一遍再发。默认打开：它只在真的闲置一天后才花钱，而那时前缀缓存早就过期，不压只会让这次请求更慢。关掉则只按 token 阈值压缩，和旧行为一致。"
+  },
+  {
     key: "idleCompactSeconds",
     surface: "compaction",
     type: "integer",

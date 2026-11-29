@@ -80,6 +80,17 @@ test("a fresh turn/end is not an idle gap", async () => {
   assert.equal(seen[0]?.force, undefined, "a minute is not a cold cache");
 });
 
+test("idleCompact: false is the switch, and it wins over any gap", async () => {
+  const engine = engineWith({ idleCompact: false });
+  const seen = [];
+  engine.compactPressure = (agent, header, signal, requireBelowThreshold, options) => {
+    seen.push(options);
+    return null;
+  };
+  await engine.compactIfNeeded({ session: sessionEnded(30 * DAY_MS) }, "pressure", new AbortController().signal);
+  assert.equal(seen[0]?.force, undefined, "the sidebar switch must be able to turn the gate off");
+});
+
 test("idleCompactSeconds: 0 disables the gate", async () => {
   const engine = engineWith({ idleCompactSeconds: 0 });
   const seen = [];
