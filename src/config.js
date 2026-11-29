@@ -166,6 +166,19 @@ const DEFAULT_FULL_SWEEP_MAX_PASSES = 12;
  * to be, and a target with an unreachable clock never reported done.
  */
 const DEFAULT_FULL_SWEEP_MAX_SECONDS = 120;
+
+/**
+ * Idle gap after which the next request sweeps the backlog before it is sent.
+ *
+ * One day, chosen against the one cache fact this engine can act on: the
+ * DeepSeek prefix cache for a session expires in minutes, so a session that has
+ * been silent for a day re-sends its whole prefix cold no matter what. That
+ * makes the first request after a long gap the one moment where replacing the
+ * prefix costs nothing it would otherwise have kept.
+ *
+ * `0` disables the gate.
+ */
+const DEFAULT_IDLE_COMPACT_SECONDS = 86_400;
 /**
  * When the sweep stops STARTING leaves, leaving room to finish the one running.
  *
@@ -374,6 +387,7 @@ const LCM_KEYS = [
   "fullSweepReserveSeconds",
   "leafEstimateFloorSeconds",
   "stallCooldownMs",
+  "idleCompactSeconds",
   "anchorPointers",
   "emptySummaryRetries",
   "backgroundLeafPrep",
@@ -496,6 +510,7 @@ export function resolveConfig(config = {}) {
     fullSweepReserveSeconds: config.fullSweepReserveSeconds ?? DEFAULT_FULL_SWEEP_RESERVE_SECONDS,
     leafEstimateFloorSeconds: config.leafEstimateFloorSeconds ?? DEFAULT_LEAF_ESTIMATE_FLOOR_SECONDS,
     stallCooldownMs: config.stallCooldownMs ?? DEFAULT_STALL_COOLDOWN_MS,
+    idleCompactSeconds: config.idleCompactSeconds ?? DEFAULT_IDLE_COMPACT_SECONDS,
     anchorPointers: config.anchorPointers ?? DEFAULT_ANCHOR_POINTERS,
     emptySummaryRetries: config.emptySummaryRetries ?? DEFAULT_EMPTY_SUMMARY_RETRIES,
     backgroundLeafPrep: config.backgroundLeafPrep ?? DEFAULT_BACKGROUND_LEAF_PREP,
@@ -700,6 +715,9 @@ function validatePolicy(config, name) {
   // silently disabled by a value the composition schema already refuses
   // (`min(1).step(1)`). Same rule as its peers: a positive integer.
   if (config.stallCooldownMs !== undefined) assertPositiveInteger(`${name}.stallCooldownMs`, config.stallCooldownMs);
+  // 0 is a legal value here and means "never sweep on idle" - the same shape as
+  // `fullSweepSoftSeconds`, so the schema and this check both accept it.
+  if (config.idleCompactSeconds !== undefined) assertNonNegativeInteger(`${name}.idleCompactSeconds`, config.idleCompactSeconds);
   if (config.summaryRatio !== undefined) assertRatio(`${name}.summaryRatio`, config.summaryRatio);
   if (config.anchorPointers !== undefined && typeof config.anchorPointers !== "boolean") throw new Error(`${name}.anchorPointers must be a boolean`);
   if (config.emptySummaryRetries !== undefined) assertNonNegativeInteger(`${name}.emptySummaryRetries`, config.emptySummaryRetries);

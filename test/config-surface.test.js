@@ -266,6 +266,7 @@ const KEY_SAMPLES = {
   assertionDir: { config: { assertionDir: ".a" }, bad: { assertionDir: 7 } },
   leafEstimateFloorSeconds: { config: { leafEstimateFloorSeconds: 15 }, bad: { leafEstimateFloorSeconds: 1.5 } },
   stallCooldownMs: { config: { stallCooldownMs: 60000 }, bad: { stallCooldownMs: 0 } },
+  idleCompactSeconds: { config: { idleCompactSeconds: 3600 }, bad: { idleCompactSeconds: -1 } },
   anchorPointers: { config: { anchorPointers: false }, bad: { anchorPointers: "no" } },
   emptySummaryRetries: { config: { emptySummaryRetries: 2 }, bad: { emptySummaryRetries: 1.5 } },
   debug: { config: { debug: true }, bad: { debug: "yes" } },

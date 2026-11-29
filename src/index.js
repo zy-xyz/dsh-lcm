@@ -417,6 +417,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     fullSweepReserveSeconds: fullSweepMaxPassesSchema,
     leafEstimateFloorSeconds: fullSweepMaxPassesSchema,
     stallCooldownMs: maxTokensSchema,
+    idleCompactSeconds: compactionRetriesSchema,
     summarizationProvider: summarizationProviderSchema,
     summarizationModel: summarizationModelSchema,
     compactionRetries: compactionRetriesSchema,
@@ -512,6 +513,8 @@ export class LcmCompactionEngine extends CompactionEngine {
     // Per-session stall hold: { tokens, until }. See compactPressure for why a hold
     // exists at all rather than re-deciding every step.
     this.stallBySession = new Map();
+    /** session id → the `turn/end` instant whose idle gap was already swept. */
+    this.idleSweptAt = new Map();
     this._syncAuto();
     // The panel reaches this row through the live registry: the engine row and the
     // tool row are separate Cordis rows, so a key on one of them has no other way
@@ -1233,7 +1236,22 @@ export class LcmCompactionEngine extends CompactionEngine {
     if (target === undefined) return null;
     switch (trigger) {
       // The durable envelope IS the proposed envelope for a step boundary.
-      case "pressure": return this.compactPressure(agent, agent.session.requestHeader(), signal, false);
+      case "pressure": {
+        // A session returning after a long silence re-sends its whole prefix to
+        // a cache that has already expired, so the first request of the
+        // returning turn is the one moment where replacing that prefix is free.
+        // This is the engine's only cache-shaped decision, and the only event it
+        // can take it on: the gap since the last `turn/end`.
+        //
+        // lcm-x has no equivalent - its clocks are duration budgets inside a
+        // pass (`compaction.py:66`, `engine.py:2127`), and the one key that
+        // once promised cache-friendliness was removed in v0.30.0 and is now
+        // ignored with a warning (`engine.py:762-766`).
+        if (this.shouldSweepOnIdle(agent.session, signal)) {
+          return this.compactPressure(agent, agent.session.requestHeader(), signal, false, { force: true });
+        }
+        return this.compactPressure(agent, agent.session.requestHeader(), signal, false);
+      }
           case "context-overflow": {
       const meter = this.ctx.tokenMeter;
       const prune = this.ctx.get("toolResultPruner");
@@ -1275,6 +1293,41 @@ export class LcmCompactionEngine extends CompactionEngine {
     }
   }
   /**
+   * Whether this request is the first one after an idle gap long enough to
+   * justify a sweep, and record the decision so the gap is decided once.
+   *
+   * The gap is measured from the newest `turn/end` in the log: that is the
+   * instant the session stopped being used, and it does not move while the
+   * returning turn runs. Without the record, every step of the returning turn
+   * would re-take the decision, and a sweep that found nothing worth compacting
+   * would re-run the whole evaluation on each step.
+   *
+   * @param session - session whose log carries the turn boundaries.
+   * @param signal - live turn signal; an aborted turn never starts a sweep.
+   * @returns true when the caller should sweep before this request.
+   */
+  shouldSweepOnIdle(session, signal) {
+    const thresholdMs = this.config.idleCompactSeconds * 1000;
+    if (thresholdMs <= 0) return false;
+    if (signal?.aborted === true) return false;
+    const events = sessionEvents(session);
+    let lastTurnEnd = null;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (event?.type === "turn/end" && typeof event.time === "number") {
+        lastTurnEnd = event.time;
+        break;
+      }
+    }
+    if (lastTurnEnd === null) return false;
+    const gapMs = Date.now() - lastTurnEnd;
+    if (gapMs < thresholdMs) return false;
+    if (this.idleSweptAt.get(session.id) === lastTurnEnd) return false;
+    this.idleSweptAt.set(session.id, lastTurnEnd);
+    engineDebug(this.config, `idle sweep: gap=${Math.round(gapMs / 1000)}s >= ${this.config.idleCompactSeconds}s`);
+    return true;
+  }
+  /**
    * Compact one PROPOSED request envelope down below its own pressure threshold.
    *
    * The envelope is a parameter because a model switch has to be priced on the
@@ -1290,7 +1343,7 @@ export class LcmCompactionEngine extends CompactionEngine {
    *   ERROR rather than a quiet `null`: a refused model switch must report why.
    * @returns the last compaction result, or `null` when nothing was needed.
    */
-  async compactPressure(agent, header, signal, requireBelowThreshold) {
+  async compactPressure(agent, header, signal, requireBelowThreshold, { force = false } = {}) {
     const target = header?.config;
     if (target === undefined || target.provider.length === 0 || target.model.length === 0) return null;
     const policy = resolveTargetPolicy(this.config, target);
@@ -1317,12 +1370,12 @@ export class LcmCompactionEngine extends CompactionEngine {
       this.config,
       `pressure: measured=${measurement.totalTokens} threshold=${spec.thresholdTokens} window=${context.contextWindow} retain=${spec.retainTokens} required=${String(requireBelowThreshold)}`
     );
-    if (measurement.totalTokens < spec.thresholdTokens) return null;
+    if (!force && measurement.totalTokens < spec.thresholdTokens) return null;
     if (prune !== undefined) {
       prune.pruneSession(agent.session);
       measurement = meter.measure(agent.session);
     }
-    if (measurement.totalTokens < spec.thresholdTokens) {
+    if (!force && measurement.totalTokens < spec.thresholdTokens) {
       // Below the gate: whatever stalled is irrelevant now, and the next crossing
       // must be evaluated fresh.
       this.stallBySession.delete(agent.session.id);
@@ -1339,7 +1392,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     // session growing by another leaf's worth (new material to compact), or the
     // deadline expiring.
     const stall = this.stallBySession.get(agent.session.id);
-    if (stall !== undefined && !requireBelowThreshold) {
+    if (stall !== undefined && !requireBelowThreshold && !force) {
       const grew = measurement.totalTokens >= stall.tokens + this.config.leafSpanTokens;
       if (!grew && Date.now() < stall.until) return null;
       this.stallBySession.delete(agent.session.id);
@@ -1361,7 +1414,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     // A manual request keeps the retry budget: `requireBelowThreshold` is a model
     // switch that must report why it cannot admit the new model, and "the sweep
     // stopped after its pass budget" is not that answer.
-    const sweep = this.config.thresholdFullSweep && !requireBelowThreshold;
+    const sweep = (this.config.thresholdFullSweep || force) && !requireBelowThreshold;
     const passBudget = sweep ? this.config.fullSweepMaxPasses : spec.compactionRetries + 1;
     // Passes are not a spend guard on their own when a pass is slow: twelve
     // 30-second leaves is six minutes inside one step, and the session is blocked
