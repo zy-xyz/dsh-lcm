@@ -358,6 +358,22 @@ export async function summarizeLeaf(ctx, config, prepared, agent, budgetTokens, 
     ]
   });
   const messages = [...regionMessages, instruction];
+  // A backend that answers a summarisation request with a TOOL CALL produces no
+  // text: measured live (2026-11-30, seqs 84243-87069) as
+  // `summarize empty-response attempt=1..3 finish=tool-calls blocks=reasoning,tool-call`
+  // at full price, after which the pass fell to the deterministic rung. Raising the
+  // ceiling cannot rescue this — the model is not short of room, it is answering the
+  // wrong question — and stripping the tools is not an option either: the replayed
+  // prefix contains tool calls and results, so the declaration set has to stay for
+  // pairing. What the retry can do is say so once, in its own turn.
+  const toolCallNudge = createUserMessage({
+    content: [
+      {
+        type: "text",
+        text: "Do not call any tool. Reply with the summary text only."
+      }
+    ]
+  });
 
   // A ceiling, and why it is twice the target.
   //
@@ -416,11 +432,11 @@ export async function summarizeLeaf(ctx, config, prepared, agent, budgetTokens, 
    * @returns the completion cap for that attempt.
    */
   const ceilingFor = (attempt) => Math.min(ceiling * 2 ** (attempt - 1), ESCALATED_CEILING_MAX);
-  const optionsFor = (attempt) => ({
+  const optionsFor = (attempt, nudge) => ({
     provider: target.provider,
     model: target.model,
     maxTokens: ceilingFor(attempt),
-    messages,
+    messages: nudge ? [...messages, toolCallNudge] : messages,
     ...(typeof session.toolHistory === "function" ? { toolHistory: session.toolHistory() } : {}),
     ...(header?.tools === undefined ? {} : { tools: [...header.tools] }),
     sessionId: session.id,
@@ -453,10 +469,11 @@ export async function summarizeLeaf(ctx, config, prepared, agent, budgetTokens, 
   let usage;
   let finishKind;
   let sentCeiling = ceiling;
+  let nudge = false;
   for (;;) {
     attempts += 1;
     signal?.throwIfAborted();
-    const options = optionsFor(attempts);
+    const options = optionsFor(attempts, nudge);
     sentCeiling = options.maxTokens;
     const assembler = new BlockAssembler();
     for await (const chunk of ctx.llm.stream(options)) assembler.push(chunk);
@@ -491,6 +508,7 @@ export async function summarizeLeaf(ctx, config, prepared, agent, budgetTokens, 
         .map((block) => block.type)
         .join(",") || "none"} target=${budgetTokens}`
     );
+    if (finish.kind === "tool-calls") nudge = true;
     if (attempts > emptyRetries) {
       // Tag it: the ladder in compile() turns this into the deterministic rung
       // instead of a failed compaction. lcm-x's escalation never surfaces an empty
