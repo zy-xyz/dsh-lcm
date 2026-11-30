@@ -507,7 +507,17 @@ function apply(ctx, config) {
       },
       get seq() { return 0; },
       eventAt: () => undefined,
-      deriveEventMessage
+      deriveEventMessage,
+      /**
+       * Drop the inflated log once this source is done with.
+       *
+       * Without it every walked source keeps its whole event array alive through
+       * `job.queue`, for the length of the sweep: measured 2026-11-30, RSS went
+       * 1.73 GB -> 2.29 GB in 50 s of a 420-source walk and the walk itself was
+       * what pushed the process into the 6 GB heap ceiling. One source is all the
+       * pass needs at a time.
+       */
+      release() { cached = undefined; }
     };
   }
 
@@ -603,6 +613,7 @@ function apply(ctx, config) {
         // No turn to fail: the cache is the state, so moving on loses nothing.
         ctx.logger.warn(`lcm-embed maintenance skipped ${String(session.id).slice(0, 24)}: ${error instanceof Error ? error.message : String(error)}`);
         job.index += 1;
+        if (typeof session.release === "function") session.release();
         schedule(EMBED_MIN_REST_MS);
         return;
       }
@@ -647,6 +658,9 @@ function apply(ctx, config) {
         persistSeen();
       }
       if (report.remaining === 0 || report.embedded === 0) job.index += 1;
+      // The inflated log is the largest per-source allocation the walk holds; give it back
+      // before the rest timer, so a 420-source sweep costs one log, not 420.
+      if (typeof session.release === "function") session.release();
       if (job.index >= job.queue.length) {
         ctx.logger.info(
           `lcm-embed maintenance: corpus sweep done, embedded ${job.embedded} text(s) across ${job.slices} slice(s), ${job.queue.length} source(s)`
