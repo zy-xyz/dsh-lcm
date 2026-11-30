@@ -46,6 +46,18 @@ const inject = ["tools", "webServer"];
  */
 const DEFAULT_EMBED_MAINTENANCE_LIMIT = 64;
 
+/**
+ * How long the boot-time corpus walk waits before it starts.
+ *
+ * Measured 2026-11-30: every restart began a full walk of 420 sources about one
+ * minute after boot (lcm-sweep.log: start sources=420 at 23:27, 23:32, 23:46) and
+ * every one of them was cut off by the next restart. The walk competes with the
+ * first turns for the same event loop and the same heap, which is the worst
+ * possible moment to add a 900 s job. Two minutes of quiet lets the session come
+ * up; 0 restores the old immediate start for anyone who wants it.
+ */
+const DEFAULT_EMBED_BOOT_QUIET_SECONDS = 120;
+
 /** Validate and default the tool plugin configuration. */
 function resolveConfig(config = {}) {
   const maxRecallTokens = config.maxRecallTokens ?? DEFAULT_MAX_RECALL_TOKENS;
@@ -59,6 +71,14 @@ function resolveConfig(config = {}) {
   if (typeof allowLanAccess !== "boolean") throw new Error("ToolRecallConfig: allowLanAccess must be a boolean");
   const rollupDir = config.rollupDir ?? ".lcm-rollups";
   if (typeof rollupDir !== "string" || rollupDir.length === 0) throw new Error("ToolRecallConfig: rollupDir must be a non-empty string");
+  const embedBootQuietSeconds = config.embedBootQuietSeconds ?? DEFAULT_EMBED_BOOT_QUIET_SECONDS;
+  if (
+    typeof embedBootQuietSeconds !== "number" ||
+    !Number.isInteger(embedBootQuietSeconds) ||
+    embedBootQuietSeconds < 0
+  ) {
+    throw new Error("ToolRecallConfig: embedBootQuietSeconds must be a non-negative integer");
+  }
   const embedMaintenanceLimit = config.embedMaintenanceLimit ?? DEFAULT_EMBED_MAINTENANCE_LIMIT;
   if (typeof embedMaintenanceLimit !== "number" || !Number.isInteger(embedMaintenanceLimit) || embedMaintenanceLimit <= 0) throw new Error("ToolRecallConfig: embedMaintenanceLimit must be a positive integer");
   if (typeof rank !== "string" || !RANK_MODES.includes(rank) && !HYBRID_RANK_MODES.includes(rank)) {
@@ -66,7 +86,7 @@ function resolveConfig(config = {}) {
   }
   // The vector keys ride along so the search handler can read them; they are
   // inert unless `vectorEnabled` is true and `rank` names a vector mode.
-  return { maxRecallTokens, maxSearchHits, legacyNames, rank, embedMaintenanceLimit, rollupDir, allowLanAccess, ...resolveVectorConfig(config) };
+  return { maxRecallTokens, maxSearchHits, legacyNames, rank, embedMaintenanceLimit, embedBootQuietSeconds, rollupDir, allowLanAccess, ...resolveVectorConfig(config) };
 }
 
 /**
@@ -102,6 +122,8 @@ const Config = z.object({
   maxRecallTokens: z.number().step(1).min(1),
   legacyNames: z.boolean(),
   embedMaintenanceLimit: z.number().step(1).min(1),
+  // Seconds of quiet after boot before the first corpus walk. 0 = start at once.
+  embedBootQuietSeconds: z.number().step(1).min(0),
   // Where the engine writes its day rollups. The tool row reads the same sidecar the
   // engine row writes, so the default matches ./config.js.
   rollupDir: z.string().min(1),
@@ -422,6 +444,30 @@ function apply(ctx, config) {
 
   /** File -> mtimeMs at which the sweep last DRAINED it. */
   const seenFiles = new Map();
+  /**
+   * Where the drained-source index survives a restart.
+   *
+   * Without it every restart re-walked the whole corpus: three boots on
+   * 2026-11-30 each began at source 0 of 420 and were cut off before the end, so
+   * no walk ever finished and the same logs were inflated three times. The value
+   * is the log mtime, so a source that changed is walked again, which is what the
+   * in-memory map already did within one process.
+   */
+  const sweepStatePath = (process.env.DSH_HOME ?? os.homedir() + "/.dsh") + "/lcm-sweep-state.json";
+  const SWEEP_STATE_MAX = 4_000;
+  const persistSeen = () => {
+    try {
+      fs.writeFileSync(sweepStatePath, JSON.stringify(Object.fromEntries(seenFiles)));
+    } catch (error) {
+      noteSweep("state write failed " + String(error instanceof Error ? error.message : error));
+    }
+  };
+  try {
+    const stored = JSON.parse(fs.readFileSync(sweepStatePath, "utf8"));
+    for (const [file, stamp] of Object.entries(stored)) seenFiles.set(file, stamp);
+  } catch (error) {
+    if (error?.code !== "ENOENT") noteSweep("state read failed " + String(error instanceof Error ? error.message : error));
+  }
   /** A full sweep walks every log, so it runs at most this often. */
   const EMBED_SWEEP_COOLDOWN_MS = 30 * 60_000;
   /**
@@ -594,6 +640,11 @@ function apply(ctx, config) {
       // rows written. The pass still logs "embedded 0, failed N" when something breaks.
       if ((report.remaining === 0 || report.embedded === 0) && session.file !== undefined) {
         seenFiles.set(session.file, session.stamp);
+        if (seenFiles.size > SWEEP_STATE_MAX) {
+          const oldest = seenFiles.keys().next();
+          if (oldest.done !== true) seenFiles.delete(oldest.value);
+        }
+        persistSeen();
       }
       if (report.remaining === 0 || report.embedded === 0) job.index += 1;
       if (job.index >= job.queue.length) {
@@ -617,7 +668,9 @@ function apply(ctx, config) {
   // because no event ever arrived. Upstream has the same trigger and does not have this
   // hole, because its worker starts with the process rather than with an event.
   ctx.effect(() => {
-    const timer = setTimeout(() => { driveEmbed(undefined); }, 5_000);
+    // Quiet first: a boot walk that starts five seconds in competes with the first
+    // turns for the event loop and the heap (see DEFAULT_EMBED_BOOT_QUIET_SECONDS).
+    const timer = setTimeout(() => { driveEmbed(undefined); }, resolved.embedBootQuietSeconds * 1_000);
     if (typeof timer.unref === "function") timer.unref();
     return () => clearTimeout(timer);
   });
