@@ -85,6 +85,41 @@ test("an empty first response is retried and the second attempt succeeds", async
   assert.equal(typeof stub.calls[0].maxTokens, "number", "the ceiling is generous, not the binding constraint");
 });
 
+/** A response that answers the summary request with a TOOL CALL and no text. */
+async function* toolCallOnly() {
+  yield { type: "block-start", index: 0, blockType: "tool-call" };
+  yield { type: "tool-call-delta", index: 0, text: '{"description":"x","command":"ls"}' };
+  yield {
+    type: "block-end",
+    index: 0,
+    block: { type: "tool-call", id: "c1", name: "bash", arguments: { description: "x", command: "ls" } }
+  };
+  yield { type: "finish", reason: { kind: "tool-calls" }, replayState: undefined };
+}
+
+test("a reply that calls a tool is retried with one corrective turn, not a bigger ceiling", async () => {
+  // Measured live on the 2026-11-30 auto sweep (seqs 84243-87069): three attempts at
+  // full price came back finish=tool-calls with reasoning+tool-call blocks and no
+  // text, so the rollup pass was skipped. The ceiling ladder cannot rescue this — the
+  // model is not short of room, it is answering the wrong question — while the tools
+  // must stay declared, because the replayed prefix contains tool calls and results
+  // that have to remain pairable.
+  const stub = stubLlm([toolCallOnly, () => withText("## 已完成\n- 压缩完成")]);
+  const p = prepared();
+  const result = await summarizeLeaf({ llm: stub.llm }, resolveConfig({}), p, { session: p.session, options: {} }, 512, undefined);
+
+  assert.equal(stub.calls.length, 2, "one retry after the tool-call reply");
+  assert.equal(
+    stub.calls[0].messages.length + 1,
+    stub.calls[1].messages.length,
+    "the retry adds exactly one turn to the replayed prefix"
+  );
+  const nudge = stub.calls[1].messages.at(-1);
+  assert.equal(nudge.role, "user", "the corrective turn is a user turn");
+  assert.match(JSON.stringify(nudge.content), /Do not call any tool/u, "and it says what went wrong");
+  assert.match(result.summary[0].text, /压缩完成/u);
+});
+
 test("all attempts empty throws the original error after 1 + emptySummaryRetries calls", async () => {
   const stub = stubLlm([reasoningOnly]);
   const p = prepared();
