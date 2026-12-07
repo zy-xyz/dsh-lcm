@@ -79,6 +79,140 @@ function systemHead(session, headSeq) {
  * @returns the inclusive positional seq range to compact, or `null`.
  */
 export function selectCompactableRange(session, measurement, retainTokens, minTokens = 0, maxSpanTokens = 0, fanin = 0) {
+  const selection = selectCompactableSelection(session, measurement, retainTokens, minTokens, maxSpanTokens, fanin);
+  return selection === null ? null : { start: selection.start, end: selection.end };
+}
+
+/**
+ * Walk ONE leaf forward from a balanced start position and price it.
+ *
+ * Shared by the single-range selector and the multi-leaf planner so the span
+ * ceiling, the tool-pairing cut and the summary floor are decided by exactly one
+ * piece of code: a batch whose leaves disagreed with the serial path about where
+ * a leaf ends would commit spans the serial path would have refused.
+ * @param session - session supplying surface positions for the balance checks.
+ * @param surfaceNodes - current surface sequence list.
+ * @param pricedNodes - priced nodes in the same surface order.
+ * @param firstIdx - first candidate position; a balanced start is sought from here.
+ * @param keepFromIdx - first retained-tail position; a leaf never reaches it.
+ * @param minTokens - summary floor; 0 disables the guard.
+ * @param maxSpanTokens - span ceiling; 0 keeps the whole compactable prefix.
+ * @returns the leaf range plus its positions, or `null`.
+ */
+function leafRangeFrom(session, surfaceNodes, pricedNodes, firstIdx, keepFromIdx, minTokens, maxSpanTokens) {
+  if (keepFromIdx <= firstIdx) return null;
+  // The START must be balanced as well: a leaf that opened on the result half of a
+  // pair would shadow a tool result whose call stayed in the retained tail. In the
+  // serial path this walk is a no-op (the surface head is always a balanced cut);
+  // it is what lets the planner resume at "the node after the previous leaf".
+  let startIdx = firstIdx;
+  while (startIdx < keepFromIdx && !toolPairingBalancedBefore(session, surfaceNodes[startIdx])) startIdx += 1;
+  if (startIdx >= keepFromIdx) return null;
+  let endIdx = startIdx;
+  if (maxSpanTokens > 0) {
+    let span = 0;
+    for (let index = startIdx; index < keepFromIdx; index += 1) {
+      span += pricedNodes[index].tokens;
+      endIdx = index;
+      if (span >= maxSpanTokens) break;
+    }
+    // Never end the leaf mid-step: walk the boundary back until it is balanced.
+    while (endIdx > startIdx && !toolPairingBalancedAfter(session, surfaceNodes[endIdx])) endIdx -= 1;
+    if (endIdx < startIdx) return null;
+  } else {
+    endIdx = keepFromIdx - 1;
+  }
+  if (minTokens > 0) {
+    // The justified rule is arithmetic, not shape. Two thresholds, both from the
+    // same fact: the summary target is clamped UP to summaryFloorTokens, so a
+    // span barely above that floor gets a target almost as large as itself.
+    //
+    //   span <= floor          -> the target is at least the span; cannot shrink
+    //   span <= 2 * floor      -> nominal headroom below 2:1, so an ordinary
+    //                             overshoot (a model told "about 512" writing 900)
+    //                             trips the shrink guarantee after paying for the
+    //                             call. Measured: span 918, target 512, summary
+    //                             came back 932, framed 805 >= 657 -> rejected.
+    //
+    // A single-node span is NOT refused on count: one 40k-token tool result is
+    // exactly what compaction is for, and it does shrink.
+    let spanTokens = 0;
+    for (let index = startIdx; index <= endIdx; index += 1) spanTokens += pricedNodes[index].tokens;
+    if (spanTokens <= 2 * minTokens) return null;
+  }
+  return { start: surfaceNodes[startIdx], end: surfaceNodes[endIdx], startIdx, endIdx };
+}
+
+/**
+ * Plan up to `maxLeaves` DISJOINT leaf ranges over one measured surface.
+ *
+ * The automatic threshold sweep used to release one leaf per model call, so a
+ * backlog of twelve leaves cost twelve sequential round trips. The leaves are
+ * independent spans of the SAME prefix, so their summary calls can be paid
+ * concurrently; what cannot be concurrent is the COMMIT, because every commit
+ * rewrites the surface. This planner is the read-only half of that split: it
+ * decides where the leaves are, and `./index.js` generates their bodies at once
+ * and commits them in order.
+ *
+ * Three rules make a batch safe to commit one leaf at a time:
+ *
+ *   - every range is a complete tool-call/result boundary at BOTH ends, so a
+ *     commit never splits a pair even though the ranges were planned against an
+ *     older surface generation;
+ *   - no range reaches the retained tail, so the fresh context stays verbatim;
+ *   - the ranges are contiguous (each one starts where the previous ended), so
+ *     committing them in plan order leaves the surface in the same shape the
+ *     serial selector would have produced.
+ *
+ * Condensation outranks the leaf path exactly as it does in the single-range
+ * selector, and it is deliberately NOT batched: a condensation merges same-depth
+ * siblings and changes the depth of what it replaces, so a run planned against
+ * the pre-commit surface could be invalidated by the first commit. A selection
+ * that is a condensation run therefore comes back as ONE range and the caller
+ * keeps taking it serially.
+ *
+ * @param session - session supplying authoritative current surface positions.
+ * @param measurement - unified pressure and surface measurement.
+ * @param retainTokens - minimum recent tail budget retained verbatim.
+ * @param minTokens - floor below which a selected span is not worth a summary call.
+ * @param maxSpanTokens - ceiling on each selected span; 0 plans the whole prefix once.
+ * @param fanin - condensation fan-in; > 1 enables the condensation branch.
+ * @param maxLeaves - most ranges to return; 1 (the default) is the serial path.
+ * @returns the disjoint inclusive seq ranges, in surface order.
+ */
+export function selectCompactableRanges(session, measurement, retainTokens, minTokens = 0, maxSpanTokens = 0, fanin = 0, maxLeaves = 1) {
+  const limit = Number.isSafeInteger(maxLeaves) && maxLeaves > 1 ? maxLeaves : 1;
+  const first = selectCompactableSelection(session, measurement, retainTokens, minTokens, maxSpanTokens, fanin);
+  if (first === null) return [];
+  if (limit === 1 || first.kind !== "leaf") return [{ start: first.start, end: first.end }];
+  // An uncapped selection already swallowed the whole compactable prefix; there is
+  // nothing left after it to plan, and splitting it is not this function's job.
+  if (maxSpanTokens <= 0) return [{ start: first.start, end: first.end }];
+  const ranges = [{ start: first.start, end: first.end }];
+  let position = first.endIdx + 1;
+  while (ranges.length < limit) {
+    const next = leafRangeFrom(session, first.surfaceNodes, first.pricedNodes, position, first.keepFromIdx, minTokens, maxSpanTokens);
+    if (next === null) break;
+    ranges.push({ start: next.start, end: next.end });
+    position = next.endIdx + 1;
+  }
+  return ranges;
+}
+
+/**
+ * The internal selection: the same rules `selectCompactableRange` ships, plus the
+ * bookkeeping a multi-leaf planner needs (which branch answered, where the leaf
+ * ended, and the tail boundary the next leaf must stop at).
+ *
+ * @param session - session supplying authoritative current surface positions.
+ * @param measurement - unified pressure and surface measurement.
+ * @param retainTokens - minimum recent tail budget retained verbatim.
+ * @param minTokens - floor below which a selected span is not worth a summary call.
+ * @param maxSpanTokens - ceiling on the selected span; 0 keeps the whole prefix.
+ * @param fanin - condensation fan-in; > 1 enables the condensation branch.
+ * @returns the selection plus its positions and branch kind, or `null`.
+ */
+function selectCompactableSelection(session, measurement, retainTokens, minTokens, maxSpanTokens, fanin) {
   const pricedNodes = measurement.nodes;
   if (pricedNodes.length === 0) return null;
   const surfaceNodes = session.surface.nodes;
@@ -175,7 +309,18 @@ export function selectCompactableRange(session, measurement, retainTokens, minTo
       // the run, and a balanced start makes every end boundary balanced.
       let endIdx = runEnd - 1;
       while (endIdx > runStart && !toolPairingBalancedAfter(session, surfaceNodes[endIdx])) endIdx -= 1;
-      if (endIdx === runEnd - 1) return { start: surfaceNodes[runStart], end: surfaceNodes[endIdx] };
+      if (endIdx === runEnd - 1) {
+        return {
+          start: surfaceNodes[runStart],
+          end: surfaceNodes[endIdx],
+          startIdx: runStart,
+          endIdx,
+          kind: "condensation",
+          surfaceNodes,
+          pricedNodes,
+          keepFromIdx
+        };
+      }
     }
     // Skip the checkpoints that are already there. This is the piece that made the
     // whole condensation path unreachable, and it took a replay to see it.
@@ -207,50 +352,28 @@ export function selectCompactableRange(session, measurement, retainTokens, minTo
     if (leafStart < keepFromIdx) firstIdx = leafStart;
     else return null;
   }
-  if (maxSpanTokens > 0) {
-    // Cap the span so each compaction produces ONE leaf over a bounded stretch,
-    // starting from the OLDEST node. Borrowed from lcm-x: it condenses in leaf
-    // chunks of leaf_chunk_tokens (24 000) with a ~2 000-token target each, and
-    // keeps every leaf, assembling several of them per request. Compacting the
-    // whole compactable prefix instead produces a single ever-deeper node - there
-    // is only ever one checkpoint on the surface, so deriveDag has depth but no
-    // breadth, and the summary of a 400k-token span is asked to carry everything.
-    // A bounded leaf also keeps the summariser prompt small, which matters because
-    // the failure mode observed on real runs was the provider truncating a large
-    // response before the sections were finished.
-    let span = 0;
-    let endIdx = firstIdx;
-    for (let index = firstIdx; index < keepFromIdx; index += 1) {
-      span += pricedNodes[index].tokens;
-      endIdx = index;
-      if (span >= maxSpanTokens) break;
-    }
-    // Never end the leaf mid-step: walk the boundary back until it is balanced.
-    while (endIdx > firstIdx && !toolPairingBalancedAfter(session, surfaceNodes[endIdx])) endIdx -= 1;
-    if (endIdx < firstIdx) return null;
-    keepFromIdx = endIdx + 1;
-  }
-  if (minTokens > 0) {
-    // The justified rule is arithmetic, not shape. Two thresholds, both from the
-    // same fact: the summary target is clamped UP to summaryFloorTokens, so a
-    // span barely above that floor gets a target almost as large as itself.
-    //
-    //   span <= floor          -> the target is at least the span; cannot shrink
-    //   span <= 2 * floor      -> nominal headroom below 2:1, so an ordinary
-    //                             overshoot (a model told "about 512" writing 900)
-    //                             trips the shrink guarantee after paying for the
-    //                             call. Measured: span 918, target 512, summary
-    //                             came back 932, framed 805 >= 657 -> rejected.
-    //
-    // A single-node span is NOT refused on count: one 40k-token tool result is
-    // exactly what compaction is for, and it does shrink.
-    let spanTokens = 0;
-    for (const node of pricedNodes.slice(firstIdx, keepFromIdx)) spanTokens += node.tokens;
-    if (spanTokens <= 2 * minTokens) return null;
-  }
+  // Cap the span so each compaction produces ONE leaf over a bounded stretch,
+  // starting from the OLDEST node. Borrowed from lcm-x: it condenses in leaf
+  // chunks of leaf_chunk_tokens (24 000) with a ~2 000-token target each, and
+  // keeps every leaf, assembling several of them per request. Compacting the
+  // whole compactable prefix instead produces a single ever-deeper node - there
+  // is only ever one checkpoint on the surface, so deriveDag has depth but no
+  // breadth, and the summary of a 400k-token span is asked to carry everything.
+  // A bounded leaf also keeps the summariser prompt small, which matters because
+  // the failure mode observed on real runs was the provider truncating a large
+  // response before the sections were finished.
+  //
+  // The same walk is what a parallel batch resumes from (`selectCompactableRanges`),
+  // so it lives in `leafRangeFrom`: a batch leaf must end exactly where the serial
+  // leaf would have ended.
+  const leaf = leafRangeFrom(session, surfaceNodes, pricedNodes, firstIdx, keepFromIdx, minTokens, maxSpanTokens);
+  if (leaf === null) return null;
   return {
-    start: surfaceNodes[firstIdx],
-    end: surfaceNodes[keepFromIdx - 1]
+    ...leaf,
+    kind: "leaf",
+    surfaceNodes,
+    pricedNodes,
+    keepFromIdx
   };
 }
 
@@ -302,7 +425,14 @@ export async function compactSurfaceRegion(dependencies, session, start, end, ag
   let stage = "summary";
   try {
     const prepared = prepareCompaction(dependencies, session, selection);
-    const compiled = await compileCompaction(dependencies, prepared, agent, compactionId, options.sourceCommandId, signal, assertStable);
+    // A pre-compiled body was generated BEFORE this commit (a parallel batch paid
+    // for several leaves at once). Framing still happens here, against the pricing
+    // of the surface as it is at commit time, so the checkpoint header, the intro
+    // line and the retention footer describe the span this transaction actually
+    // replaces - never the span the batch planner saw.
+    const compiled = options.precompiled === undefined
+      ? await compileCompaction(dependencies, prepared, agent, compactionId, options.sourceCommandId, signal, assertStable)
+      : frameCompiled(dependencies, prepared, options.precompiled, compactionId, options.sourceCommandId);
     if (options.owner === null) signal?.throwIfAborted();
     assertStable(dependencies, session, compiled);
     stage = "commit";
@@ -439,13 +569,35 @@ export function prepareCompaction(dependencies, session, selection) {
  * @returns the compiled summary, provenance, and framed checkpoint message.
  */
 async function compileCompaction(dependencies, prepared, agent, compactionId, sourceCommandId, signal, assertStable) {
+  const { compiled, prepared: current } = await compileLeafBody(dependencies, prepared, agent, signal, assertStable);
+  return frameCompiled(dependencies, current, compiled, compactionId, sourceCommandId);
+}
+
+/**
+ * Compile ONE leaf body ahead of its commit: a summary request and nothing else.
+ *
+ * This is the half of a compaction transaction that must not touch the session.
+ * A parallel batch runs several of these at once (`./index.js`), then commits the
+ * bodies one at a time through `compactSurfaceRegion`'s `precompiled` option, so
+ * the durable bracketing stays exactly what the serial path writes: one
+ * `compaction/start`, one `compaction/summary`, one replacement, one
+ * `compaction/end` per leaf, in surface order.
+ *
+ * @param dependencies - conversation meter and the compile hook.
+ * @param prepared - priced selection snapshot.
+ * @param agent - supplies the routed model and session.
+ * @param signal - optional cancellation signal.
+ * @param assertStable - stability rule used to police a recoverable failure.
+ * @returns the raw compile output plus the (possibly re-priced) prepared snapshot.
+ */
+async function compileLeafBody(dependencies, prepared, agent, signal, assertStable) {
   let compiled;
   let current = prepared;
   for (;;) {
     signal?.throwIfAborted();
     try {
       compiled = await dependencies.compile(current, agent, signal);
-      break;
+      return { compiled, prepared: current };
     } catch (error) {
       // Recovery contract, verbatim from `dsh-compaction-basic`: a cancellable
       // failure is never "recovered", the span must still be the one the summary
@@ -471,7 +623,50 @@ async function compileCompaction(dependencies, prepared, agent, compactionId, so
       current = prepareCompaction(dependencies, current.session, validateSurfaceRegion(current.session, current.start, current.end));
     }
   }
-  prepared = current;
+}
+
+/**
+ * Compile one leaf summary for a planned span, ahead of any commit.
+ *
+ * The batch half of the automatic sweep: it validates the planned span against the
+ * CURRENT surface, prices it, and runs the summary request. Nothing is appended,
+ * no compaction marker is written, and the leaf's own `assertSelectedSpanStable`
+ * is the only stability rule applied here — the leaf was planned against the same
+ * generation, but an earlier leaf of the batch may legitimately commit before this
+ * body is used, which changes the SURFACE and not this span.
+ *
+ * @param dependencies - conversation meter and the compile hook.
+ * @param session - session whose surface the span lives on.
+ * @param start - inclusive first surface-node seq of the planned leaf.
+ * @param end - inclusive last surface-node seq of the planned leaf.
+ * @param agent - supplies the routed model and session.
+ * @param signal - optional cancellation signal for the batch.
+ * @returns the plan identity plus the raw compile output.
+ */
+export async function compileRegionLeaf(dependencies, session, start, end, agent, signal) {
+  signal?.throwIfAborted();
+  const selection = validateSurfaceRegion(session, start, end);
+  const prepared = prepareCompaction(dependencies, session, selection);
+  const { compiled } = await compileLeafBody(dependencies, prepared, agent, signal, assertSelectedSpanStable);
+  return {
+    start,
+    end,
+    shadowedSeqs: [...selection.shadowedSeqs],
+    compiled
+  };
+}
+
+/**
+ * Frame a compiled body into the checkpoint this backend writes, and enforce the
+ * shrink guarantee.
+ * @param dependencies - conversation meter (message pricing).
+ * @param prepared - priced selection snapshot for THIS commit.
+ * @param compiled - raw compile output.
+ * @param compactionId - owning transaction identity for checkpoint provenance.
+ * @param sourceCommandId - initiating manual command, when present.
+ * @returns the framed checkpoint plus provenance.
+ */
+function frameCompiled(dependencies, prepared, compiled, compactionId, sourceCommandId) {
   // The UI-facing summary IS the compiled body: the checkpoint row expands to
   // exactly the entries the model sees. The body is joined with separators
   // and wrapped in an adaptive Markdown fence, so the UI renders the whole

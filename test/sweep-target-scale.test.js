@@ -64,6 +64,10 @@ function sweepWorld({ nodeCount, each, window, reclaim = 22000, config = {} }) {
     get: () => undefined,
     logger: { info: () => {}, warn: () => {} }
   };
+  // A batch pays for its leaf bodies through summarizeLeafAhead and commits them
+  // through compactRegion; this fixture performs both in the commit stub, so the
+  // generation half is a no-op that only has to carry the plan identity.
+  engine.summarizeLeafAhead = async (_agent, start, end) => ({ start, end, shadowedSeqs: [start], compiled: {} });
   engine.compactRegion = async (start, end) => {
     calls.push({ start, end });
     const cut = state.live.indexOf(start);

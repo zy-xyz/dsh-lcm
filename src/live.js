@@ -288,6 +288,11 @@ export const HOT_KEYS = Object.freeze([
     key: "summarizationProvider",
     surface: "compaction",
     type: "string",
+    // The panel renders this one and `summarizationModel` TOGETHER, as one
+    // setting with a "follow the session / use a dedicated model" choice, because
+    // the resolver accepts them only as a pair. The marker is data, so the browser
+    // does not have to keep its own copy of which keys belong together.
+    pair: "summarization",
     label: "摘要模型提供商",
     desc: "写摘要用的提供商，与下面一项成对出现。留空表示跟会话本身走。填了之后摘要不再消耗主模型的额度。",
     risk: "会改变摘要路由。下一个叶用新路由；已经在流式返回的请求仍在旧路由上跑完。必须与摘要模型一起设。"
@@ -296,6 +301,7 @@ export const HOT_KEYS = Object.freeze([
     key: "summarizationModel",
     surface: "compaction",
     type: "string",
+    pair: "summarization",
     label: "摘要模型",
     desc: "写摘要用的模型名，例如 mistral-proxy/codestral-embed 或某个便宜的小模型。必须与上面的提供商成对填写，只填一个不生效；留空则摘要跟会话本身用同一个模型。",
     risk: "同上：要么两个都填，要么都不填。"
@@ -722,7 +728,10 @@ export function describeKeys() {
     // does, and — only where it applies — what changing it at runtime costs.
     label: entry.label ?? entry.key,
     desc: entry.desc ?? null,
-    risk: entry.risk ?? null
+    risk: entry.risk ?? null,
+    // Only the pair members carry this; `null` for everything else, so the form
+    // can test one field instead of asking twice.
+    pair: entry.pair ?? null
   }));
 }
 

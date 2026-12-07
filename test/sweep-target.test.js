@@ -61,6 +61,10 @@ function world({ nodeCount = 400, each = 1000, reclaim = 22000, config = {} } = 
     get: () => undefined,
     logger: { info: () => {}, warn: () => {} }
   };
+  // A batch pays for its leaf bodies through summarizeLeafAhead and commits them
+  // through compactRegion; this fixture performs both in the commit stub, so the
+  // generation half is a no-op that only has to carry the plan identity.
+  engine.summarizeLeafAhead = async (_agent, start, end) => ({ start, end, shadowedSeqs: [start], compiled: {} });
   engine.compactRegion = async (start, end) => {
     calls.push({ start, end });
     // Drop the compacted nodes from the surface, which is what a real commit does.
@@ -99,9 +103,11 @@ test("with the target unreachable, the clock is what stops it and the stop is re
   // whole soft budget so the clock refuses the second admission.
   const w = world({ reclaim: 1000, config: { fullSweepSoftSeconds: 1, leafEstimateFloorSeconds: 15 } });
   await w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false);
-  // First pass is exempt from the soft test, so exactly one leaf runs and the
-  // second is refused: 1000 reclaimed is far short of the target.
-  assert.equal(w.calls.length, 1, "the soft clock refuses the second leaf");
+  // The first pass is exempt from the soft test, so exactly one BATCH is admitted:
+  // four bodies are generated and committed, and the next admission is refused.
+  // The batch ceiling is part of the assertion on purpose — a batch that admitted
+  // more than the plan asked for would be paying for leaves nobody planned.
+  assert.equal(w.calls.length, 4, "one batch runs, and the soft clock refuses the next one");
   assert.ok(400000 - w.state.total < 24875, "and the target was not met");
 });
 

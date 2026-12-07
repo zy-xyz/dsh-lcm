@@ -112,6 +112,10 @@ function sweepEngine(opts = {}) {
     removeNextLeaf();
     return { shadowedSeqs: [start], shadowedTokenCount: each * 4 };
   };
+  // A batch pays for its leaf bodies through summarizeLeafAhead and commits them
+  // through compactRegion; this fixture performs both in the commit stub, so the
+  // generation half is a no-op that only has to carry the plan identity.
+  engine.summarizeLeafAhead = async (_agent, start, end) => ({ start, end, shadowedSeqs: [start], compiled: {} });
   return { engine, calls, session };
 }
 
@@ -278,6 +282,10 @@ function idleEngine(opts = {}) {
     get: () => undefined,
     llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1000000 }, defaultMaxTokens: 65536 }) }
   };
+  // A batch pays for its leaf bodies through summarizeLeafAhead and commits them
+  // through compactRegion; this fixture performs both in the commit stub, so the
+  // generation half is a no-op that only has to carry the plan identity.
+  engine.summarizeLeafAhead = async (_agent, start, end) => ({ start, end, shadowedSeqs: [start], compiled: {} });
   engine.compactRegion = async () => {
     state.leaves += 1;
     await new Promise((resolve) => setTimeout(resolve, opts.leafMs ?? 200));

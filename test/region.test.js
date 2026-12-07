@@ -390,6 +390,10 @@ test("overflow recovery bounded by leafSpanTokens like pressure", { skip }, asyn
     engine.compactRegion = async (start, end) => {
       throw Object.assign(new Error("CAPTURED"), { range: { start, end } });
     };
+    // A batch pays for its leaf bodies through summarizeLeafAhead and commits them
+    // through compactRegion; this fixture performs both in the commit stub, so the
+    // generation half is a no-op that only has to carry the plan identity.
+    engine.summarizeLeafAhead = async (_agent, start, end) => ({ start, end, shadowedSeqs: [start], compiled: {} });
     engine.ctx = {
       tokenMeter: { measure: () => measurement, estimateMessage: () => 10 },
       get: () => undefined,

@@ -93,6 +93,15 @@ window.__ModuleLoader__.load({
         configIntroCompaction: 'How the engine decides to compact, how much it keeps, and what bounds one pass. These read at decision time, so a new value is in force on the next step. Descriptions are in Chinese.',
         configIntroVector: 'The optional semantic layer behind lcm_search. Off by default; with it off every search is lexical. Changing the model or the endpoint invalidates what is already embedded.',
         configRisk: 'Note',
+        configSummarySection: 'Summarization model',
+        configSummaryIntro: 'Which model writes the leaf summaries. "Follow this session" (the default) uses whatever route the conversation being compacted is on; a dedicated model keeps summarization off the main model\'s budget. The provider and the model are two halves of one setting: they are saved together, and going back to "follow" clears both in the same write.',
+        configSummaryFollow: 'Follow this session',
+        configSummaryCustom: 'Use a dedicated model',
+        configSummaryFollowNote: 'Nothing is stored for the pair, so summaries use the route of the session being compacted.',
+        configSummaryProviderPlaceholder: 'e.g. mistral',
+        configSummaryModelPlaceholder: 'e.g. mistral-proxy/codestral-embed',
+        configSummaryPairHint: 'Fill the provider and the model together: one half alone is not a route, and it is not saved.',
+        configSummaryEmptyHint: 'A dedicated model needs both a provider and a model. Switch back to "follow this session" to clear the pair.',
         estimated: 'Estimated from checkpoint bodies; spans are engine-recorded.',
         noPressure: 'No session is loaded in this process, so live pressure is unavailable.',
         noSession: 'No session is open. Open one and this window follows it.',
@@ -181,7 +190,16 @@ window.__ModuleLoader__.load({
         configGroupVector: '语义召回',
         configIntroCompaction: '这一组决定引擎什么时候压缩、保留多少原文、一次压缩最多花多久。这些值在每次决策时重新读取，改完下一步就按新值走。',
         configIntroVector: '这一组是 lcm_search 背后的语义层，默认关闭；关着时搜索完全走词法匹配。换模型或换端点会让已经算好的向量全部作废。',
-        configRisk: '注意'
+        configRisk: '注意',
+        configSummarySection: '摘要模型',
+        configSummaryIntro: '写摘要用哪个模型。「跟随会话」（默认）沿用被压缩会话当前的路由；指定模型可以让摘要不占主模型的额度。提供商与模型是同一个设置的两半：一起保存，切回跟随会在同一次写入里把两项一起清空。',
+        configSummaryFollow: '跟随会话',
+        configSummaryCustom: '指定模型',
+        configSummaryFollowNote: '当前没有保存任何指定值，摘要走被压缩会话自己的路由。',
+        configSummaryProviderPlaceholder: '例如 mistral',
+        configSummaryModelPlaceholder: '例如 mistral-proxy/codestral-embed',
+        configSummaryPairHint: '提供商和模型要一起填：只填一个不构成路由，也不会被保存。',
+        configSummaryEmptyHint: '指定模型需要同时有提供商和模型。想清空就切回「跟随会话」。'
       }
     };
 
@@ -330,6 +348,16 @@ window.__ModuleLoader__.load({
       .lcmi-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
       .lcmi-config-status { font-size: 12px; }
       .lcmi-config-status[data-tone='error'] { color: var(--dsw-alias-state-error-primary); }
+      /* The summarization pair is ONE setting in two inputs: the mode radios sit
+         above them and the hint under, so a half-filled pair reads as one
+         unfinished thing rather than two independent fields. */
+      .lcmi-choices { display: flex; gap: 16px; flex-wrap: wrap; margin: 2px 0 6px; }
+      .lcmi-choice {
+        display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+        font-size: 12px; color: var(--dsw-alias-label-primary);
+      }
+      .lcmi-choice input { accent-color: var(--dsw-alias-brand-primary); margin: 0; }
+      .lcmi-summary .lcmi-fields { margin-top: 6px; }
             .lcmi-tab:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
       /* The retry control sits at the end of the tab row. It is quiet until a read
          fails, then it carries the error colour — the only thing on this panel that
@@ -1112,6 +1140,79 @@ window.__ModuleLoader__.load({
      * The profile leads because it is the wider view; a reader who wants one
      * session's history moves to the second tab.
      */
+    // ── summarization pair ─────────────────────────────────────────────────
+    // The pair is ONE setting in two fields, and the form's generic rule ("an
+    // emptied input means leave this key alone") is exactly wrong for it: clearing
+    // an input would post nothing and leave the old route in place forever. So the
+    // pair is composed here, as data, and posted as data. This block is free of
+    // React and of the locale table on purpose — the node test extracts it VERBATIM
+    // and runs it, because a browser bundle cannot be imported by `node --test`.
+    const SUMMARY_PAIR = 'summarization';
+
+    /**
+     * What the SAVED values say, as `{ mode, provider, model }`.
+     *
+     * `custom` whenever either half is non-empty: a half-written pair is exactly
+     * what the resolver refuses, so the form must show it as it is instead of
+     * quietly calling it "follow".
+     * @param values - the endpoint's `values` object.
+     * @returns `{ mode: 'follow'|'custom', provider, model }`.
+     */
+    function summarizationPairOf(values) {
+      const provider = typeof values?.summarizationProvider === 'string' ? values.summarizationProvider : '';
+      const model = typeof values?.summarizationModel === 'string' ? values.summarizationModel : '';
+      const custom = provider.trim() !== '' || model.trim() !== '';
+      return { mode: custom ? 'custom' : 'follow', provider, model };
+    }
+
+    /**
+     * The payload one save must post for the pair, or why it cannot post one.
+     *
+     * BOTH keys always travel together and `''` is a value, not "unchanged": the
+     * resolver documents the empty pair as "no dedicated model", and it is the only
+     * way back to following the session. A model id legitimately carries a slash
+     * (`owner/model`), so nothing here trims more than the edges or rewrites it.
+     * @param values - the endpoint's saved `values`.
+     * @param draft - `{ mode?, provider?, model? }` edits, or null for none.
+     * @returns `{ payload, problem }`, problem being `null | 'pair' | 'empty'`.
+     */
+    function summarizationPayload(values, draft) {
+      const saved = summarizationPairOf(values);
+      const current = draft === null || draft === undefined
+        ? saved
+        : {
+            mode: draft.mode === undefined ? saved.mode : draft.mode,
+            provider: draft.provider === undefined ? saved.provider : draft.provider,
+            model: draft.model === undefined ? saved.model : draft.model
+          };
+      if (current.mode !== 'custom') return { payload: { summarizationProvider: '', summarizationModel: '' }, problem: null };
+      const provider = String(current.provider ?? '').trim();
+      const model = String(current.model ?? '').trim();
+      if (provider === '' && model === '') return { payload: null, problem: 'empty' };
+      if (provider === '' || model === '') return { payload: null, problem: 'pair' };
+      return { payload: { summarizationProvider: provider, summarizationModel: model }, problem: null };
+    }
+
+    /**
+     * Whether a draft would actually change what is saved.
+     *
+     * An INVALID edit still counts as an edit: the save button must be live so the
+     * operator can press it and read why the pair is refused, instead of staring at
+     * a dead button.
+     */
+    function summarizationDirty(values, draft) {
+      if (draft === null || draft === undefined) return false;
+      const saved = summarizationPairOf(values);
+      const next = summarizationPayload(values, draft);
+      if (next.problem !== null) return true;
+      const from = saved.mode === 'custom'
+        ? { provider: saved.provider.trim(), model: saved.model.trim() }
+        : { provider: '', model: '' };
+      return next.payload.summarizationProvider !== from.provider
+        || next.payload.summarizationModel !== from.model;
+    }
+    // ── end summarization pair ─────────────────────────────────────────────
+
     /**
      * The live-config form.
      *
@@ -1127,6 +1228,10 @@ window.__ModuleLoader__.load({
     function ConfigView({ t, state, onSaved }) {
       const { data, error, loading } = state;
       const [draft, setDraft] = useState({});
+      // The pair keeps its own draft: the generic one records "this key was edited"
+      // by PRESENCE, and the pair's clearing value is the empty string, which the
+      // generic setter reads as "drop the edit".
+      const [pairDraft, setPairDraft] = useState(null);
       const [busy, setBusy] = useState(false);
       const [status, setStatus] = useState(null);
 
@@ -1158,8 +1263,29 @@ window.__ModuleLoader__.load({
       };
       const dirty = Object.keys(draft).length > 0;
 
+      // The pair's section is DATA-DRIVEN: the plugin marks the two keys that form
+      // one setting (`pair: 'summarization'` in the key list), so the browser does
+      // not keep a second copy of which keys belong together.
+      const pairEntries = (data.keys ?? []).filter((entry) => entry.pair === SUMMARY_PAIR);
+      const pairNow = pairDraft === null
+        ? summarizationPairOf(values)
+        : { ...summarizationPairOf(values), ...pairDraft };
+      const pairEdit = summarizationPayload(values, pairDraft);
+      const pairDirty = summarizationDirty(values, pairDraft);
+      const setPair = (patch) => {
+        setPairDraft((prev) => ({ ...summarizationPairOf(values), ...(prev ?? {}), ...patch }));
+        setStatus(null);
+      };
+
       const save = async () => {
-        if (!dirty || busy) return;
+        if (busy) return;
+        // A half-typed pair never reaches the wire: the operator gets the reason
+        // here instead of a 400 whose message they would have to decode.
+        if (pairDirty && pairEdit.problem !== null) {
+          setStatus({ tone: 'error', text: t(pairEdit.problem === 'pair' ? 'configSummaryPairHint' : 'configSummaryEmptyHint') });
+          return;
+        }
+        if (!dirty && !pairDirty) return;
         setBusy(true);
         setStatus(null);
         try {
@@ -1173,6 +1299,9 @@ window.__ModuleLoader__.load({
             try { payload[entry.key] = JSON.parse(raw); }
             catch (err) { throw new Error(entry.key + ': ' + String(err.message ?? err)); }
           }
+          // The pair is posted ALOUD, both keys at once, and only when it moved:
+          // the two empty strings are the clear instruction, not an omission.
+          if (pairDirty) Object.assign(payload, pairEdit.payload);
           const response = await fetch('/lcm-insight/config', {
             method: 'POST',
             credentials: 'same-origin',
@@ -1182,6 +1311,7 @@ window.__ModuleLoader__.load({
           const body = await response.json().catch(() => ({}));
           if (!response.ok) throw new Error(body.error ?? 'HTTP ' + response.status);
           setDraft({});
+          setPairDraft(null);
           setStatus({ tone: 'ok', text: t('configSaved') });
           onSaved();
         } catch (err) {
@@ -1191,15 +1321,38 @@ window.__ModuleLoader__.load({
         }
       };
 
+      // The pair's keys are OWNED by the section below, so the generic group filters
+      // them out: one key must not render two controls that can disagree.
       const groups = [
         { id: 'compaction', label: t('configGroupCompaction'), intro: t('configIntroCompaction') },
         { id: 'vector', label: t('configGroupVector'), intro: t('configIntroVector') }
       ];
+      const pairField = (entry) => {
+        const key = entry.key === 'summarizationProvider' ? 'provider' : 'model';
+        const disabled = pairNow.mode !== 'custom';
+        return h('div', { key: entry.key, className: 'lcmi-field', 'data-dirty': pairNow[key] !== summarizationPairOf(values)[key] ? 'true' : 'false' },
+          h('label', { htmlFor: 'lcmi-' + entry.key },
+            h('span', { className: 'lcmi-field-name' }, entry.label ?? entry.key),
+            h('code', { className: 'lcmi-field-key' }, entry.key)
+          ),
+          entry.desc === null || entry.desc === undefined ? null : h('div', { className: 'lcmi-desc' }, entry.desc),
+          h('input', {
+            id: 'lcmi-' + entry.key,
+            type: 'text',
+            disabled,
+            spellCheck: false,
+            autoComplete: 'off',
+            placeholder: t(key === 'provider' ? 'configSummaryProviderPlaceholder' : 'configSummaryModelPlaceholder'),
+            value: pairNow[key],
+            onChange: (event) => setPair({ [key]: event.target.value })
+          })
+        );
+      };
 
       return h(React.Fragment, null,
         h(Card, { title: t('config'), note: t('configNote') },
           groups.map((group) => {
-            const keys = (data.keys ?? []).filter((entry) => entry.surface === group.id);
+            const keys = (data.keys ?? []).filter((entry) => entry.surface === group.id && entry.pair !== SUMMARY_PAIR);
             if (keys.length === 0) return null;
             return h('div', { key: group.id, style: { marginBottom: '22px' } },
               h('div', { className: 'lcmi-sub', style: { marginBottom: '4px' } }, group.label),
@@ -1251,16 +1404,49 @@ window.__ModuleLoader__.load({
                 );
               }))
             );
-          })
+          }),
+          // The pair renders last, because it is a DECISION about routing rather
+          // than one more number, and the two inputs below it only exist when the
+          // decision says "a dedicated model".
+          pairEntries.length === 0 ? null : h('div', { key: 'summarization', className: 'lcmi-summary', style: { marginBottom: '22px' } },
+            h('div', { className: 'lcmi-sub', style: { marginBottom: '4px' } }, t('configSummarySection')),
+            h('div', { className: 'lcmi-desc', style: { marginBottom: '6px' } }, t('configSummaryIntro')),
+            h('div', { className: 'lcmi-choices', role: 'radiogroup', 'aria-label': t('configSummarySection') },
+              h('label', { className: 'lcmi-choice' },
+                h('input', {
+                  type: 'radio', name: 'lcmi-summary-mode', value: 'follow',
+                  checked: pairNow.mode !== 'custom',
+                  onChange: () => setPair({ mode: 'follow' })
+                }),
+                h('span', null, t('configSummaryFollow'))
+              ),
+              h('label', { className: 'lcmi-choice' },
+                h('input', {
+                  type: 'radio', name: 'lcmi-summary-mode', value: 'custom',
+                  checked: pairNow.mode === 'custom',
+                  // A mode switch must not carry a stale half: entering "custom"
+                  // keeps whatever is saved, so a saved pair is editable in place.
+                  onChange: () => setPair({ mode: 'custom' })
+                }),
+                h('span', null, t('configSummaryCustom'))
+              )
+            ),
+            pairNow.mode !== 'custom'
+              ? h('div', { className: 'lcmi-desc' }, t('configSummaryFollowNote'))
+              : h('div', { className: 'lcmi-fields' }, pairEntries.map(pairField)),
+            pairEdit.problem === null
+              ? null
+              : h('div', { className: 'lcmi-risk', role: 'alert' }, h('strong', null, t('configRisk') + '：'), t(pairEdit.problem === 'pair' ? 'configSummaryPairHint' : 'configSummaryEmptyHint'))
+          )
         ),
         h('div', { className: 'lcmi-actions' },
           h('button', {
             type: 'button', className: 'lcmi-btn', 'data-primary': 'true',
-            disabled: !dirty || busy, onClick: save
+            disabled: (!dirty && !pairDirty) || busy, onClick: save
           }, busy ? t('configSaving') : t('configSave')),
-          dirty ? h('button', {
+          dirty || pairDirty ? h('button', {
             type: 'button', className: 'lcmi-btn',
-            onClick: () => { setDraft({}); setStatus(null); }
+            onClick: () => { setDraft({}); setPairDraft(null); setStatus(null); }
           }, t('configReset')) : null,
           status === null ? null : h('span', { className: 'lcmi-config-status', 'data-tone': status.tone, role: status.tone === 'error' ? 'alert' : 'status' }, status.text)
         )

@@ -30,7 +30,7 @@ import {
 import { LeafPrepCache, preparedLeafKey } from "./prep.js";
 import { appendAssertions, buildAssertionInstruction, markMined, parseAssertions, readMined, unminedCheckpoints } from "./assertion.js";
 import { appendRollup, buildRollupInstruction, buildRollupRecord, isChronology, pendingRollups, planDayRollups, readRollups } from "./rollup.js";
-import { assertNoActiveCompaction, compactSurfaceRegion, prepareCompaction, selectCompactableRange, validateSurfaceRegion } from "./region.js";
+import { assertNoActiveCompaction, compactSurfaceRegion, compileRegionLeaf, prepareCompaction, selectCompactableRange, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
 import { SUMMARY_SKELETON, summarizeLeaf } from "./summarize.js";
 import { HOT_KEYS, hotKeysFor, overlayFor, registerLiveConsumer } from "./live.js";
 import { sessionFiles } from "./insight.js";
@@ -39,6 +39,23 @@ import { nightlyDelayMs, nightlyOptions, selectIdleSessions } from "./nightly.js
 export { TargetPressureConfigError, resolveCompactSpec, resolveConfig, resolveTargetPolicy };
 
 // ── the engine ──────────────────────────────────────────────────────────────
+
+/**
+ * How many leaf summaries one automatic sweep pays for AT THE SAME TIME.
+ *
+ * A sweep's leaves are independent spans of the same prefix, so their model calls
+ * are the only part of the work that can overlap: a commit rewrites the surface,
+ * so exactly one may run at a time and they must be applied oldest first. Paying
+ * four calls at once is what turns a twelve-leaf sweep from twelve round trips
+ * into three, and four is the point past which it stops mattering — a sweep that
+ * still needs twelve leaves is bounded by its hard clock, not by its batch width.
+ *
+ * The bound is a constant rather than a config key on purpose: it changes no
+ * semantics (same leaves, same spans, same order, same events) and nothing about
+ * it is session-specific. A batch of ONE is not a batch at all, and the serial
+ * path takes it with no extra plumbing.
+ */
+const PARALLEL_LEAF_LIMIT = 4;
 
 /** Resolve the exact provider/model durably routed for the latest request. */
 export function routedTarget(session) {
@@ -1566,7 +1583,13 @@ export class LcmCompactionEngine extends CompactionEngine {
     let result = null;
     let passes = 0;
     let sweepStop = "";
-    for (; passes < passBudget; passes += 1) {
+    // ── the automatic sweep is the only path that BATCHES ──────────────────
+    // A manual pass, a forced idle/nightly pass and a model switch each keep the
+    // serial leaf loop: in all three somebody is waiting on THIS answer rather than
+    // on a backlog being drained, and doubling the spend to shorten a pass nobody
+    // scheduled differently is not a trade this engine gets to make for them.
+    const wantsBatch = sweep && !force;
+    while (passes < passBudget) {
       const now = Date.now();
       // ── the three admission tests, in lcm-x's order ──────────────────────
       // `admit()` (escalation.py:159) refuses to START a call when
@@ -1609,8 +1632,13 @@ export class LcmCompactionEngine extends CompactionEngine {
       // budget=512" attempt: at 428 tokens the resolved budget is clamped to
       // summaryFloorTokens (512), so the checkpoint could never be smaller and
       // the call was guaranteed to fail after paying for it.
-      const range = selectCompactableRange(agent.session, measurement, spec.retainTokens, this.config.summaryFloorTokens, this.config.leafSpanTokens, this.config.condensationFanin);
-      if (range === null) {
+      // One PLAN per pass. The batch asks the planner for up to PARALLEL_LEAF_LIMIT
+      // disjoint leaves, capped by what the pass budget still allows; every other
+      // path asks for exactly one, which is the historical selection (the planner's
+      // single-range answer IS `selectCompactableRange`'s answer).
+      const batchWidth = wantsBatch ? Math.min(PARALLEL_LEAF_LIMIT, passBudget - passes) : 1;
+      const plan = selectCompactableRanges(agent.session, measurement, spec.retainTokens, this.config.summaryFloorTokens, this.config.leafSpanTokens, this.config.condensationFanin, batchWidth);
+      if (plan.length === 0) {
         // Silence here was misleading: "over threshold but nothing to compact" and
         // "compaction is broken" looked identical in the log. Measured case - a
         // 14 372-token session with retainTokens 4 472 leaves ONE 233-token node
@@ -1637,6 +1665,32 @@ export class LcmCompactionEngine extends CompactionEngine {
         /* v8 ignore next -- paired with the defensive post-success branch above. */
         break;
       }
+      if (plan.length > 1) {
+        // A real batch: the bodies are paid for at once, the commits land in surface
+        // order, and the next pass plans against the surface they produced. A batch
+        // that commits nothing because the target was already met is not progress to
+        // report — the loop's own target test above answers that on the next pass.
+        const batchStarted = Date.now();
+        const batch = await this.sweepLeafBatch(agent, plan, signal, {
+          deadline: sweepDeadline,
+          floorTokens: sweepFloorTokens
+        });
+        passes += batch.committed;
+        measurement = batch.measurement;
+        if (batch.result !== null) result = batch.result;
+        // Four calls in flight cost about what one costs in wall time, so the estimate
+        // the next admission test uses is the batch's own wall, clamped the same way.
+        leafWallMs = Math.min(
+          Math.max(Date.now() - batchStarted, this.config.leafEstimateFloorSeconds * 1000),
+          this.config.fullSweepMaxSeconds * 1000
+        );
+        if (batch.stopReason.length > 0) {
+          sweepStop = batch.stopReason;
+          break;
+        }
+        continue;
+      }
+      const range = plan[0];
       const leafStarted = Date.now();
       result = await this.compactRegion(range.start, range.end, agent, signal);
       // The measured cost of the leaf just written, which is what the next pass's
@@ -1656,6 +1710,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       // tick this key exists to remove. It stops when the raw prefix is drained
       // (the next selection returns null) or when its pass budget is spent.
       if (!sweep && measurement.totalTokens < spec.thresholdTokens) return result;
+      passes += 1;
     }
     // Still above threshold after the allowed attempts. Before calling that a
     // failure, ask whether any further compaction is even possible: when the
@@ -1696,11 +1751,119 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param signal - optional cancellation signal.
    * @returns the successful durable compaction result.
    */
-  async compactRegion(start, end, agent, signal) {
+  async compactRegion(start, end, agent, signal, precompiled) {
     return compactSurfaceRegion(this.regionDependencies(), agent.session, start, end, agent, {
       owner: "current-turn",
-      stability: "whole-surface"
+      // A body generated ahead of its commit is committed against a surface that has
+      // legitimately moved: the earlier leaves of the same batch already replaced
+      // their spans. What must NOT have moved is THIS span, and that is exactly what
+      // `selected-span` revalidates (start/end identity, membership, pricing and both
+      // balanced cuts) before anything is appended.
+      stability: precompiled === undefined ? "whole-surface" : "selected-span",
+      ...precompiled === undefined ? {} : { precompiled }
     }, signal);
+  }
+  /**
+   * Produce one leaf summary AHEAD of its commit.
+   *
+   * The seam the parallel batch calls once per planned leaf: it validates the span,
+   * prices it, and runs the summary request. It appends nothing and holds no lock,
+   * which is what makes several of them safe in flight at once. Kept as a method so
+   * the batch's contract — bodies only, no session mutation — has one place it is
+   * asserted, and so a test can observe generation separately from commit.
+   * @param agent - agent whose session supplies the log the span lives on.
+   * @param start - inclusive first surface-node seq of the leaf.
+   * @param end - inclusive last surface-node seq of the leaf.
+   * @param signal - the batch's cancellation signal.
+   * @returns the plan identity plus the raw compile output.
+   */
+  summarizeLeafAhead(agent, start, end, signal) {
+    return compileRegionLeaf(this.regionDependencies(), agent.session, start, end, agent, signal);
+  }
+  /**
+   * Generate up to a batch of planned leaves concurrently, then commit them in
+   * surface order.
+   *
+   * The split is the whole design. A summary call is pure read-over-the-log work,
+   * so several can be in flight for one session with no coordination at all. A
+   * COMMIT is a surface rewrite, so exactly one runs at a time and they are applied
+   * oldest first — otherwise the plan order and the surface order diverge.
+   *
+   * Every generated body goes through the SAME transaction the serial path uses
+   * (`compactSurfaceRegion` with a pre-compiled body), which re-validates the plan
+   * identity, the span, the shrink policy and the compaction lock before appending
+   * one `compaction/start|summary|end` triple. A body whose span no longer matches
+   * is therefore never written, and a failure leaves the original text in the
+   * window it still occupies.
+   *
+   * Three stops, all of which discard the bodies not yet committed and abort the
+   * calls still in flight:
+   *   - target: the sweep reclaimed its share after a commit;
+   *   - clock: the hard budget is spent before the next commit;
+   *   - cancellation: the caller's signal aborted.
+   *
+   * A leaf whose summary could not be produced ends the batch: the leaves are
+   * ordered, and skipping one would leave its raw text sitting between two
+   * checkpoints while the later ones were replaced.
+   * @param agent - agent whose session supplies the surface.
+   * @param plan - the planned disjoint ranges, in surface order.
+   * @param signal - live turn cancellation signal.
+   * @param limits - the sweep's target floor and hard deadline.
+   * @returns the committed count, the last result, the stop reason, and the re-measured surface.
+   */
+  async sweepLeafBatch(agent, plan, signal, limits) {
+    const controller = new AbortController();
+    const relayAbort = () => controller.abort(signal?.reason);
+    if (signal !== undefined && typeof signal.addEventListener === "function") {
+      if (signal.aborted === true) relayAbort();
+      else signal.addEventListener("abort", relayAbort, { once: true });
+    }
+    // The handler is attached AT CREATION, so a body that rejects while an earlier
+    // leaf is still being committed is a stored outcome rather than an unobserved
+    // rejection.
+    const pending = plan.map((range) => this.summarizeLeafAhead(agent, range.start, range.end, controller.signal)
+      .then((ahead) => ({ ok: true, ahead }), (error) => ({ ok: false, error })));
+    let committed = 0;
+    let result = null;
+    let stopReason = "";
+    let measurement = this.ctx.tokenMeter.measure(agent.session);
+    try {
+      for (let index = 0; index < pending.length; index += 1) {
+        // Cancellation is NOT a stop reason: an aborted turn must surface its own
+        // AbortError exactly as the serial path does, not a "still above threshold"
+        // diagnosis that hides it.
+        if (signal?.aborted === true) signal.throwIfAborted();
+        // The FIRST commit of a batch is exempt, exactly as the first pass is exempt
+        // from the admission estimate: with nothing committed yet the sweep has no
+        // measured cost to judge, and refusing it would mean a sweep can never start
+        // on a session whose budget was already a second past its ceiling.
+        if (committed > 0 && Date.now() >= limits.deadline) {
+          stopReason = "time_budget_exhausted";
+          break;
+        }
+        const outcome = await pending[index];
+        if (outcome.ok !== true) throw outcome.error;
+        const planned = plan[index];
+        if (outcome.ahead.start !== planned.start || outcome.ahead.end !== planned.end) {
+          throw new Error(`compaction: planned leaf seqs ${planned.start}-${planned.end} came back as ${outcome.ahead.start}-${outcome.ahead.end}`);
+        }
+        result = await this.compactRegion(planned.start, planned.end, agent, signal, outcome.ahead.compiled);
+        committed += 1;
+        this.stallBySession.delete(agent.session.id);
+        measurement = this.ctx.tokenMeter.measure(agent.session);
+        if (limits.floorTokens !== undefined && measurement.totalTokens <= limits.floorTokens) {
+          stopReason = "target_reached";
+          break;
+        }
+      }
+    } finally {
+      // Whatever was not consumed is dead work: stop paying for it, and never leave
+      // a pending request unobserved.
+      controller.abort();
+      if (signal !== undefined && typeof signal.removeEventListener === "function") signal.removeEventListener("abort", relayAbort);
+      await Promise.allSettled(pending);
+    }
+    return { committed, result, stopReason, measurement };
   }
   /**
    * Force one useful idle-session compaction below the pressure threshold, and
