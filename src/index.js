@@ -1580,18 +1580,40 @@ export class LcmCompactionEngine extends CompactionEngine {
     // measured wall of each pass: lcm-x uses the p90 of the last eight calls per
     // route (cold 30 s, floor 15 s); one route here, so the last pass is enough,
     // clamped the same way.
-    let leafWallMs = this.config.leafEstimateFloorSeconds * 1000;
-    let result = null;
-    let passes = 0;
-    let sweepStop = "";
-    // ── the automatic sweep is the only path that BATCHES ──────────────────
-    // A manual pass, a forced idle/nightly pass and a model switch each keep the
-    // serial leaf loop: in all three somebody is waiting on THIS answer rather than
-    // on a backlog being drained, and doubling the spend to shorten a pass nobody
-    // scheduled differently is not a trade this engine gets to make for them.
+    // ── ONE pass loop, two entry policies ─────────────────────────────────
+    // What the sweep decides differently from a manual pass is POLICY and stays
+    // here: the three admission tests, the reclaim target, the two clocks, the width
+    // a batch may take, and what a plan-less pass answers. The pass economics — plan,
+    // generate concurrently, ordered commit, re-measure, stop accounting — are
+    // `runCompactionPasses`, shared with `/compact`, so a fix cannot land on one
+    // entry point and miss the other.
+    //
+    // ── BOTH entries batch; only the width differs ─────────────────────────
+    // A manual pass plans up to PARALLEL_LEAF_LIMIT leaves too (see `compactNow`): the
+    // leaves of one plan are independent spans of the same prefix, so only their model
+    // calls overlap and the commits stay ordered. What the SWEEP decides here is the
+    // width, and it tapers it two ways: by what its pass budget still allows
+    // (`passBudget - passes` below), and to ONE on a forced idle/nightly pass, where
+    // the session is paying for this out of a step it is about to use rather than
+    // draining a backlog. A model switch never batches at all: its budget is the retry
+    // budget and `sweep` is false for it, which is exactly what this flag encodes.
     const wantsBatch = sweep && !force;
-    while (passes < passBudget) {
-      const now = Date.now();
+    return await this.runCompactionPasses(agent, signal, {
+      mode: "sweep",
+      baseline: measurement,
+      header,
+      passBudget,
+      retainTokens: spec.retainTokens,
+      // The span floor is what stops the "span=1 seqs=24-24 shadowedTokens=428
+      // budget=512" attempt: at 428 tokens the resolved budget is clamped to
+      // summaryFloorTokens (512), so the checkpoint could never be smaller and
+      // the call was guaranteed to fail after paying for it.
+      minTokens: this.config.summaryFloorTokens,
+      // One PLAN per pass. The batch asks the planner for up to PARALLEL_LEAF_LIMIT
+      // disjoint leaves, capped by what the pass budget still allows; every other
+      // path asks for exactly one, which is the historical selection (the planner's
+      // single-range answer IS `selectCompactableRange`'s answer).
+      planWidth: (passes) => (wantsBatch ? Math.min(PARALLEL_LEAF_LIMIT, passBudget - passes) : 1),
       // ── the three admission tests, in lcm-x's order ──────────────────────
       // `admit()` (escalation.py:159) refuses to START a call when
       //   1. the hard clock has no usable time left,
@@ -1602,44 +1624,49 @@ export class LcmCompactionEngine extends CompactionEngine {
       // The first pass is exempt from 2 and 3: with nothing measured, refusing it
       // would mean never learning the leaf cost at all. lcm-x exempts it the same
       // way (`if not self.progress`), but still applies a 15 s floor to test 1.
-      if (passes > 0 && now >= sweepDeadline) {
-        sweepStop = "time_budget_exhausted";
-        break;
-      }
-      if (passes > 0 && now + leafWallMs > sweepDeadline) {
+      admit: ({ passes, now, measurement, leafWallMs }) => {
+        if (passes === 0) return null;
+        if (now >= sweepDeadline) return "time_budget_exhausted";
         // No room for one more leaf even before the soft target: this is the hard
         // clock answering through the estimate rather than through elapsed time,
         // which is what stops a leaf being admitted 5 s before the ceiling.
-        sweepStop = "time_budget_exhausted";
-        break;
-      }
-      // ── the target test, which is what actually ends a productive sweep ──
-      // Ahead of the soft clock on purpose: a pass that has reclaimed its share is
-      // done, and saying so is more honest than reporting a clock stop for work that
-      // finished. lcm-x's loop is shaped the same way — `sweep_summary_prefix_before
-      // > sweep_target_tokens` is the continuation condition, the clock is the
-      // backstop beneath it.
-      if (passes > 0 && sweep && measurement.totalTokens <= sweepFloorTokens) {
-        sweepStop = "target_reached";
-        break;
-      }
-      if (passes > 0 && now + leafWallMs > softDeadline) {
-        // A clock stop with the target still unmet is a PARTIAL pass, and the report
-        // says so rather than implying the backlog is gone.
-        sweepStop = measurement.totalTokens <= sweepFloorTokens ? "target_reached" : "soft_target_reached";
-        break;
-      }
-      // The span floor is what stops the "span=1 seqs=24-24 shadowedTokens=428
-      // budget=512" attempt: at 428 tokens the resolved budget is clamped to
-      // summaryFloorTokens (512), so the checkpoint could never be smaller and
-      // the call was guaranteed to fail after paying for it.
-      // One PLAN per pass. The batch asks the planner for up to PARALLEL_LEAF_LIMIT
-      // disjoint leaves, capped by what the pass budget still allows; every other
-      // path asks for exactly one, which is the historical selection (the planner's
-      // single-range answer IS `selectCompactableRange`'s answer).
-      const batchWidth = wantsBatch ? Math.min(PARALLEL_LEAF_LIMIT, passBudget - passes) : 1;
-      const plan = selectCompactableRanges(agent.session, measurement, spec.retainTokens, this.config.summaryFloorTokens, this.config.leafSpanTokens, this.config.condensationFanin, batchWidth);
-      if (plan.length === 0) {
+        if (now + leafWallMs > sweepDeadline) return "time_budget_exhausted";
+        // ── the target test, which is what actually ends a productive sweep ──
+        // Ahead of the soft clock on purpose: a pass that has reclaimed its share is
+        // done, and saying so is more honest than reporting a clock stop for work that
+        // finished. lcm-x's loop is shaped the same way — `sweep_summary_prefix_before
+        // > sweep_target_tokens` is the continuation condition, the clock is the
+        // backstop beneath it.
+        if (sweep && measurement.totalTokens <= sweepFloorTokens) return "target_reached";
+        if (now + leafWallMs > softDeadline) {
+          // A clock stop with the target still unmet is a PARTIAL pass, and the report
+          // says so rather than implying the backlog is gone.
+          return measurement.totalTokens <= sweepFloorTokens ? "target_reached" : "soft_target_reached";
+        }
+        return null;
+      },
+      // Which shape the planner actually returned, because "the batch is running"
+      // and "the batch never had a second leaf to run" look identical in a log that
+      // only shows one summary call at a time. Measured 2026-12-07: a sweep logged
+      // three leaves as start -> done -> start, i.e. width 1, and nothing in the log
+      // said whether that was a condensation run, a narrow window, or a bug.
+      afterPlan: ({ plan, planWidth }) => {
+        if (!wantsBatch) return;
+        engineDebug(
+          this.config,
+          `plan width=${plan.length}/${planWidth} ${plan.map((range) => range.start + "-" + range.end).join(" ") || "(empty)"}`
+        );
+      },
+      batchLimits: () => ({ deadline: sweepDeadline, floorTokens: sweepFloorTokens }),
+      // Four calls in flight cost about what one costs in wall time, so the estimate
+      // the next admission test uses is the batch's own wall. Both shapes are clamped
+      // to the floor seeder and the hard ceiling lcm-x uses (15 s .. hard budget), so
+      // one freak slow leaf cannot end the sweep early on its own.
+      leafWallAfter: (measuredMs) => Math.min(
+        Math.max(measuredMs, this.config.leafEstimateFloorSeconds * 1000),
+        this.config.fullSweepMaxSeconds * 1000
+      ),
+      onEmptyPlan: ({ measurement, result }) => {
         // Silence here was misleading: "over threshold but nothing to compact" and
         // "compaction is broken" looked identical in the log. Measured case - a
         // 14 372-token session with retainTokens 4 472 leaves ONE 233-token node
@@ -1652,107 +1679,66 @@ export class LcmCompactionEngine extends CompactionEngine {
         // Arm the hold so the next steps do not re-decide the same question. A
         // manual request (requireBelowThreshold) is never held: the operator asked
         // for an answer, and "nothing to compact" is that answer.
-        if (!requireBelowThreshold) {
+        const hold = () => {
+          if (requireBelowThreshold) return;
           this.stallBySession.set(agent.session.id, {
             tokens: measurement.totalTokens,
             until: Date.now() + this.config.stallCooldownMs
           });
+        };
+        if (result !== null) {
+          // A pass that already wrote a checkpoint owes the same note the tail writes:
+          // the backlog is gone, so the half-finished sweep is a partial report.
+          hold();
+          engineDebug(
+            this.config,
+            `pressure exhausted: ${measurement.totalTokens} >= ${spec.thresholdTokens} but nothing is compactable (baseline is above the threshold; lower it or accept this size)`
+          );
+          return { value: result };
         }
-        // A step-boundary attempt that cannot make progress is a no-op; a model
-        // switch that cannot is a refusal, because admitting the new model would
-        // send an over-threshold request.
-        if (result === null && !requireBelowThreshold) return null;
-        if (result === null) throw new Error(`no safe compaction range can reduce ${targetKey} context below its threshold (${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`);
-        /* v8 ignore next -- paired with the defensive post-success branch above. */
-        break;
-      }
-      // Which shape the planner actually returned, because "the batch is running"
-      // and "the batch never had a second leaf to run" look identical in a log that
-      // only shows one summary call at a time. Measured 2026-12-07: a sweep logged
-      // three leaves as start -> done -> start, i.e. width 1, and nothing in the log
-      // said whether that was a condensation run, a narrow window, or a bug.
-      if (wantsBatch) {
-        engineDebug(
-          this.config,
-          `plan width=${plan.length}/${batchWidth} ${plan.map((range) => range.start + '-' + range.end).join(' ') || '(empty)'}`
-        );
-      }
-      if (plan.length > 1) {
-        // A real batch: the bodies are paid for at once, the commits land in surface
-        // order, and the next pass plans against the surface they produced. A batch
-        // that commits nothing because the target was already met is not progress to
-        // report — the loop's own target test above answers that on the next pass.
-        const batchStarted = Date.now();
-        const batch = await this.sweepLeafBatch(agent, plan, signal, {
-          deadline: sweepDeadline,
-          floorTokens: sweepFloorTokens
-        });
-        passes += batch.committed;
-        measurement = batch.measurement;
-        if (batch.result !== null) result = batch.result;
-        // Four calls in flight cost about what one costs in wall time, so the estimate
-        // the next admission test uses is the batch's own wall, clamped the same way.
-        leafWallMs = Math.min(
-          Math.max(Date.now() - batchStarted, this.config.leafEstimateFloorSeconds * 1000),
-          this.config.fullSweepMaxSeconds * 1000
-        );
-        if (batch.stopReason.length > 0) {
-          sweepStop = batch.stopReason;
-          break;
+        hold();
+        if (!requireBelowThreshold) return { value: null };
+        // A model switch that cannot make progress is a refusal, because admitting
+        // the new model would send an over-threshold request.
+        throw new Error(`no safe compaction range can reduce ${targetKey} context below its threshold (${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`);
+      },
+      onPartialStop: (stopReason) => ({ stop: stopReason }),
+      // A retry-budget pass (a model switch, a forced single pass) is done the moment
+      // it re-clears the threshold. A SWEEP does not stop there — that is exactly the
+      // tick it exists to remove — so this answers nothing and the loop plans again.
+      afterCommit: ({ measurement, result }) => (!sweep && measurement.totalTokens < spec.thresholdTokens ? { value: result } : undefined),
+      onExhausted: ({ passes, measurement, result, stopReason }) => {
+        // Still above threshold after the allowed attempts. Before calling that a
+        // failure, ask whether any further compaction is even possible: when the
+        // threshold sits below the non-compactable baseline (system prompt, tool
+        // definitions, retained tail) there is nothing left to compact, and
+        // reporting a failure every step forever is not a diagnosis - it is noise
+        // that hides real ones. Measured: thresholdRatio 0.002 puts the threshold at
+        // 512 tokens under a ~9k baseline, and the engine retried every single step.
+        // Same floor the loop above uses: without it this probe reports the tiny
+        // range the loop just refused as "still compactable" and the error survives.
+        const remaining = selectCompactableRange(agent.session, measurement, spec.retainTokens, this.config.summaryFloorTokens, this.config.leafSpanTokens, this.config.condensationFanin);
+        if (remaining === null) {
+          engineDebug(
+            this.config,
+            `pressure exhausted: ${measurement.totalTokens} >= ${spec.thresholdTokens} but nothing is compactable (baseline is above the threshold; lower it or accept this size)`
+          );
+          return result;
         }
-        continue;
+        // A sweep that ran out of budget is a PARTIAL progress report, not a failure:
+        // lcm-x records the same stop reasons and lets the next turn continue. It is
+        // only a failure when nothing was written at all, which the loop above already
+        // turned into a return/throw.
+        if (sweep && result !== null) {
+          engineDebug(
+            this.config,
+            `sweep stopped (${stopReason.length > 0 ? stopReason : "pass_budget_exhausted"}) after ${passes} leaf pass(es): ${measurement.totalTokens} tokens, target ${sweepFloorTokens}, threshold ${spec.thresholdTokens}; ${measurement.totalTokens <= sweepFloorTokens ? "target met" : "the next pass continues"}`
+          );
+          return result;
+        }
+        throw new Error(`compaction still above threshold after ${spec.compactionRetries + 1} compaction attempts (${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`);
       }
-      const range = plan[0];
-      const leafStarted = Date.now();
-      result = await this.compactRegion(range.start, range.end, agent, signal);
-      // The measured cost of the leaf just written, which is what the next pass's
-      // "is there room for another one" test uses. Clamped to the same floor and
-      // ceiling lcm-x uses for its estimate (15 s .. hard budget), so one freak
-      // slow leaf cannot end the sweep early on its own.
-      leafWallMs = Math.min(
-        Math.max(Date.now() - leafStarted, this.config.leafEstimateFloorSeconds * 1000),
-        this.config.fullSweepMaxSeconds * 1000
-      );
-      // A stored checkpoint is the one unambiguous progress signal, and lcm-x clears
-      // its hold on exactly that. Anything that reaches here has a new node on the
-      // surface, so the session is no longer stalled.
-      this.stallBySession.delete(agent.session.id);
-      measurement = meter.measure(agent.session, header);
-      // A SWEEP does not stop on re-clearing the threshold — that is exactly the
-      // tick this key exists to remove. It stops when the raw prefix is drained
-      // (the next selection returns null) or when its pass budget is spent.
-      if (!sweep && measurement.totalTokens < spec.thresholdTokens) return result;
-      passes += 1;
-    }
-    // Still above threshold after the allowed attempts. Before calling that a
-    // failure, ask whether any further compaction is even possible: when the
-    // threshold sits below the non-compactable baseline (system prompt, tool
-    // definitions, retained tail) there is nothing left to compact, and
-    // reporting a failure every step forever is not a diagnosis - it is noise
-    // that hides real ones. Measured: thresholdRatio 0.002 puts the threshold at
-    // 512 tokens under a ~9k baseline, and the engine retried every single step.
-    // Same floor the loop above uses: without it this probe reports the tiny
-    // range the loop just refused as "still compactable" and the error survives.
-    const remaining = selectCompactableRange(agent.session, measurement, spec.retainTokens, this.config.summaryFloorTokens, this.config.leafSpanTokens, this.config.condensationFanin);
-    if (remaining === null) {
-      engineDebug(
-        this.config,
-        `pressure exhausted: ${measurement.totalTokens} >= ${spec.thresholdTokens} but nothing is compactable (baseline is above the threshold; lower it or accept this size)`
-      );
-      return result;
-    }
-    // A sweep that ran out of budget is a PARTIAL progress report, not a failure:
-    // lcm-x records the same stop reasons and lets the next turn continue. It is
-    // only a failure when nothing was written at all, which the loop above already
-    // turned into a return/throw.
-    if (sweep && result !== null) {
-      engineDebug(
-        this.config,
-        `sweep stopped (${sweepStop.length > 0 ? sweepStop : "pass_budget_exhausted"}) after ${passes} leaf pass(es): ${measurement.totalTokens} tokens, target ${sweepFloorTokens}, threshold ${spec.thresholdTokens}; ${measurement.totalTokens <= sweepFloorTokens ? "target met" : "the next pass continues"}`
-      );
-      return result;
-    }
-    throw new Error(`compaction still above threshold after ${spec.compactionRetries + 1} compaction attempts (${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`);
+    });
   }
   /**
    * Compact one inclusive positional range from the agent-owned surface using
@@ -1915,6 +1901,127 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param sourceCommandId - initiating command identity for presentation correlation.
    * @returns the committed result, or `null` when no safe useful range exists.
    */
+  /**
+   * Run compaction passes under ONE entry policy.
+   *
+   * The two entry points differ in WHICH policy they choose and in nothing else.
+   * The pass economics — plan the next leaf/batch from the current measurement, pay
+   * for its summary calls concurrently, commit them oldest first through one durable
+   * transaction each, re-measure, and account for the stop — live here once, so a
+   * change to the shape of a pass cannot land on the automatic sweep and miss
+   * `/compact` (or the other way round, which is how the manual path once shipped
+   * with a leaf cap of 0 and swallowed the whole surface in one call).
+   *
+   * The two policies:
+   *   - sweep — a threshold crossing: a pass budget, a hard clock and an optional
+   *     soft clock, a reclaim target, and batches of up to PARALLEL_LEAF_LIMIT leaves.
+   *   - manual — `/compact`, the nightly sweep and a forced idle pass: no pass cap
+   *     and no clock of its own (the operator asked for the whole backlog, measured:
+   *     26 leaves at 22-108 s each), no reclaim target, the retention the automatic
+   *     path prices, and each commit labelled with the command id and flushed.
+   *
+   * What the loop must NOT own is the un-timed run: a policy that wants a clock or a
+   * cap supplies it through `admit`/`passBudget`, and one that does not says so by
+   * returning `null` forever. Nothing here invents a default.
+   *
+   * Every short-circuit hook (`onEmptyPlan`, `afterCommit`, `onPartialStop`) answers
+   * with either `{ value }` — return this to the caller now — or `{ stop }` — end the
+   * pass loop with that stop reason, which `onExhausted` then reports. A hook that
+   * returned `undefined` is treated as "not applicable" and is never read as a stop.
+   * @param agent - agent whose session is measured and compacted.
+   * @param signal - cancellation signal; a batch relays it to its in-flight bodies.
+   * @param policy - the entry policy; see `compactPressure` and `compactNow`.
+   * @returns the policy's answer: the last compaction result, `null`, or whatever a
+   *   short circuit decides.
+   */
+  async runCompactionPasses(agent, signal, policy) {
+    const meter = this.ctx.tokenMeter;
+    let measurement = policy.baseline;
+    let leafWallMs = this.config.leafEstimateFloorSeconds * 1000;
+    let passes = 0;
+    let result = null;
+    let stopReason = "";
+    const startedAt = Date.now();
+    const snap = () => ({ passes, now: Date.now(), measurement, leafWallMs, result, startedAt });
+    while (passes < policy.passBudget) {
+      // The admission test is the policy's: the sweep's three clocks and its reclaim
+      // target, or nothing at all for a manual pass. A reason is final; `null` admits.
+      const refused = policy.admit(snap());
+      if (refused !== null) {
+        stopReason = refused;
+        break;
+      }
+      const planWidth = policy.planWidth(passes);
+      const plan = selectCompactableRanges(
+        agent.session,
+        measurement,
+        policy.retainTokens,
+        policy.minTokens,
+        this.config.leafSpanTokens,
+        this.config.condensationFanin,
+        planWidth
+      );
+      if (plan.length === 0) {
+        // The answer differs by entry: the sweep arms a no-progress hold (or refuses
+        // a model switch), a manual pass is simply done. The policy decides, and it
+        // may also raise — a refusal has to explain itself.
+        //
+        // Both return shapes are honoured here: `{ value }` answers the caller
+        // immediately, `{ stop }` ends the pass loop with that reason so
+        // `onExhausted` still sees it. Reading only `.value` would swallow a stop
+        // reason into `undefined`, which is how a partial pass becomes a silent one.
+        const verdict = policy.onEmptyPlan({ ...snap(), plan });
+        if ("value" in verdict) return verdict.value;
+        stopReason = verdict.stop;
+        break;
+      }
+      policy.afterPlan({ ...snap(), plan, planWidth });
+      if (plan.length > 1) {
+        // A real batch: the bodies are paid for at once, the commits land in surface
+        // order, and the next pass plans against the surface they produced. A batch
+        // that commits nothing because the target was already met is not progress to
+        // report — the loop's own admission test above answers that on the next pass.
+        const batchStarted = Date.now();
+        const batch = await this.sweepLeafBatch(agent, plan, signal, policy.batchLimits(snap()));
+        passes += batch.committed;
+        measurement = batch.measurement;
+        if (batch.result !== null) result = batch.result;
+        leafWallMs = policy.leafWallAfter(Date.now() - batchStarted, batch.committed);
+        if (batch.stopReason.length > 0) {
+          // A batch that stopped early stopped for a reason; the policy turns it into
+          // "this pass is over" (sweep: report it) or into an answer (manual).
+          const verdict = policy.onPartialStop(batch.stopReason, { ...snap(), plan, committed: batch.committed });
+          if ("value" in verdict) return verdict.value;
+          stopReason = verdict.stop;
+          break;
+        }
+        continue;
+      }
+      const range = plan[0];
+      const leafStarted = Date.now();
+      // The COMMIT SHAPE is the policy's, because the two genuinely differ: the sweep
+      // commits inside the live turn ("whole-surface" stability), a manual pass is a
+      // between-turns transaction labelled with the command and flushed.
+      result = policy.serialLeaf === undefined
+        ? await this.compactRegion(range.start, range.end, agent, signal)
+        : await policy.serialLeaf({ range, agent, signal });
+      leafWallMs = policy.leafWallAfter(Date.now() - leafStarted, 1);
+      // A stored checkpoint is the one unambiguous progress signal, and lcm-x clears
+      // its hold on exactly that. Anything that reaches here has a new node on the
+      // surface, so the session is no longer stalled.
+      // Optional chain: a fixture-shaped engine need not carry the hold map, and a
+      // manual pass never arms it.
+      this.stallBySession?.delete(agent.session.id);
+      measurement = meter.measure(agent.session, policy.header);
+      // A pass that has done its job may answer right here: a retry-budget pass (a
+      // model switch, a forced single pass) is done the moment it re-clears the
+      // threshold, and a SWEEP must not stop on that tick.
+      const done = policy.afterCommit({ ...snap(), plan });
+      if (done !== undefined) return done.value;
+      passes += 1;
+    }
+    return policy.onExhausted({ ...snap(), stopReason });
+  }
   compactNow(agent, signal, sourceCommandId) {
     try {
       return agent.runMaintenance(async (agentSignal) => {
@@ -1943,8 +2050,10 @@ export class LcmCompactionEngine extends CompactionEngine {
           // back into the log, and 95% of the window consumed at 950k with nothing
           // left for output.
           //
-          // So: leaves, and the hard clock bounds the pass. The soft target is 0
-          // because the operator asked for this explicitly.
+          // So: leaves, and NO clock bounds the pass. There is no pass cap and no
+          // deadline, and the soft target is 0, because the operator asked for the
+          // whole backlog explicitly. The rolling estimate the loop keeps (below) is a
+          // display figure for the log and the progress line, never an admission gate.
           //
           // The fresh tail is NOT zero. lcm-x protects it unconditionally: `force`
           // clears only the SOFT TIME clock (`compaction.py:2250-2251`), while the
@@ -1998,131 +2107,139 @@ export class LcmCompactionEngine extends CompactionEngine {
           //
           // So: plan the leaves from the span, price them with the measured per-leaf
           // wall, and let the estimate grow as leaves are measured. The configured
-          // sweep budget stays as a FLOOR, so a short session keeps a usable window.
+          // sweep budget is only a FLOOR for that estimate (so a short session keeps a
+          // usable window), never a stop rule: nothing here refuses a leaf for the
+          // clock's sake, and an admitted batch finishes its plan.
           const plannedLeaves = Math.max(
             1,
             Math.ceil(Math.max(0, measurement.totalTokens - retainTokens) / Math.max(1, this.config.leafSpanTokens))
           );
           const reserveMs = this.config.fullSweepReserveSeconds * 1000;
-          let leafWallMs = this.config.leafEstimateFloorSeconds * 1000;
           const startedAt = Date.now();
-          let passes = 0;
-          let result = null;
           let deadline = startedAt;
-          for (;;) {
-            operationSignal.throwIfAborted();
-            const current = this.ctx.tokenMeter.measure(agent.session);
-            // minTokens stays 0: the operator asked for this pass explicitly, and a
-            // prefix shorter than the summary floor is still theirs to compact.
-            //
+          let estimatedTotal = plannedLeaves;
+          let progress;
+          // Manual compaction's own commit shape: it is not a turn, it is labelled
+          // with the command that asked for it, and each commit is flushed.
+          const commitOptions = () => ({
+            owner: null,
+            ...sourceCommandId === undefined ? {} : { sourceCommandId },
+            flush: async () => {
+              await this.ctx.sessions.flush(agent.session);
+            }
+          });
+          // The pass loop itself is the sweep's: the SAME plan → batch → ordered
+          // commit → re-measure → stop accounting. Everything below is only what a
+          // manual request decides differently, and none of it is a clock:
+          //   - no pass cap and no deadline (the operator asked for the whole backlog);
+          //   - minTokens 0 — a prefix shorter than the summary floor is still theirs
+          //     to compact;
+          //   - no reclaim target, so the admitted batch finishes its plan;
+          //   - each leaf committed between turns, labelled and flushed.
+          // The rolling deadline `afterPlan` computes is a WORKLOAD ESTIMATE for the
+          // log line and the progress text, never an admission gate: a finite backlog
+          // that gets slower still owes its remaining leaves. Cancellation and the
+          // bounded per-request retries are what terminate a failing pass.
+          return await this.runCompactionPasses(agent, operationSignal, {
+            mode: "manual",
+            baseline: measurement,
+            // No routed envelope of its own: the fresh tail was priced above, and the
+            // surface is measured exactly the way the old manual loop measured it.
+            header: undefined,
+            passBudget: Number.POSITIVE_INFINITY,
+            retainTokens,
+            minTokens: 0,
+            planWidth: () => PARALLEL_LEAF_LIMIT,
+            admit: () => null,
             // The leaves are INDEPENDENT spans of the same prefix, exactly as in an
             // automatic sweep, so a manual pass plans a batch too and pays for its
-            // summary calls concurrently. What differs is only the stop rule: manual
-            // has no reclaim target (floor 0 below), and its clock is the work it was
-            // asked to do rather than a fixed sweep budget. Measured 2026-12-07 on a
-            // real /compact: six leaves at 20-25 s each ran strictly one after another
-            // for about nine minutes of wall clock; four in flight turns the same six
-            // into roughly three minutes with no change to a single leaf.
-            const plan = selectCompactableRanges(
-              agent.session,
-              current,
-              retainTokens,
-              0,
-              this.config.leafSpanTokens,
-              this.config.condensationFanin,
-              PARALLEL_LEAF_LIMIT
-            );
-            if (plan.length === 0) return result;
-            // Reprice only REMAINING work. The old formula repriced all elapsed
-            // time at the latest (possibly faster) rate and moved the deadline back.
-            const remainingLeaves = Math.max(plan.length, Math.ceil(Math.max(0, current.totalTokens - retainTokens) / Math.max(1, this.config.leafSpanTokens)));
-            deadline = manualBudget({ startedAt, now: Date.now(), remainingLeaves,
-              batchWidth: plan.length, leafWallMs, reserveMs, previousDeadline: deadline,
-              floorMs: this.config.fullSweepMaxSeconds * 1000 });
-            const estimatedTotal = Math.max(plannedLeaves, passes + remainingLeaves);
-            // The cumulative figure, in HEURISTIC tokens end to end.
-            //
-            // Two terms, and both have to be the price the surface actually folds:
-            //
-            //   already committed - `measurement` is the PASS baseline and
-            //     `prepared.measurement` is re-measured inside this commit
-            //     (`prepareCompaction`), so the difference already covers every leaf
-            //     committed before this one - including the earlier leaves of the
-            //     same batch, which is why the number keeps climbing within a batch;
-            //   this leaf         - the surface has not folded it yet at the moment
-            //     the line is written, so it is added here at the FRAMED price
-            //     (`framedTokenCount`, the same number the meter folds). Pricing it
-            //     at the summary BODY instead over-reported by the header, the intro
-            //     line, the retention footer and this line: measured 11 725 against
-            //     11 409 over fifteen leaves, 2.8% high and growing.
-            //
-            // `prepared.shadowedRouteTokenCount` is deliberately NOT used: that is
-            // the route price and the shrink gate's comparison basis, not a surface
-            // size. `shadowedTokenCount`, `framedTokenCount` and the measured totals
-            // are all the heuristic estimator's numbers.
-            const progress = (offset) => (prepared, compiled, framedTokens) => {
-              const replacement = framedTokens ?? compiled?.stats?.tokens ?? 0;
-              const reclaimed = (measurement.totalTokens - prepared.measurement.totalTokens)
-                + (prepared.shadowedTokenCount - replacement);
-              return `手动压缩进度：已压 ${passes + offset}/约${estimatedTotal} 片；累计用时 ${Math.round((Date.now() - startedAt) / 1000)}s；累计回收 ~${Math.max(0, reclaimed)} tokens；剩余原文保留。`;
-            };
-            engineDebug(this.config, `manual budget: elapsed=${Date.now() - startedAt}ms remaining≈${remainingLeaves} width=${plan.length} unit=${leafWallMs}ms deadline=${deadline - startedAt}ms`);
-            // This rolling deadline is a workload estimate, not an independent hard
-            // timeout: a finite backlog may get slower without losing its remaining
-            // leaves. Cancellation and bounded per-request retries terminate failures.
-            // Manual compaction's own commit shape: it is not a turn, it is labelled
-            // with the command that asked for it, and each commit is flushed.
-            const commitOptions = {
-              owner: null,
-              ...sourceCommandId === undefined ? {} : { sourceCommandId },
-              flush: async () => {
-                await this.ctx.sessions.flush(agent.session);
-              }
-            };
-            if (plan.length > 1) {
-              const batchStarted = Date.now();
-              const batch = await this.sweepLeafBatch(agent, plan, operationSignal, {
-                // Finish an admitted batch: a slow/retried body must not cause its
-                // already-generated siblings to be discarded by a stale estimate.
-                // Agent cancellation and bounded stream retries still apply.
-                deadline: Number.POSITIVE_INFINITY,
-                progress,
-                // Manual has no target to reclaim: the operator asked for the backlog,
-                // so the admitted batch finishes its plan, never a reclaim floor.
-                floorTokens: 0,
-                commitOptions
-              });
-              passes += batch.committed;
-              if (batch.result !== null) result = batch.result;
-              // The per-leaf wall the deadline estimate uses: a batch's wall is four
-              // calls overlapped, so divide by what it actually committed.
-              leafWallMs = Math.max(
-                Math.round((Date.now() - batchStarted) / Math.max(1, batch.committed)),
-                this.config.leafEstimateFloorSeconds * 1000
+            // summary calls concurrently. Measured 2026-12-07 on a real /compact: six
+            // leaves at 20-25 s each ran strictly one after another for about nine
+            // minutes of wall clock; four in flight turns the same six into roughly
+            // three minutes with no change to a single leaf.
+            afterPlan: ({ passes, measurement: current, leafWallMs, plan }) => {
+              // Reprice only REMAINING work. The old formula repriced all elapsed
+              // time at the latest (possibly faster) rate and moved the deadline back.
+              const remainingLeaves = Math.max(plan.length, Math.ceil(Math.max(0, current.totalTokens - retainTokens) / Math.max(1, this.config.leafSpanTokens)));
+              deadline = manualBudget({ startedAt, now: Date.now(), remainingLeaves,
+                batchWidth: plan.length, leafWallMs, reserveMs, previousDeadline: deadline,
+                floorMs: this.config.fullSweepMaxSeconds * 1000 });
+              estimatedTotal = Math.max(plannedLeaves, passes + remainingLeaves);
+              // The cumulative figure, in HEURISTIC tokens end to end.
+              //
+              // Two terms, and both have to be the price the surface actually folds:
+              //
+              //   already committed - `measurement` is the PASS baseline and
+              //     `prepared.measurement` is re-measured inside this commit
+              //     (`prepareCompaction`), so the difference already covers every leaf
+              //     committed before this one - including the earlier leaves of the
+              //     same batch, which is why the number keeps climbing within a batch;
+              //   this leaf         - the surface has not folded it yet at the moment
+              //     the line is written, so it is added here at the FRAMED price
+              //     (`framedTokenCount`, the same number the meter folds). Pricing it
+              //     at the summary BODY instead over-reported by the header, the intro
+              //     line, the retention footer and this line: measured 11 725 against
+              //     11 409 over fifteen leaves, 2.8% high and growing.
+              //
+              // `prepared.shadowedRouteTokenCount` is deliberately NOT used: that is
+              // the route price and the shrink gate's comparison basis, not a surface
+              // size. `shadowedTokenCount`, `framedTokenCount` and the measured totals
+              // are all the heuristic estimator's numbers.
+              progress = (offset) => (prepared, compiled, framedTokens) => {
+                const replacement = framedTokens ?? compiled?.stats?.tokens ?? 0;
+                const reclaimed = (measurement.totalTokens - prepared.measurement.totalTokens)
+                  + (prepared.shadowedTokenCount - replacement);
+                return `手动压缩进度：已压 ${passes + offset}/约${estimatedTotal} 片；累计用时 ${Math.round((Date.now() - startedAt) / 1000)}s；累计回收 ~${Math.max(0, reclaimed)} tokens；剩余原文保留。`;
+              };
+              engineDebug(this.config, `manual budget: elapsed=${Date.now() - startedAt}ms remaining≈${remainingLeaves} width=${plan.length} unit=${leafWallMs}ms deadline=${deadline - startedAt}ms`);
+            },
+            batchLimits: () => ({
+              // Finish an admitted batch: a slow/retried body must not cause its
+              // already-generated siblings to be discarded by a stale estimate.
+              // Agent cancellation and bounded stream retries still apply.
+              deadline: Number.POSITIVE_INFINITY,
+              progress,
+              // Manual has no target to reclaim: the operator asked for the backlog,
+              // so the admitted batch finishes its plan, never a reclaim floor.
+              floorTokens: 0,
+              commitOptions: commitOptions()
+            }),
+            // The per-leaf wall the deadline estimate uses: a batch's wall is four
+            // calls overlapped, so divide by what it actually committed.
+            leafWallAfter: (measuredMs, committed) => Math.max(
+              Math.round(measuredMs / Math.max(1, committed)),
+              this.config.leafEstimateFloorSeconds * 1000
+            ),
+            onEmptyPlan: ({ result }) => ({ value: result }),
+            // No threshold to re-clear: a manual pass is over when the planner has
+            // nothing left, which `onEmptyPlan` answers. A model switch's budget is
+            // NOT manual semantics — it is a fixed pass count with its own refusal.
+            afterCommit: () => undefined,
+            onPartialStop: (stopReason, { committed, passes, plan, result }) => {
+              engineDebug(
+                this.config,
+                `manual batch stopped (${stopReason}) after ${committed} leaf/leaves of ${plan.length} planned, ${passes}/${plannedLeaves} done`
               );
-              if (batch.stopReason.length > 0) {
-                engineDebug(
-                  this.config,
-                  `manual batch stopped (${batch.stopReason}) after ${batch.committed} leaf/leaves of ${plan.length} planned, ${passes}/${plannedLeaves} done`
-                );
-                return result;
-              }
-              continue;
-            }
-            const range = plan[0];
-            const leafStarted = Date.now();
-            result = await compactSurfaceRegion(this.regionDependencies(), agent.session, range.start, range.end, agent, {
-              owner: null,
-              stability: "selected-span",
-              progress: progress(1),
-              ...sourceCommandId === undefined ? {} : { sourceCommandId },
-              flush: async () => {
-                await this.ctx.sessions.flush(agent.session);
-              }
-            }, operationSignal);
-            leafWallMs = Math.max(Date.now() - leafStarted, this.config.leafEstimateFloorSeconds * 1000);
-            passes += 1;
-          }
+              return { value: result };
+            },
+            serialLeaf: ({ range, agent: owned, signal: leafSignal }) => compactSurfaceRegion(
+              this.regionDependencies(),
+              owned.session,
+              range.start,
+              range.end,
+              owned,
+              {
+                owner: null,
+                stability: "selected-span",
+                ...progress === undefined ? {} : { progress: progress(1) },
+                ...sourceCommandId === undefined ? {} : { sourceCommandId },
+                flush: async () => {
+                  await this.ctx.sessions.flush(owned.session);
+                }
+              },
+              leafSignal
+            )
+          });
         } catch (error) {
           if (agentSignal.aborted && operationSignal.reason === agentSignal.reason) throw new ManualCompactionError("cancelled", "manual compaction was cancelled", { cause: error });
           operationSignal.throwIfAborted();

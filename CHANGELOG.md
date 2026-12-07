@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.41.0 — 2026-12-08 — shared compaction passes and usage you can verify
+
+Manual `/compact` and automatic sweeps now share one plan → summarize → ordered-commit loop; each entry keeps its own stop policy, and manual batches finish the work they have already admitted. The insight view adds provider-reported usage coverage, a clearly labelled observed-field subtotal, and event-clock percentiles in seconds. Missing cache-write and price metadata remain explicitly unknown; nothing is presented as a complete bill without all required fields.
+
+The LCM panel now places live engine values and usage status up front, distinguishes full-session from recent-window counts, uses purpose-specific charts, and keeps unknown values unavailable rather than drawing them as zero. Sortable tables and collapsible cards retain keyboard access.
+
+### Fixed
+
+- Honour both `{ value }` and `{ stop }` policy results when a compaction pass has no range.
+- Keep App usage and wall-clock statistics aligned to each session’s recent 30-checkpoint window; session detail remains full-history.
+- Report wall-clock durations in seconds, with millisecond-scale commits displayed in milliseconds.
+
 ## 0.39.0 — 2026-11-17 — the structure view says which boxes are still in the window
 
 A checkpoint is not context. A root checkpoint still stands on the surface and its kept

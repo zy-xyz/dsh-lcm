@@ -301,9 +301,297 @@ export function checkpointTree(events) {
   return { roots, total: bySurfaceSeq.size };
 }
 
+/** A finite number: the gate every provider field must pass before it counts. */
+function isFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/**
+ * Session event timestamps are MILLISECONDS (`event.time`, Date.now()-shaped).
+ *
+ * Every interval this module reports is normalized HERE, at the source, so a
+ * consumer never has to guess: wall-clock values are SECONDS (12_000 ms -> 12,
+ * 4 ms -> 0.004) and token counts are TOKENS. Converting at the boundary is what
+ * keeps a 12 s prep and a 4 ms commit comparable with the timers people quote.
+ * @param milliseconds - a raw event-timestamp delta.
+ * @returns the same interval in seconds.
+ */
+function secondsOf(milliseconds) {
+  return milliseconds / 1000;
+}
+
+/**
+ * Percentiles over a small numeric sample, nearest-rank style.
+ * @param values - finite seconds; empty input yields nulls.
+ * @returns `{ p50, p95, samples }`.
+ */
+export function percentileOf(values) {
+  const known = values.filter((value) => isFiniteNumber(value)).sort((a, b) => a - b);
+  if (known.length === 0) return { p50: null, p95: null, samples: 0 };
+  const at = (q) => known[Math.min(known.length - 1, Math.max(0, Math.ceil(q * known.length) - 1))];
+  return { p50: at(0.5), p95: at(0.95), samples: known.length };
+}
+
+/**
+ * Fold per-session observability payloads into one APP-level aggregate.
+ *
+ * Additive fields sum; coverage recomputes from the row counts; `billed` survives
+ * only when EVERY folded session could compute it (one unknown makes the aggregate
+ * unknown). Wall-clock percentiles are NOT averaged across sessions — averaging
+ * percentiles of different populations invents a number nobody measured — so the
+ * aggregate carries nulls and the UI directs readers to the per-session rows.
+ *
+ * The counting fields fold additively, and their UNIT matters: `completeness.fields`
+ * counts ROWS THAT REPORTED THE FIELD, so the aggregate is the sum of the folded
+ * sessions' own bounded row counts (`recent` windows for the App view) — not a
+ * deduplicated row count, not one session's coverage, and not a token or money
+ * figure. A field that no session reported stays 0 while its subtotal
+ * (`input`/`cacheWrite`/…) stays null: "zero rows reported this" and "zero tokens"
+ * are different statements, and this payload never lets one read as the other.
+ * @param parts - observability payloads from {@link observabilityOf}.
+ * @returns the aggregate, same shape, `wall` intentionally null.
+ */
+export function foldObservability(parts) {
+  if (parts.length === 0) return null;
+  let count = 0; let matched = 0; let withUsage = 0;
+  let inputSeen = 0; let outputSeen = 0;
+  let input = 0; let output = 0; let cacheRead = 0; let cacheWrite = 0; let providerTotal = 0;
+  let withInput = 0; let withOutput = 0;
+  let withRead = 0; let withWrite = 0; let withTotal = 0;
+  let observedSeen = 0; let observed = 0;
+  let billed = 0; let allBilled = true;
+  let billedRows = 0; let allComplete = true;
+  for (const part of parts) {
+    const usage = part?.usage ?? {};
+    count += usage.count ?? 0;
+    matched += usage.matched ?? 0;
+    withUsage += usage.withUsage ?? 0;
+    if (usage.input !== null && usage.input !== undefined) { input += usage.input; inputSeen += 1; }
+    if (usage.output !== null && usage.output !== undefined) { output += usage.output; outputSeen += 1; }
+    if (usage.cacheRead !== null && usage.cacheRead !== undefined) { cacheRead += usage.cacheRead; withRead += 1; }
+    if (usage.cacheWrite !== null && usage.cacheWrite !== undefined) { cacheWrite += usage.cacheWrite; withWrite += 1; }
+    if (usage.providerTotal !== null && usage.providerTotal !== undefined) { providerTotal += usage.providerTotal; withTotal += 1; }
+    // The subtotal is folded the same way: a session that observed the field
+    // contributes, one that did not contributes NOTHING (never a zero row).
+    if (usage.observed !== null && usage.observed !== undefined) { observed += usage.observed; observedSeen += 1; }
+    if (usage.billed !== null && usage.billed !== undefined) billed += usage.billed;
+    else allBilled = false;
+    const completeness = usage.completeness ?? {};
+    billedRows += completeness.billedRows ?? 0;
+    if (completeness.billedComplete !== true) allComplete = false;
+  }
+  return {
+    usage: {
+      count,
+      matched,
+      withUsage,
+      coverage: count === 0 ? null : matched / count,
+      providerTotal: withTotal === 0 ? null : providerTotal,
+      input: inputSeen === 0 ? null : input,
+      output: outputSeen === 0 ? null : output,
+      cacheRead: withRead === 0 ? null : cacheRead,
+      cacheWrite: withWrite === 0 ? null : cacheWrite,
+      // Subtotal over observed fields across the folded sessions — the same
+      // "not a billed total" rule as the per-session payload.
+      observed: observedSeen === 0 ? null : observed,
+      billed: allBilled ? billed : null,
+      completeness: {
+        rows: matched,
+        billedRows,
+        // Complete only when EVERY folded session was complete: one session that
+        // never saw cacheWrite makes the aggregate incomplete, which is exactly the
+        // situation this profile is in.
+        billedComplete: matched > 0 && allComplete && allBilled,
+        // SUM OF PER-SESSION ROW COUNTS — the aggregate counts each folded session's
+        // own bounded rows and adds them, so it is "how many session-windows reported
+        // this field", NOT a deduplicated row count, NOT a share of one session, and
+        // NOT a token or money value. Two sessions reporting the same field count
+        // twice; a field no session reported stays 0 while its subtotal stays null.
+        fields: { input: inputSeen, output: outputSeen, cacheRead: withRead, cacheWrite: withWrite, total: withTotal }
+      }
+    },
+    wall: { prep: { p50: null, p95: null, samples: 0 }, commit: { p50: null, p95: null, samples: 0 } }
+  };
+}
+
+/**
+ * Aggregate the provider usage and the event wall-clock the logs ALREADY carry.
+ *
+ * Pure analysis over the events this module already reads — no new I/O, no model
+ * call, no config. Two products, kept apart on purpose:
+ *
+ * - `usage`: provider-reported tokens, summed ONLY over rows that actually carry
+ *   the field. A missing field stays `null` (unknown), never 0. `billed` is the
+ *   four-field contract (inputTokens + cacheReadTokens + cacheWriteTokens +
+ *   outputTokens) and is computed only when EVERY matched row carries ALL FOUR as
+ *   finite numbers — one gap makes the sum an undercount, so it is reported as
+ *   `null`. `total` is the provider's own `totalTokens` where reported; it is NOT
+ *   the billed total and the payload labels it `providerTotal` so the UI cannot
+ *   mislabel it.
+ * - `wall`: event-timestamp intervals per compaction — start→summary (prep + model
+ *   call wall time) and summary→end (commit wall time), reported in SECONDS because
+ *   event timestamps are milliseconds (12_000 ms -> 12, 4 ms -> 0.004). These are
+ *   ENDPOINT clock deltas, NOT pure inference latency or TTFT; the payload says so.
+ *   Events are never merged or reordered: intervals are computed per compactionId
+ *   in log order, one pair each.
+ *
+ * @param events - the session log in seq order.
+ * @param rows - checkpoint rows from {@link checkpointRows} (seq alignment).
+ * @param bounds - optional `{ seqs }` restricting which rows feed the usage sums
+ *   (the App view passes the recent window; the session view passes all).
+ * @returns `{ usage: { count, withUsage, coverage, providerTotal, input, output,
+ *   cacheRead, cacheWrite, observed, billed, completeness, bySeq },
+ *   wall: { prep, commit } }`, with `count`/`coverage`/`bySeq` scoped by
+ *   `bounds`, token fields in tokens, and wall intervals in seconds.
+ *   `completeness.rows`/`billedRows`/`fields.*` are ROW COUNTS over that same scoped
+ *   set — a session report counts that session's rows in scope — never tokens and
+ *   never a cross-session or global coverage number.
+ */
+export function observabilityOf(events, rows, bounds = null) {
+  // Usage rows are keyed by the SUMMARY event's seq (the identity a checkpoint
+  // row carries); wall-clock pairs are keyed by compactionId. One compaction one
+  // pair, in log order — nothing is merged or reordered.
+  const summariesById = new Map();
+  const summariesBySeq = new Map();
+  const starts = new Map();
+  const ends = new Map();
+  for (const event of events) {
+    if (event.type === "compaction/summary" && typeof event.time === "number") {
+      if (!summariesById.has(event.data?.compactionId)) summariesById.set(event.data?.compactionId, event);
+      if (!summariesBySeq.has(event.seq)) summariesBySeq.set(event.seq, event);
+    } else if (event.type === "compaction/start" && typeof event.time === "number") {
+      if (!starts.has(event.data?.compactionId)) starts.set(event.data?.compactionId, event);
+    } else if (event.type === "compaction/end" && typeof event.time === "number") {
+      if (!ends.has(event.data?.compactionId)) ends.set(event.data?.compactionId, event);
+    }
+  }
+  // Usage sums walk the CHECKPOINT rows so the numbers line up with the table the
+  // panel shows, and `bounds` restricts BOTH SIDES of the fraction: a bounded view
+  // (the App recent slice) counts only the rows inside its window, so a window
+  // holding one row reports "1 of 1" coverage, never "1 of the session's 10".
+  const scoped = bounds === null ? rows : rows.filter((row) => bounds.seqs.has(row.seq));
+  let matched = 0; let withUsage = 0;
+  let input = 0; let output = 0; let cacheRead = 0; let cacheWrite = 0; let providerTotal = 0;
+  let withInput = 0; let withOutput = 0;
+  let withRead = 0; let withWrite = 0; let withTotal = 0;
+  let fullyBilled = 0;
+  const bySeq = {};
+  for (const row of scoped) {
+    const usage = summariesBySeq.get(row.seq)?.data?.usage;
+    if (usage === undefined || usage === null) continue;
+    matched += 1;
+    const seqUsage = {};
+    if (isFiniteNumber(usage.inputTokens)) { input += usage.inputTokens; withInput += 1; seqUsage.inputTokens = usage.inputTokens; }
+    if (isFiniteNumber(usage.outputTokens)) { output += usage.outputTokens; withOutput += 1; seqUsage.outputTokens = usage.outputTokens; }
+    if (isFiniteNumber(usage.cacheReadTokens)) { cacheRead += usage.cacheReadTokens; withRead += 1; seqUsage.cacheReadTokens = usage.cacheReadTokens; }
+    if (isFiniteNumber(usage.cacheWriteTokens)) { cacheWrite += usage.cacheWriteTokens; withWrite += 1; seqUsage.cacheWriteTokens = usage.cacheWriteTokens; }
+    if (isFiniteNumber(usage.totalTokens)) { providerTotal += usage.totalTokens; withTotal += 1; seqUsage.totalTokens = usage.totalTokens; }
+    if (
+      isFiniteNumber(usage.inputTokens) && isFiniteNumber(usage.outputTokens) &&
+      isFiniteNumber(usage.cacheReadTokens) && isFiniteNumber(usage.cacheWriteTokens)
+    ) {
+      fullyBilled += 1;
+      bySeq[row.seq] = seqUsage;
+    } else if (Object.keys(seqUsage).length > 0) {
+      // Partial rows stay visible to the panel (it shows which fields exist) but
+      // never enter a billed total.
+      bySeq[row.seq] = seqUsage;
+    }
+    if (Object.keys(seqUsage).length > 0) withUsage += 1;
+  }
+  const coverage = scoped.length === 0 ? null : matched / scoped.length;
+  // Wall clock: one interval pair per compactionId, in log order, never merged.
+  // The window applies here TOO: a bounded variant (the App recent slice) must
+  // not report wall samples from compactions OUTSIDE its rows — the percentiles
+  // would describe history the table does not show. bounds.seqs carries SUMMARY
+  // seqs (checkpoint row identities), so membership is checked against the
+  // summary event's own seq.
+  // Both samples are SECONDS (see `secondsOf`): the log hands out milliseconds, and
+  // a consumer comparing these against a 12 s budget or a 4 ms commit must not have
+  // to divide first.
+  const prep = [];
+  const commit = [];
+  for (const [compactionId, summary] of summariesById) {
+    if (bounds !== null && !bounds.seqs.has(summary.seq)) continue;
+    const start = starts.get(compactionId);
+    const end = ends.get(compactionId);
+    // A negative interval means non-monotonic clocks, not a fast compaction. One
+    // bad timestamp poisons the WHOLE pair — a "commit" measured between two
+    // already-impossible points is still a bogus number — so a negative start side
+    // also drops the commit sample, and the sample counts say so honestly.
+    const startOk = start !== undefined && summary.time >= start.time;
+    const endOk = end !== undefined && end.time >= summary.time;
+    if (startOk) prep.push(secondsOf(summary.time - start.time));
+    // `endOk` already implies the end event exists, and the commit side needs its
+    // OWN monotonic pair: a skipped prep side (no start, or a start after the
+    // summary) must not produce a commit sample.
+    if (endOk && (start === undefined || startOk)) commit.push(secondsOf(end.time - summary.time));
+  }
+  // Field-observed subtotal: each field summed over the rows that carried it. This
+  // is NOT a billed total, and it must never be labelled as one: this profile's
+  // provider reports input, output and cacheRead but never cacheWrite, so the
+  // missing side is UNKNOWN, not zero. `completeness` names exactly what is missing
+  // so the panel can print a subtotal with its coverage instead of a fake total.
+  const observed = withInput === 0 && withOutput === 0 && withRead === 0 && withWrite === 0
+    ? null
+    : input + output + cacheRead + cacheWrite;
+  return {
+    usage: {
+      count: scoped.length,
+      matched,
+      withUsage,
+      coverage,
+      // The provider's own figure where reported, and ONLY over rows that carry it:
+      // NOT a billed total (the four-field sum may differ, and rows lacking
+      // totalTokens are excluded here, never zero-filled).
+      providerTotal: withTotal === 0 ? null : providerTotal,
+      input: withInput === 0 ? null : input,
+      output: withOutput === 0 ? null : output,
+      cacheRead: withRead === 0 ? null : cacheRead,
+      cacheWrite: withWrite === 0 ? null : cacheWrite,
+      // The subtotal over what the provider actually reported — see above.
+      observed,
+      // Billed exists only when EVERY matched row carried all four contract fields;
+      // one partial row (or one row the provider left out entirely) makes any sum an
+      // undercount, so it stays null rather than becoming a smaller number.
+      billed: matched === 0 || fullyBilled !== matched ? null : input + cacheRead + cacheWrite + output,
+      completeness: {
+        // Rows that carry usage, and how many of those carried ALL FOUR contract
+        // fields. Both are ROW COUNTS over THIS call's scoped row set (already narrowed
+        // by `bounds`), never tokens and never a cross-session figure.
+        rows: matched,
+        billedRows: fullyBilled,
+        billedComplete: matched > 0 && fullyBilled === matched,
+        // Per-field coverage as a ROW COUNT, not a token or money figure: how many rows
+        // of the scoped set carried the field. In a SESSION report that is this
+        // session's usage-bearing rows inside the scope (all of them for the full
+        // variant, the recent window only for `recent`); it is NOT a global or
+        // single-session coverage number and it makes "cacheWrite is never reported
+        // on this route" visible as a count instead of an implicit assumption. A field
+        // with no rows keeps count 0 while its SUBTOTAL (`input`/`cacheWrite`/…) stays
+        // null — 0 rows and 0 tokens are different statements.
+        fields: { input: withInput, output: withOutput, cacheRead: withRead, cacheWrite: withWrite, total: withTotal }
+      },
+      bySeq
+    },
+    wall: {
+      prep: percentileOf(prep),
+      commit: percentileOf(commit)
+    }
+  };
+}
+
 export function analyzeSession(events) {
   const rows = checkpointRows(events);
   const totals = summarizeCheckpoints(rows);
+  // SESSION scope = the WHOLE log: every checkpoint row feeds the usage sums and
+  // every compaction pair feeds the wall-clock percentiles. The App view is the
+  // one that narrows to the recent window, so the SAME pass also produces a
+  // bounded variant over the recent slice — one parse, two scopes, and the App
+  // aggregate never silently grows into full history.
+  const observability = observabilityOf(events, rows, { seqs: new Set(rows.map((row) => row.seq)) });
+  const recentRows = rows.slice(-30);
+  observability.recent = observabilityOf(events, recentRows, { seqs: new Set(recentRows.map((row) => row.seq)) });
   const byType = new Map();
   for (const event of events) byType.set(event.type, (byType.get(event.type) ?? 0) + 1);
   const first = events.find((event) => typeof event.time === "number");
@@ -318,7 +606,8 @@ export function analyzeSession(events) {
     days: dailyHistogram(rows),
     spans: spanHistogram(rows),
     tree: checkpointTree(events),
-    kinds: [...byType.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([type, count]) => ({ type, count }))
+    kinds: [...byType.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([type, count]) => ({ type, count })),
+    observability
   };
 }
 
@@ -334,6 +623,10 @@ export function analyzeApplication(sessions) {
   const rows = [];
   let events = 0;
   let unreadable = 0;
+  // APP scope = each session's RECENT slice (the same 30 rows as the table),
+  // folded into one aggregate via the per-session observability.recent payload. A session whose report is null is a gap,
+  // never a zero.
+  const observabilityParts = [];
   for (const session of sessions) {
     if (session.report === null) {
       unreadable += 1;
@@ -341,6 +634,10 @@ export function analyzeApplication(sessions) {
     }
     events += session.report.events;
     for (const row of session.report.recent) rows.push(row);
+    // APP scope = the per-session RECENT slice (same 30 rows as the table), NOT
+    // the session's full history — the aggregate must agree with what the App
+    // table totals actually count.
+    if (session.report.observability?.recent !== undefined) observabilityParts.push(session.report.observability.recent);
   }
   const totals = summarizeCheckpoints(rows);
   return {
@@ -371,8 +668,12 @@ export function analyzeApplication(sessions) {
       threshold: session.threshold,
       checkpoints: session.report?.totals.count ?? null,
       ratio: session.report?.totals.ratio ?? null,
-      fallbacks: session.report?.totals.fallbacks ?? null
-    }))
+      fallbacks: session.report?.totals.fallbacks ?? null,
+      // Per-session observability rides along so the table can show coverage
+      // without a second pass over that session's log.
+      observability: session.report?.observability ?? null
+    })),
+    observability: foldObservability(observabilityParts)
   };
 }
 // ── embedding coverage ─────────────────────────────────────────────────────

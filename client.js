@@ -51,6 +51,8 @@ window.__ModuleLoader__.load({
         loading: 'Reading session logs…',
         offline: 'The insight endpoint did not answer. Restart dsh if the bundle was just installed.',
         checkpoints: 'Checkpoints',
+        checkpointsRecent: 'Checkpoints (recent window)',
+        colCheckpointsFull: 'Checkpoints (full history)',
         ratio: 'Compression',
         saved: 'Removed',
         kept: 'Kept',
@@ -111,6 +113,8 @@ window.__ModuleLoader__.load({
         progressReclaimedLabel: 'reclaimed',
         estimated: 'Estimated from checkpoint bodies; spans are engine-recorded.',
         noPressure: 'No session is loaded in this process, so live pressure is unavailable.',
+        pressureNote: '% of the compaction threshold; red is over',
+        pressureUnknown: 'unknown',
         noSession: 'No session is open. Open one and this window follows it.',
         context: 'Context',
         rawMessages: 'Raw messages',
@@ -122,6 +126,48 @@ window.__ModuleLoader__.load({
         colDepth: 'd',
         colSession: 'session',
         colTokens: 'tokens',
+        colModel: 'model',
+        liveParamsTitle: 'Live values',
+        liveParamsNote: 'Values the running engine resolved right now (read live from /lcm-insight/config), not the source defaults. The source defaults and the live values drift whenever an override is set.',
+        paramThreshold: 'trigger',
+        paramSweepBudget: 'sweep budget',
+        paramSweepShare: 'reclaim target',
+        paramLeafSpan: 'leaf span',
+        paramSummaryCap: 'summary cap',
+        paramRetries: 'retry budget',
+        paramModel: 'summary model',
+        obsTitle: 'Usage & cost',
+        obsReclaimed: 'Reclaimed (est.)',
+        obsBilled: 'Billed tokens',
+        obsObserved: 'Reported tokens (subtotal)',
+        obsObservedTitle: 'Sum of the fields the provider actually reported. Missing fields are unknown, so this is NOT a complete billed total.',
+        obsCacheWriteUnreported: 'this route never reported cache-write',
+        obsNoObservations: 'no usage observations in this scope',
+        obsCost: 'Cost',
+        obsUnavailable: 'unavailable',
+        obsEstimate: 'estimated from checkpoint bodies (heuristic meter), not billed tokens',
+        obsUsageShort: 'no usage on these rows',
+        obsDurationShort: 'not enough samples',
+        obsCostShort: 'no price source',
+        obsUsageNote: 'Provider-reported tokens from the compaction events. Billed is the four-field sum and shows only when every measured row carries all four; provider total is the route\'s own totalTokens, a different figure.',
+        obsDurationNote: 'Endpoint-clock intervals per compaction: start→summary covers prep + model call, summary→end covers the commit. NOT pure inference latency or TTFT.',
+        obsProviderTotal: 'Provider total',
+        obsCoverage: 'usage coverage',
+        obsInput: 'input',
+        obsOutput: 'output',
+        obsCacheRead: 'cache read',
+        obsCacheWrite: 'cache write',
+        obsPrep: 'prep+call',
+        obsCommit: 'commit',
+        obsWallScope: 'session: full log · profile: per-session recent window',
+        obsWallAppNote: 'percentiles are per session; the aggregate does not average them',
+        obsCostNote: 'No real price source is wired, so no money figure is shown and none is guessed.',
+        obsScopeFull: 'scope: full session history',
+        obsScopeRecent: 'scope: recent 30 checkpoints per session',
+        obsRows: 'rows measured',
+        savedDaily: 'Saved per day (est.)',
+        filter: 'Filter',
+        liveParamsUnavailable: 'live values not available right now',
       },
       zh: {
         title: 'LCM 洞察',
@@ -143,6 +189,8 @@ window.__ModuleLoader__.load({
         loading: '正在读取会话日志…',
         offline: '洞察接口没有响应。若刚安装该 bundle，请重启 dsh。',
         checkpoints: '检查点',
+        checkpointsRecent: '检查点（近期窗口）',
+        colCheckpointsFull: '检查点（全量历史）',
         ratio: '压缩比',
         saved: '已移除',
         kept: '保留',
@@ -185,6 +233,50 @@ window.__ModuleLoader__.load({
         colDepth: '深度',
         colSession: '会话',
         colTokens: 'token',
+        colModel: '模型',
+        liveParamsTitle: '当前运行值',
+        liveParamsNote: '引擎此刻实际生效的值（实时读自 /lcm-insight/config），不是源码默认值。设过覆盖时两者会不同。',
+        paramThreshold: '触发线',
+        paramSweepBudget: '整轮预算',
+        paramSweepShare: '回收目标',
+        paramLeafSpan: '单叶跨度',
+        paramSummaryCap: '摘要上限',
+        paramRetries: '重试预算',
+        paramModel: '摘要模型',
+        obsTitle: '用量与费用',
+        obsReclaimed: '回收（估算）',
+        obsBilled: '计费 tokens',
+        obsObserved: '已上报 tokens（子合计）',
+        obsObservedTitle: '仅对 provider 实际上报的字段求和。缺失字段是未知，因此这不是完整的计费总额。',
+        obsCacheWriteUnreported: '该路由从未上报 cache-write',
+        obsNoObservations: '该口径内无 usage 观察样本',
+        obsCost: '费用',
+        obsUnavailable: '不可得',
+        obsEstimate: '按检查点正文启发式估算，非计费口径。',
+        obsUsageShort: '这些行无 usage',
+        obsDurationShort: '样本不足',
+        obsCostShort: '无真实价格来源',
+        obsUsageNote: '压缩事件上 provider 上报的 tokens。「计费」为四字段之和，仅当每条被测行四字段齐全才显示；provider total 是路由自报 totalTokens，口径不同。',
+        obsDurationNote: '端点时间戳间隔：start→summary 含准备+模型调用墙钟，summary→end 为提交墙钟。不是纯推理耗时或 TTFT。',
+        obsProviderTotal: 'Provider total',
+        obsCoverage: 'usage 覆盖',
+        obsInput: '输入',
+        obsOutput: '输出',
+        obsCacheRead: 'cache 读',
+        obsCacheWrite: 'cache 写',
+        obsPrep: '准备+调用',
+        obsCommit: '提交',
+        obsWallScope: '会话：全量日志 · 配置档：每会话近期窗口',
+        obsScopeFull: '口径：会话全量历史',
+        obsScopeRecent: '口径：每会话最近 30 条检查点',
+        obsWallAppNote: '分位数按会话统计，汇总层不做平均',
+        obsCostNote: '未接入真实价格来源，因此不显示金额，也不猜一个。',
+        pressureNote: '占压缩触发阈值的百分比；越过 100% 为红色。',
+        pressureUnknown: '未知',
+        obsRows: '样本行',
+        savedDaily: '每日回收（估算）',
+        filter: '筛选',
+        liveParamsUnavailable: '当前运行值暂不可得',
         config: '参数',
         configUnset: '未设置',
         configNote: '改完立即生效，不用重启：新值在下一次决策时被读取。改动写入 ~/.dsh/lcm-live.json，重启后沿用。下方每一项都标了默认值与影响，带「注意」的那几项在运行中修改会有副作用，后果写在字段下面。',
@@ -435,10 +527,6 @@ window.__ModuleLoader__.load({
       .lcmi-msg[data-tone='error'] { color: var(--dsw-alias-state-error-primary); }
       .lcmi-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11px; color: var(--dsw-alias-label-secondary); margin-top: 8px; }
       .lcmi-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
-      .lcmi-bars { display: flex; flex-direction: column; gap: 6px; }
-      .lcmi-bar-row { display: grid; grid-template-columns: 74px 1fr 54px; align-items: center; gap: 8px; font-size: 12px; }
-      .lcmi-bar-row .l { color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
-      .lcmi-bar-row .n { text-align: right; font-variant-numeric: tabular-nums; }
       /* The track is the host's recessive layer, the fill is the series colour: a
          bare fill on the card background reads as a floating line, not as a bar. */
       .lcmi-bar { background: var(--dsw-alias-bg-layer-2); border-radius: 3px; overflow: hidden; }
@@ -538,6 +626,63 @@ window.__ModuleLoader__.load({
       .lcmi-close:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
       .lcmi-table td.num { text-align: right; }
       .lcmi-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+
+      /* ── high-density additions ───────────────────────────────────────── */
+      /* A two-column card row for wide charts: the panel carries a lot of cards
+         and stacking every one of them eats the viewport. Two columns at
+         >=560 px, one below. */
+      .lcmi-cols { display: grid; gap: 10px; grid-template-columns: 1fr; }
+      @media (min-width: 560px) { .lcmi-cols { grid-template-columns: 1fr 1fr; } }
+      /* The live-params strip: one card of chips instead of a stats grid, because
+         these are LABELLED values, not comparable numbers. */
+      .lcmi-chips { display: flex; flex-wrap: wrap; gap: 6px 8px; }
+      .lcmi-chip-static {
+        display: inline-flex; align-items: baseline; gap: 5px;
+        border: var(--lcmi-line); border-radius: 999px;
+        background: var(--dsw-alias-bg-layer-2);
+        padding: 2px 10px; font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        max-width: 100%;
+      }
+      .lcmi-chip-static .k { color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+      .lcmi-chip-static .v { color: var(--dsw-alias-label-primary); font-weight: 600; white-space: nowrap; }
+      .lcmi-chip-static .v[data-unavailable='true'] { font-weight: 400; color: var(--dsw-alias-label-secondary); }
+      /* Sortable column headers: a button, not a div, so keyboard users sort too. */
+      .lcmi-sort {
+        appearance: none; background: none; border: 0; padding: 0;
+        font: inherit; color: inherit; cursor: pointer;
+        display: inline-flex; align-items: center; gap: 3px;
+        text-transform: inherit; letter-spacing: inherit;
+      }
+      .lcmi-sort:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+      .lcmi-sort .dir { font-size: 9px; opacity: .8; }
+      .lcmi-filter {
+        font: inherit; font-size: 12px; padding: 4px 8px; min-height: 26px; width: 160px;
+        color: var(--dsw-alias-label-primary);
+        background: var(--dsw-alias-bg-base);
+        border: var(--lcmi-line); border-radius: var(--lcmi-radius-tile);
+      }
+      .lcmi-filter:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+      .lcmi-card-head-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
+      .lcmi-collapse > h3 { margin: 0 0 9px; padding-bottom: 7px; border-bottom: var(--lcmi-line); display: flex; align-items: center; }
+      .lcmi-collapse > h3 .lcmi-collapse-btn {
+        appearance: none; background: none; border: 0; padding: 0; margin: 0;
+        font: inherit; color: inherit; cursor: pointer; text-align: left;
+        display: inline-flex; align-items: center; gap: 8px;
+        flex: 1; min-height: 22px;
+      }
+      .lcmi-collapse > h3 .lcmi-collapse-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; border-radius: 2px; }
+      .lcmi-collapse .tw { display: inline-block; width: 1em; font-size: 10px; }
+      /* ── semantic charts ──────────────────────────────────────────────── */
+      .lcmi-bullet { display: flex; flex-direction: column; gap: 4px; }
+      .lcmi-bullet-head { display: flex; justify-content: space-between; font-size: 12px; }
+      .lcmi-bullet-head .l { color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
+      .lcmi-bullet-head .n { font-variant-numeric: tabular-nums; }
+      .lcmi-bullet-track { position: relative; height: 10px; background: var(--dsw-alias-bg-layer-2); border-radius: 2px; overflow: hidden; }
+      .lcmi-bullet-track > i { display: block; height: 100%; border-radius: 2px; }
+      .lcmi-bullet-tick { position: absolute; top: 0; right: 0; width: 2px; height: 100%; background: var(--dsw-alias-label-secondary); opacity: .6; }
+      .lcmi-comp { display: flex; height: 14px; border-radius: 3px; overflow: hidden; background: var(--dsw-alias-bg-layer-2); }
+      .lcmi-comp > i { display: block; height: 100%; }
     `;
 
     function Style() {
@@ -595,47 +740,103 @@ window.__ModuleLoader__.load({
       );
     }
 
-    /** Horizontal labelled bars; used where the category name must be readable. */
-    function BarRows({ data, format = tok, color = SERIES[0] }) {
-      const max = Math.max(1, ...data.map((d) => d.value));
-      return h('div', { className: 'lcmi-bars' },
-        data.map((d, i) => h('div', { className: 'lcmi-bar-row', key: d.label + i },
-          h('span', { className: 'l' }, d.label),
-          h('span', { className: 'lcmi-bar' }, h('i', {
-            className: 'lcmi-anim-stacked',
-            style: { '--lcmi-i': Math.min(i, 8), width: (100 * d.value) / max + '%', background: d.color ?? color }
+    /**
+     * A line TREND over days, for values whose shape over time is the message.
+     *
+     * Days with NO data break the line (the segment is skipped) instead of being
+     * drawn as zero — a missing sample is not a zero-reclaim day. Gaps of one day
+     * read as a gap; longer gaps split the line so a resumed series is visible.
+     */
+    function TrendLine({ data, height = 96, color = SERIES[0], format = tok, ariaLabel }) {
+      const values = data.map((d) => (d.value === null || d.value === undefined) ? null : Number(d.value));
+      const known = values.filter((v) => v !== null);
+      const max = Math.max(1, ...known);
+      const slot = 100 / Math.max(1, data.length);
+      const x = (i) => i * slot + slot / 2;
+      const y = (v) => (height - 18) * (1 - v / max) + 4;
+      const segments = [];
+      let run = [];
+      for (let i = 0; i < values.length; i++) {
+        if (values[i] === null) { if (run.length > 1) segments.push(run); run = []; }
+        else run.push([x(i), y(values[i])]);
+      }
+      if (run.length > 1) segments.push(run);
+      return h('div', null,
+        h('svg', {
+          viewBox: '0 0 100 ' + height, preserveAspectRatio: 'none', role: 'img', 'aria-label': ariaLabel,
+          style: { width: '100%', height: height + 'px', display: 'block' }
+        },
+          h('line', { x1: 0, y1: height - 14, x2: 100, y2: height - 14, stroke: 'var(--dsw-alias-border-l1)', strokeWidth: 0.5, vectorEffect: 'non-scaling-stroke' }),
+          segments.map((seg, si) => h('polyline', {
+            key: si, className: 'lcmi-anim-fade',
+            points: seg.map((pt) => pt[0] + ',' + pt[1]).join(' '),
+            fill: 'none', stroke: color, strokeWidth: 1.5, vectorEffect: 'non-scaling-stroke',
+            strokeLinejoin: 'round', strokeLinecap: 'round'
           })),
-          h('span', { className: 'n' }, format(d.value))
-        ))
+          values.map((v, i) => v === null ? null : h('circle', {
+            key: 'p' + i, cx: x(i), cy: y(v), r: 1.1, fill: color
+          }))
+        ),
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: '10px', color: 'var(--dsw-alias-label-secondary)', fontVariantNumeric: 'tabular-nums' } },
+          [data[0]?.label, data[data.length - 1]?.label].filter(Boolean).map((label, i) => h('span', { key: i }, label))
+        ),
+        h('div', { className: 'lcmi-note', style: { marginTop: '4px' } }, 'max ' + format(max))
       );
     }
 
-    /** Two-part donut: what compaction removed against what it kept. */
-    function Donut({ saved, kept, t, size = 108 }) {
-      const total = Math.max(1, saved + kept);
-      const r = 42;
-      const c = 2 * Math.PI * r;
-      const savedLen = (c * saved) / total;
-      return h('div', { style: { display: 'flex', alignItems: 'center', gap: '16px' } },
-        h('svg', { width: size, height: size, viewBox: '0 0 100 100', role: 'img', 'aria-label': 'removed vs kept' },
-          h('circle', { cx: 50, cy: 50, r, fill: 'none', stroke: 'var(--lcmi-track)', strokeWidth: 13 }),
-          h('circle', {
-            className: 'lcmi-anim-donut',
-            cx: 50, cy: 50, r, fill: 'none', stroke: SERIES[1], strokeWidth: 13,
-            strokeDasharray: savedLen + ' ' + (c - savedLen),
-            strokeDashoffset: 0, transform: 'rotate(-90 50 50)', strokeLinecap: 'butt'
-          }),
-          h('text', {
-            x: 50, y: 50, textAnchor: 'middle', dominantBaseline: 'central',
-            fontSize: 17, fontWeight: 600, fill: 'var(--dsw-alias-label-primary)'
-          }, ratioText(saved / Math.max(1, kept)))
+    /**
+     * A THRESHOLD-oriented bullet: one bar against its limit, not a category
+     * comparison. The limit is drawn as a tick at 100% of the gauge; the fill is
+     * the session's pressure share with the host's own state colour past it.
+     */
+    function Bullet({ label, share, ariaLabel, t }) {
+      // A MISSING share is unknown pressure, not 0%: the tile shows the
+      // unavailable marker and draws NO fill — a zero-width bar would read as a
+      // real "nothing pending" measurement.
+      const unknown = share === null || share === undefined;
+      const clamped = unknown ? 0 : Math.min(1, Math.max(0, share));
+      const over = !unknown && share >= 1;
+      const warn = !unknown && share >= 0.9;
+      return h('div', { className: 'lcmi-bullet', role: 'img', 'aria-label': ariaLabel },
+        h('div', { className: 'lcmi-bullet-head' },
+          h('span', { className: 'l' }, label),
+          h('span', { className: 'n', 'data-unavailable': unknown ? 'true' : 'false', style: over ? { color: 'var(--dsw-alias-state-error-primary)' } : undefined },
+            unknown ? t('pressureUnknown') : Math.round(share * 100) + '%')
         ),
-        h('div', { className: 'lcmi-legend', style: { flexDirection: 'column', gap: '6px' } },
-          h('span', null, h('i', { style: { background: SERIES[1] } }), t('saved') + ' ' + tok(saved)),
-          h('span', null, h('i', { style: { background: 'var(--dsw-alias-bg-layer-2)' } }), t('kept') + ' ' + tok(kept))
+        h('div', { className: 'lcmi-bullet-track' },
+          unknown ? null : h('i', {
+            className: 'lcmi-anim-stacked',
+            style: { '--lcmi-i': 0, width: clamped * 100 + '%', background: over ? 'var(--dsw-alias-state-error-primary)' : warn ? SERIES[2] : SERIES[0] }
+          }),
+          // The threshold tick: where the engine triggers a sweep.
+          h('b', { className: 'lcmi-bullet-tick', 'aria-hidden': true })
         )
       );
     }
+
+    /**
+     * A single COMPOSITION bar: parts of one whole, read left to right. Used for
+     * saved-vs-kept where the ratio against the total IS the number; a donut spends
+     * its area on a comparison this bar states in one line.
+     */
+    function CompositionBar({ parts, ariaLabel, format = tok }) {
+      const total = Math.max(1, parts.reduce((sum, part) => sum + part.value, 0));
+      return h('div', { role: 'img', 'aria-label': ariaLabel },
+        h('div', { className: 'lcmi-comp' },
+          parts.map((part, i) => h('i', {
+            key: part.label, className: 'lcmi-anim-stacked',
+            style: { '--lcmi-i': Math.min(i, 8), width: (100 * part.value) / total + '%', background: part.color }
+          }))
+        ),
+        h('div', { className: 'lcmi-legend' },
+          parts.map((part) => h('span', { key: part.label },
+            h('i', { style: { background: part.color } }),
+            part.label + ' ' + format(part.value) + ' (' + pct(part.value / total) + ')'
+          ))
+        )
+      );
+    }
+
 
     /** One stat tile. */
     function Stat({ label, value, note }) {
@@ -651,6 +852,180 @@ window.__ModuleLoader__.load({
         title === undefined ? null : h('h3', null, title),
         children,
         note === undefined ? null : h('div', { className: 'lcmi-note', style: { marginTop: '8px' } }, note)
+      );
+    }
+
+    /**
+     * A card whose body folds away behind its heading.
+     *
+     * Density is not deletion: a secondary block (sidecars, structure histograms)
+     * stays one click away instead of pushing the primary readouts below the fold.
+     * The open state is local, so a 5 s poll never re-opens what the reader closed.
+     */
+    function CollapseCard({ title, children, note, actions }) {
+      const [open, setOpen] = useState(false);
+      // The heading is a NATIVE button inside the h3: a div with role=button and no
+      // tabindex is invisible to keyboard users, and Enter/Space would scroll the
+      // panel instead of folding the card. The button carries aria-expanded and
+      // aria-controls; the body region carries the matching id. The stylesheet
+      // resets the button chrome so the heading still looks like a heading, and the
+      // fold state moves to the HTML hidden attribute instead of the CSS selector.
+      const bodyId = 'lcmi-collapse-body-' + String(title ?? '').replace(/\s+/gu, '-').toLowerCase();
+      return h('div', { className: 'lcmi-card lcmi-collapse lcmi-anim-fade', 'data-open': open ? 'true' : 'false' },
+        h('h3', null,
+          h('button', {
+            type: 'button', className: 'lcmi-collapse-btn',
+            'aria-expanded': open ? 'true' : 'false',
+            'aria-controls': bodyId,
+            onClick: () => setOpen((prev) => !prev)
+          },
+            h('span', { className: 'tw', 'aria-hidden': true }, open ? '▾' : '▸'),
+            title
+          ),
+          actions === undefined ? null : h('span', { className: 'lcmi-card-head-actions' }, actions)
+        ),
+        h('div', { id: bodyId, hidden: open ? undefined : true },
+          children,
+          note === undefined ? null : h('div', { className: 'lcmi-note', style: { marginTop: '8px' } }, note)
+        )
+      );
+    }
+
+    /**
+     * A sortable column header.
+     *
+     * A `<button>` inside the `<th>` (a div with onClick would be invisible to
+     * keyboard users, and the table has to be operable). `active` names the column
+     * currently sorted and `dir` is its direction; every other header renders quiet.
+     */
+    function SortTh({ label, col, sort, onSort, numeric }) {
+      const active = sort.col === col;
+      // aria-sort lives on the TH (the WAI-ARIA table pattern), so a screen reader
+      // announces the column's current order without focusing the button; the
+      // direction glyph stays aria-hidden because aria-sort already says it.
+      const ariaSort = active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
+      return h('th', { ...(numeric === true ? { className: 'num' } : {}), 'aria-sort': ariaSort },
+        h('button', {
+          type: 'button', className: 'lcmi-sort',
+          onClick: () => onSort(col),
+          'aria-label': label
+        },
+          label,
+          h('span', { className: 'dir', 'aria-hidden': true }, active ? (sort.dir === 'asc' ? '▲' : '▼') : '↕')
+        )
+      );
+    }
+
+    /**
+     * Sort rows by one column; nulls always sink to the bottom.
+     * @returns a new sorted array (the input is not mutated).
+     */
+    function sortRows(rows, col, dir, numeric) {
+      const factor = dir === 'asc' ? 1 : -1;
+      return rows.slice().sort((a, b) => {
+        const va = a[col]; const vb = b[col];
+        const na = va === null || va === undefined;
+        const nb = vb === null || vb === undefined;
+        if (na && nb) return 0;
+        if (na) return 1;
+        if (nb) return -1;
+        if (numeric) return (Number(va) - Number(vb)) * factor;
+        return String(va).localeCompare(String(vb)) * factor;
+      });
+    }
+
+    /**
+     * Billed-usage aggregation over checkpoint rows, with the endpoint's honest
+     * gaps kept. `usage` lives on the persisted `compaction/summary` events but the
+     * insight endpoint does not aggregate it, so every field here is UNKNOWN until
+     * the endpoint exposes it — and the panel says so instead of guessing.
+     * @param usageBySeq - a map of summary seq to the event's `usage` object.
+     * @param rows - checkpoint rows this panel is about to show.
+     * @returns `{ billed: number|null, input: number|null, output: number|null,
+     *   cacheRead: number|null, rows: number }`; every token field is `null` when
+     *   no matching row carried usage.
+     */
+    /**
+     * The usage & wall-clock card body, fed by the endpoint's observability payload.
+     *
+     * Every value renders through the same rule: a real number shows, anything
+     * missing shows "unavailable" through `data-unavailable` — no zero fills a gap.
+     * `billed` is the four-field sum and appears only when the endpoint computed
+     * it; `providerTotal` is labelled as the provider's OWN figure, never as a
+     * billed total. Wall percentiles carry the endpoint-clock caveat in the note.
+     */
+    function UsagePanel({ obs, t, scopeNote }) {
+      if (obs === null || obs === undefined) {
+        return h('div', { className: 'lcmi-chips' },
+          h('span', { className: 'lcmi-chip-static' },
+            h('span', { className: 'k' }, t('obsBilled')),
+            h('span', { className: 'v', 'data-unavailable': 'true' }, t('obsUsageShort'))
+          ),
+          h('span', { className: 'lcmi-chip-static' },
+            h('span', { className: 'k' }, t('obsCost')),
+            h('span', { className: 'v', 'data-unavailable': 'true' }, t('obsCostShort'))
+          )
+        );
+      }
+      const u = obs.usage ?? {};
+      const wall = obs.wall ?? {};
+      // Wall intervals arrive in SECONDS (the backend normalizes from millisecond
+      // event timestamps). Show small values as milliseconds — a 4 ms commit is
+      // invisible as "0.00 s" — and larger ones as seconds.
+      const fmtSec = (s) => {
+        if (s === null || s === undefined) return '—';
+        if (Math.abs(s) < 0.1) return Math.round(s * 1000) + ' ms';
+        return s >= 10 ? Math.round(s) + ' s' : s.toFixed(2) + ' s';
+      };
+      const chip = (label, value, title) => h('span', { className: 'lcmi-chip-static', title },
+        h('span', { className: 'k' }, label),
+        h('span', { className: 'v', 'data-unavailable': value === null || value === undefined ? 'true' : 'false' },
+          value === null || value === undefined ? t('obsUnavailable') : String(value)
+        )
+      );
+      const wallChip = (label, q) => chip(
+        label,
+        q?.p50 === null || q?.p50 === undefined ? null : fmtSec(q.p50) + ' / ' + fmtSec(q.p95),
+        q?.samples ? String(q.samples) : undefined
+      );
+      // F2: the OBSERVED subtotal is the honest number the backend can give — the
+      // sum of fields the provider actually reported. It is labelled as a subtotal,
+      // never as the billed total; billed shows only when billedComplete says
+      // every measured row carried all four fields.
+      const observedTitle = t('obsObservedTitle');
+      // cacheWrite coverage: with real observations and ZERO cacheWrite values,
+      // the tile says the route never reported the field. The same claim is NOT
+      // allowed from zero observations: completeness.rows===0 means nothing was
+      // measured at all, so the note falls back to the general "no observations"
+      // wording instead of asserting a provider capability from an empty sample.
+      const cwFields = u.completeness?.fields ?? {};
+      const cacheWriteNote = u.completeness?.rows > 0 && cwFields.cacheWrite === 0
+        ? t('obsCacheWriteUnreported')
+        : (u.completeness?.rows === 0 ? t('obsNoObservations') : undefined);
+      return h(React.Fragment, null,
+        h('div', { className: 'lcmi-chips' },
+          chip(t('obsCoverage'), u.coverage === null || u.coverage === undefined ? null : pct(u.coverage)),
+          chip(t('obsObserved'), u.observed === null || u.observed === undefined ? null : tok(u.observed), observedTitle),
+          // Billed only when the backend says every measured row carried all four
+          // fields; otherwise the tile stays unavailable rather than a smaller sum.
+          chip(t('obsBilled'), u.billedComplete === true && u.billed !== null && u.billed !== undefined ? tok(u.billed) : null),
+          chip(t('obsProviderTotal'), u.providerTotal === null || u.providerTotal === undefined ? null : tok(u.providerTotal)),
+          chip(t('obsInput'), u.input === null || u.input === undefined ? null : tok(u.input)),
+          chip(t('obsOutput'), u.output === null || u.output === undefined ? null : tok(u.output)),
+          chip(t('obsCacheRead'), u.cacheRead === null || u.cacheRead === undefined ? null : tok(u.cacheRead)),
+          chip(t('obsCacheWrite'), u.cacheWrite === null || u.cacheWrite === undefined ? null : tok(u.cacheWrite), cacheWriteNote),
+          h('span', { className: 'lcmi-chip-static' },
+            h('span', { className: 'k' }, t('obsCost')),
+            h('span', { className: 'v', 'data-unavailable': 'true' }, t('obsCostShort'))
+          )
+        ),
+        h('div', { className: 'lcmi-chips', style: { marginTop: '6px' } },
+          wallChip(t('obsPrep'), wall.prep),
+          wallChip(t('obsCommit'), wall.commit)
+        ),
+        h('div', { className: 'lcmi-note', style: { marginTop: '8px' } },
+          t('obsUsageNote') + ' ' + t('obsDurationNote') + ' ' + (scopeNote ?? '') + ' ' + t('obsCostNote')
+        )
       );
     }
 
@@ -964,9 +1339,29 @@ window.__ModuleLoader__.load({
       if (totals.count === 0) return h('div', { className: 'lcmi-msg' }, t('emptySession'));
 
       const share = data.tokens !== null && data.threshold ? data.tokens / data.threshold : null;
-      const days = report.days.slice(-14).map((d) => ({ label: dayLabel(d.day), value: d.count }));
       const spans = report.spans.map((s) => ({ label: s.label, value: s.count }));
       const depths = report.depths.map((d) => ({ label: 'd' + d.depth, value: d.count }));
+      // Saved-per-day is the TREND worth a chart: span removed minus kept added,
+      // both heuristic meter prices, which is exactly what the "est." label says.
+      const savedDays = report.days.slice(-14).map((d) => ({ label: dayLabel(d.day), value: Math.max(0, d.span - d.kept) }));
+      // SESSION scope: the endpoint aggregates the WHOLE log into this payload.
+      const usage = report.observability ?? null;
+
+      // The recent-checkpoints table is the panel's densest read, so it carries its
+      // own sort + filter state: a poll re-renders but never resets what the reader
+      // chose, because the state lives above the 5 s interval.
+      const [sort, setSort] = useState({ col: 'seq', dir: 'desc' });
+      const [filter, setFilter] = useState('');
+      const needle = filter.trim().toLowerCase();
+      const tableRows = sortRows(
+        report.recent.filter((row) => needle === ''
+          || String(row.seq).includes(needle)
+          || String(row.model ?? '').toLowerCase().indexOf(needle) !== -1),
+        sort.col, sort.dir, sort.col !== 'model'
+      );
+      const onSort = (col) => setSort((prev) => (
+        prev.col === col ? { col, dir: prev.dir === 'asc' ? 'desc' : 'asc' } : { col, dir: 'desc' }
+      ));
 
       return h(React.Fragment, null,
         h('div', { className: 'lcmi-grid' },
@@ -985,9 +1380,38 @@ window.__ModuleLoader__.load({
           })
         ),
         h(Card, { title: t('context'), note: t('graphHint') }, h(ContextGraph, { data, t })),
+        h(Card, { title: t('obsTitle') }, h(UsagePanel, { obs: usage, t, scopeNote: t('obsScopeFull') })),
+        h(Card, { title: t('kept') + ' / ' + t('saved') },
+          h(CompositionBar, {
+            parts: [
+              { label: t('saved'), value: totals.saved, color: SERIES[1] },
+              { label: t('kept'), value: totals.kept, color: 'var(--dsw-alias-bg-layer-2)' }
+            ],
+            ariaLabel: t('kept') + ' / ' + t('saved')
+          })
+        ),
+        h('div', { className: 'lcmi-cols' },
+          savedDays.some((d) => d.value > 0)
+            ? h(Card, { title: t('savedDaily'), note: t('obsEstimate') }, h(TrendLine, { data: savedDays, color: SERIES[1], ariaLabel: t('savedDaily') }))
+            : null,
+          h(Card, { title: t('pressure') },
+            share === null
+              ? h('div', { className: 'lcmi-note' }, t('noPressure'))
+              : h(Bullet, { label: t('ofThreshold'), share, ariaLabel: t('pressure'), t })
+          ),
+          h(Card, { title: t('spans') }, h(ColumnChart, { data: spans, color: SERIES[2], ariaLabel: t('spans'), format: String })),
+          h(Card, { title: t('depths') },
+            h('div', { className: 'lcmi-chips' },
+              depths.map((d) => h('span', { key: d.label, className: 'lcmi-chip-static' },
+                h('span', { className: 'k' }, d.label),
+                h('span', { className: 'v' }, String(d.value))
+              ))
+            )
+          )
+        ),
         data.embedding === null || data.embedding === undefined
           ? null
-          : h(Card, { title: t('embeddings'), note: t('embedNote') },
+          : h(CollapseCard, { title: t('embeddings'), note: t('embedNote') },
               h('div', { className: 'lcmi-grid' },
                 h(Stat, { label: t('embedCandidates'), value: tok(data.embedding.candidates) }),
                 h(Stat, { label: t('embedEmbedded'), value: tok(data.embedding.embedded) }),
@@ -1007,29 +1431,35 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'lcmi-mono' }, data.vectorModel + ' · ' + data.vectorDim + 'd')
               )
             ),
-        h(Card, { title: t('kept') + ' / ' + t('saved') }, h(Donut, { saved: totals.saved, kept: totals.kept, t })),
-        days.length > 1 || (days[0] && days[0].value > 0)
-          ? h(Card, { title: t('days') }, h(ColumnChart, { data: days, ariaLabel: t('days'), format: String }))
-          : null,
-        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px' } },
-          h(Card, { title: t('spans') }, h(ColumnChart, { data: spans, color: SERIES[2], ariaLabel: t('spans'), format: String })),
-          h(Card, { title: t('depths') }, h(ColumnChart, { data: depths, color: SERIES[1], ariaLabel: t('depths'), format: String }))
-        ),
         h(Card, { title: t('recent') },
+          h('div', { className: 'lcmi-card-head-actions', style: { margin: '0 0 6px' } },
+            h('input', {
+              type: 'text', className: 'lcmi-filter', value: filter,
+              placeholder: t('filter'),
+              onChange: (event) => setFilter(event.target.value),
+              'aria-label': t('filter')
+            })
+          ),
           h('table', { className: 'lcmi-table' },
             h('thead', null, h('tr', null,
-              h('th', null, t('colSeq')), h('th', null, t('colAt')), h('th', { className: 'num' }, t('colSpan')),
-              h('th', { className: 'num' }, t('kept')), h('th', { className: 'num' }, t('ratio')),
-              h('th', { className: 'num' }, t('colDepth')), h('th', { className: 'num' }, t('anchors'))
+              h(SortTh, { label: t('colSeq'), col: 'seq', sort, onSort }),
+              h(SortTh, { label: t('colAt'), col: 'at', sort, onSort }),
+              h(SortTh, { label: t('colSpan'), col: 'span', sort, onSort, numeric: true }),
+              h(SortTh, { label: t('kept'), col: 'kept', sort, onSort, numeric: true }),
+              h(SortTh, { label: t('ratio'), col: 'ratio', sort, onSort, numeric: true }),
+              h(SortTh, { label: t('colDepth'), col: 'depth', sort, onSort, numeric: true }),
+              h(SortTh, { label: t('anchors'), col: 'anchors', sort, onSort, numeric: true }),
+              h(SortTh, { label: t('colModel'), col: 'model', sort, onSort })
             )),
-            h('tbody', null, report.recent.slice().reverse().slice(0, 12).map((row) => h('tr', { key: row.seq },
+            h('tbody', null, tableRows.map((row) => h('tr', { key: row.seq },
               h('td', { className: 'lcmi-mono' }, row.seq),
               h('td', { className: 'lcmi-mono' }, row.at === null ? '—' : new Date(row.at).toISOString().slice(5, 16).replace('T', ' ')),
               h('td', { className: 'num' }, tok(row.span)),
               h('td', { className: 'num' }, tok(row.kept)),
               h('td', { className: 'num' }, ratioText(row.span / Math.max(1, row.kept))),
               h('td', { className: 'num' }, row.depth),
-              h('td', { className: 'num' }, row.fallback ? 'fallback' : row.anchors)
+              h('td', { className: 'num' }, row.fallback ? 'fallback' : row.anchors),
+              h('td', { className: 'lcmi-mono' }, row.model ?? '—')
             )))
           )
         ),
@@ -1039,55 +1469,129 @@ window.__ModuleLoader__.load({
 
     // ── application view ───────────────────────────────────────────────────
 
-    function AppView({ data, t }) {
+    function AppView({ data, t, config }) {
       const days = data.days.slice(-21).map((d) => ({ label: dayLabel(d.day), value: d.count }));
       const spans = data.spans.map((s) => ({ label: s.label, value: s.count }));
       const totals = data.totals;
       if (data.perSession.filter((s) => s.checkpoints).length === 0) {
         return h('div', { className: 'lcmi-msg' }, t('emptyApp'));
       }
+
+      // APP scope: the endpoint folds each session's recent-window aggregate
+      // (foldObservability); missing rows stay null, never zero.
+      const usage = data.observability ?? null;
+
+      // Live parameters, one chip per value the RUNNING engine resolved. These come
+      // from the config endpoint's `values` — the live read, not the source
+      // defaults — because a value the engine will act on is the only one worth
+      // printing. Nothing here is editable: this card is a readout, the form is in
+      // the Config tab.
+      const v = config?.values ?? null;
+      const liveChips = v === null ? [] : [
+        [t('paramThreshold'), v.thresholdRatio],
+        [t('paramLeafSpan'), v.leafSpanTokens],
+        [t('paramSummaryCap'), v.checkpointCap],
+        [t('paramSweepBudget'), v.fullSweepMaxSeconds === undefined ? undefined : v.fullSweepMaxSeconds + 's'],
+        [t('paramSweepShare'), v.fullSweepTargetShare],
+        [t('paramRetries'), v.emptySummaryRetries],
+        [t('paramModel'), v.summarizationProvider && v.summarizationModel ? v.summarizationProvider + '/' + v.summarizationModel : undefined]
+      ];
+
+      // The per-session table: sortable and filterable, same contract as the
+      // session view's checkpoint table. Numeric columns compare as numbers; the
+      // sort state lives above the 5 s poll, so a repaint never resets it.
+      const [sort, setSort] = useState({ col: 'checkpoints', dir: 'desc' });
+      const [filter, setFilter] = useState('');
+      const needle = filter.trim().toLowerCase();
+      const tableRows = sortRows(
+        data.perSession.filter((s) => s.checkpoints !== null)
+          .filter((s) => needle === '' || String(s.title ?? s.id).toLowerCase().indexOf(needle) !== -1),
+        sort.col, sort.dir, sort.col !== 'id'
+      );
+      const onSort = (col) => setSort((prev) => (
+        prev.col === col ? { col, dir: prev.dir === 'asc' ? 'desc' : 'asc' } : { col, dir: 'desc' }
+      ));
+
       return h(React.Fragment, null,
         h('div', { className: 'lcmi-grid' },
           h(Stat, { label: t('sessions'), value: tok(data.sessions), note: data.unreadable ? data.unreadable + ' ' + t('unreadable') : null }),
           h(Stat, { label: t('events'), value: tok(data.events) }),
-          h(Stat, { label: t('checkpoints'), value: tok(totals.count) }),
+          h(Stat, { label: t('checkpointsRecent'), value: tok(totals.count), note: t('obsScopeRecent') }),
           h(Stat, { label: t('ratio'), value: ratioText(totals.ratio), note: tok(totals.saved) + ' ' + t('saved') }),
           h(Stat, { label: t('rollups'), value: tok(data.sidecars.rollupRows), note: data.sidecars.rollupFiles + ' files' }),
           h(Stat, { label: t('assertions'), value: tok(data.sidecars.assertionRows), note: data.sidecars.assertionFiles + ' files' })
         ),
+        h(Card, { title: t('liveParamsTitle'), note: t('liveParamsNote') },
+          liveChips.length === 0
+            // Distinct from configUnset: configUnset means a field IS empty; this
+            // means the values object itself never arrived (loading or endpoint
+            // gap), so it must not read as "the operator set nothing".
+            ? h('div', { className: 'lcmi-note', 'data-unavailable': 'true' }, t('liveParamsUnavailable'))
+            : h('div', { className: 'lcmi-chips' },
+                liveChips.map(([label, value]) => h('span', { key: label, className: 'lcmi-chip-static' },
+                  h('span', { className: 'k' }, label),
+                  h('span', { className: 'v', 'data-unavailable': value === undefined || value === null ? 'true' : 'false' },
+                    value === undefined || value === null ? t('obsUnavailable') : String(value)
+                  )
+                ))
+              )
+        ),
+        h(Card, { title: t('obsTitle') }, h(UsagePanel, { obs: usage, t, scopeNote: t('obsScopeRecent') + ' ' + t('obsWallAppNote') })),
         h(Card, { title: t('embeddings'), note: t('embedNote') }, h(EmbeddingPanel, { data, t })),
-        days.length > 0 ? h(Card, { title: t('days') }, h(ColumnChart, { data: days, ariaLabel: t('days'), format: String })) : null,
-        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px' } },
-          h(Card, { title: t('spans') }, h(ColumnChart, { data: spans, color: SERIES[2], ariaLabel: t('spans'), format: String })),
+        h('div', { className: 'lcmi-cols' },
+          days.length > 0 ? h(Card, { title: t('days') }, h(TrendLine, { data: days, ariaLabel: t('days'), format: String })) : null,
           h(Card, {
             title: t('pressure'),
-            note: '% of the compaction threshold; red is over'
+            note: t('pressureNote')
           },
             data.pressure.length === 0
               ? h('div', { className: 'lcmi-note' }, t('noPressure'))
-              : h(BarRows, {
-                  data: data.pressure.slice(0, 8).map((p) => ({
-                    label: p.id.replace(/^session-/u, '').slice(0, 8),
-                    value: Math.round((p.share ?? 0) * 100),
-                    color: (p.share ?? 0) >= 1 ? SERIES[3] : (p.share ?? 0) >= 0.9 ? SERIES[2] : SERIES[0]
-                  })),
-                  format: (v) => v + '%',
-                  color: SERIES[0]
-                })
+              // One bullet per live session: pressure is a value AGAINST A THRESHOLD,
+              // not a category comparison, so each session gets the gauge with the
+              // trigger tick, not a bar row.
+              : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                  data.pressure.slice(0, 8).map((pr) => h(Bullet, {
+                    key: pr.id,
+                    label: pr.id.replace(/^session-/u, '').slice(0, 8),
+                    share: pr.share,
+                    ariaLabel: t('pressure') + ' ' + pr.id,
+                    t
+                  }))
+                )
+          ),
+          h(Card, { title: t('spans') },
+            h('div', { className: 'lcmi-chips' },
+              spans.map((s) => h('span', { key: s.label, className: 'lcmi-chip-static' },
+                h('span', { className: 'k' }, s.label),
+                h('span', { className: 'v' }, String(s.count))
+              ))
+            )
           )
         ),
         h(Card, { title: t('sessions') },
+          h('div', { className: 'lcmi-card-head-actions', style: { margin: '0 0 6px' } },
+            h('input', {
+              type: 'text', className: 'lcmi-filter', value: filter,
+              placeholder: t('filter'),
+              onChange: (event) => setFilter(event.target.value),
+              'aria-label': t('filter')
+            })
+          ),
           h('table', { className: 'lcmi-table' },
             h('thead', null, h('tr', null,
-              h('th', null, t('colSession')), h('th', { className: 'num' }, t('colTokens')),
-              h('th', { className: 'num' }, t('checkpoints')), h('th', { className: 'num' }, t('ratio')),
-              h('th', { className: 'num' }, t('rollups'))
+              h(SortTh, { label: t('colSession'), col: 'id', sort, onSort }),
+              h(SortTh, { label: t('colTokens'), col: 'tokens', sort, onSort, numeric: true }),
+              h(SortTh, { label: t('colCheckpointsFull'), col: 'checkpoints', sort, onSort, numeric: true }),
+              h(SortTh, { label: t('ratio'), col: 'ratio', sort, onSort, numeric: true }),
+              h(SortTh, { label: t('fallback'), col: 'fallbacks', sort, onSort, numeric: true }),
+              h(SortTh, { label: t('rollups'), col: 'rollups', sort, onSort, numeric: true })
             )),
-            h('tbody', null, data.perSession.filter((s) => s.checkpoints !== null).slice(0, 12).map((row) => h('tr', { key: row.id },
+            h('tbody', null, tableRows.map((row) => h('tr', { key: row.id },
               h('td', { className: 'lcmi-session', title: row.title ?? row.id }, row.title ?? row.id.replace(/^session-/u, '').slice(0, 10)),
               h('td', { className: 'num' }, tok(row.tokens)),
               h('td', { className: 'num' }, row.checkpoints),
               h('td', { className: 'num' }, ratioText(row.ratio)),
+              h('td', { className: 'num' }, row.fallbacks === null ? '—' : row.fallbacks),
               h('td', { className: 'num' }, row.rollups)
             )))
           )
@@ -1782,7 +2286,7 @@ window.__ModuleLoader__.load({
         if (tab === 'config') return h(ConfigView, { t, state: config, onSaved: config.reload });
         if (tab === 'app') {
           if (app.data === null) return h('div', { className: 'lcmi-msg' }, t('loading'));
-          return h(AppView, { data: app.data, t });
+          return h(AppView, { data: app.data, t, config: config.data });
         }
         if (sessionId === null) return h('div', { className: 'lcmi-msg' }, t('noSession'));
         if (session.data === null) return h('div', { className: 'lcmi-msg' }, t('loading'));
