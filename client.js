@@ -102,6 +102,13 @@ window.__ModuleLoader__.load({
         configSummaryModelPlaceholder: 'e.g. mistral-proxy/codestral-embed',
         configSummaryPairHint: 'Fill the provider and the model together: one half alone is not a route, and it is not saved.',
         configSummaryEmptyHint: 'A dedicated model needs both a provider and a model. Switch back to "follow this session" to clear the pair.',
+        progressLabel: 'Manual compaction',
+        progressUnit: ' slices',
+        progressAbout: '~',
+        progressEstimateTag: 'estimate',
+        progressEstimateHint: 'The slice count is a running estimate: condensation adds work, so the real total can grow.',
+        progressTimeLabel: 'time',
+        progressReclaimedLabel: 'reclaimed',
         estimated: 'Estimated from checkpoint bodies; spans are engine-recorded.',
         noPressure: 'No session is loaded in this process, so live pressure is unavailable.',
         noSession: 'No session is open. Open one and this window follows it.',
@@ -199,7 +206,15 @@ window.__ModuleLoader__.load({
         configSummaryProviderPlaceholder: '例如 mistral',
         configSummaryModelPlaceholder: '例如 mistral-proxy/codestral-embed',
         configSummaryPairHint: '提供商和模型要一起填：只填一个不构成路由，也不会被保存。',
-        configSummaryEmptyHint: '指定模型需要同时有提供商和模型。想清空就切回「跟随会话」。'
+        configSummaryEmptyHint: '指定模型需要同时有提供商和模型。想清空就切回「跟随会话」。',
+        progressLabel: '手动压缩',
+        progressUnit: ' 片',
+        progressAbout: '约',
+        progressEstimateTag: '估计',
+        progressEstimateHint: '片数是动态估计：凝聚会新增工作，实际总数可能变多。',
+        progressTimeLabel: '用时',
+        progressReclaimedLabel: '回收',
+        progressKeeps: '剩余原文保留'
       }
     };
 
@@ -246,6 +261,7 @@ window.__ModuleLoader__.load({
     // an animated chart is a preference, not a requirement.
     const CSS = `
       .lcmi-view, .lcmi-panel {
+        /* dsh-context: 12 px cards on the light canvas, 10 px on the dark one. */
         --lcmi-radius-card: 12px;
         --lcmi-radius-tile: 8px;
         --lcmi-ease: cubic-bezier(.4, 0, .2, 1);
@@ -262,6 +278,7 @@ window.__ModuleLoader__.load({
       }
       /* A View tab renders inside the conversation column, which already owns the
          scroll container and the outer padding: no height, no overflow. */
+      [data-ds-dark-theme] .lcmi-view, [data-ds-dark-theme] .lcmi-panel { --lcmi-radius-card: 10px; }
       .lcmi-view { padding: 16px 20px 28px; background: transparent; }
       /* The "main" panel IS the page: it owns the scroll and the height. */
       .lcmi-panel { height: 100%; overflow-y: auto; padding: 18px 20px 28px; background: var(--dsw-alias-bg-base); }
@@ -281,15 +298,29 @@ window.__ModuleLoader__.load({
       .lcmi-grid > :nth-child(4), .lcmi-view > :nth-child(5) { --lcmi-i: 3; }
       .lcmi-grid > :nth-child(5), .lcmi-view > :nth-child(6) { --lcmi-i: 4; }
       .lcmi-grid > :nth-child(6), .lcmi-view > :nth-child(7) { --lcmi-i: 5; }
-      .lcmi-anim-bar { animation: lcmi-bar-in .35s var(--lcmi-ease) calc(var(--lcmi-i, 0) * 15ms) both; transform-origin: bottom; }
-      .lcmi-anim-donut { animation: lcmi-donut-in .45s var(--lcmi-ease) both; }
-      .lcmi-anim-stacked { animation: lcmi-stacked-in .4s var(--lcmi-ease) calc(var(--lcmi-i, 0) * 30ms) both; transform-origin: left; }
-      .lcmi-anim-fade { animation: lcmi-fade-up .35s var(--lcmi-ease) calc(var(--lcmi-i, 0) * 35ms) both; }
+      /* Fill mode is backwards, matching dsh-context: the element is styled for its
+         pre-animation frame before the delay elapses and then is simply itself, so a
+         repaint that does NOT remount the node never replays anything. "both" would
+         also pin the end state, which is what makes a re-render look like a jump. */
+      .lcmi-anim-bar { animation: lcmi-bar-in .35s var(--lcmi-ease) calc(var(--lcmi-i, 0) * 15ms) backwards; transform-origin: bottom; }
+      .lcmi-anim-donut { animation: lcmi-donut-in .45s var(--lcmi-ease) backwards; }
+      /* 40 ms per column, dsh-context's stacked-in step. */
+      .lcmi-anim-stacked { animation: lcmi-stacked-in .4s var(--lcmi-ease) calc(var(--lcmi-i, 0) * 40ms) backwards; transform-origin: left; }
+      .lcmi-anim-fade { animation: lcmi-fade-up .35s var(--lcmi-ease) calc(var(--lcmi-i, 0) * 35ms) backwards; }
+      /* Only a state indicator pulses, and only while the state is live: a finished
+         row must be able to sit still. */
       .lcmi-anim-pulse { animation: lcmi-pulse 1.8s ease-in-out infinite; }
+      /* Motion is a preference, and it covers transitions and hover transforms too,
+         not just keyframes: dsh-context disables all three. */
       @media (prefers-reduced-motion: reduce) {
         .lcmi-anim-bar, .lcmi-anim-donut, .lcmi-anim-stacked, .lcmi-anim-fade, .lcmi-anim-pulse {
           animation: none !important;
         }
+        .lcmi-view *, .lcmi-panel *, .lcmi-progress * {
+          transition: none !important;
+        }
+        .lcmi-stat:hover { box-shadow: var(--lcmi-shadow-tile, none); }
+        .lcmi-table tbody tr:hover { background: none; }
       }
       .lcmi-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
       .lcmi-head h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
@@ -333,7 +364,7 @@ window.__ModuleLoader__.load({
       }
       .lcmi-field .lcmi-risk {
         font-size: 11px; line-height: 1.45; color: var(--dsw-alias-label-primary);
-        border-left: 2px solid var(--dsw-alias-state-warning-primary, var(--dsw-alias-brand-primary));
+        border-left: 2px solid var(--dsw-alias-state-warn-primary, var(--dsw-alias-brand-primary));
         padding-left: 7px; margin-top: 4px;
       }
       .lcmi-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -438,7 +469,10 @@ window.__ModuleLoader__.load({
         border: var(--lcmi-line);
       }
       .lcmi-embedbar-fill {
-        height: 100%; background: var(--lcmi-series-1, #3fa89b);
+        /* Coverage is a STATE, not a series: dsh-context paints success fills with
+           the host's success token, and the series hue stays for real multi-series
+           charts. */
+        height: 100%; background: var(--dsw-alias-state-success-primary, #3fa89b);
         transition: width .4s var(--lcmi-ease);
       }
       /* ── the node graph ─────────────────────────────────────────────────── */
@@ -539,7 +573,9 @@ window.__ModuleLoader__.load({
             return h('rect', {
               key: d.label + i,
               className: 'lcmi-anim-bar',
-              style: { '--lcmi-i': i },
+              // Capped like dsh-context (Math.min(i, 8)): past the eighth bar the
+              // stagger would be a visible wait rather than a direction.
+              style: { '--lcmi-i': Math.min(i, 8) },
               x: i * slot + (slot - barW) / 2,
               y: height - 14 - barH,
               width: barW,
@@ -567,7 +603,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'l' }, d.label),
           h('span', { className: 'lcmi-bar' }, h('i', {
             className: 'lcmi-anim-stacked',
-            style: { '--lcmi-i': i, width: (100 * d.value) / max + '%', background: d.color ?? color }
+            style: { '--lcmi-i': Math.min(i, 8), width: (100 * d.value) / max + '%', background: d.color ?? color }
           })),
           h('span', { className: 'n' }, format(d.value))
         ))
@@ -1140,6 +1176,287 @@ window.__ModuleLoader__.load({
      * The profile leads because it is the wider view; a reader who wants one
      * session's history moves to the second tab.
      */
+    // ── compaction progress marker ─────────────────────────────────────────
+    // The host's folded compaction row is built by dsh-client-ui-chat from
+    // `shadowedItemCount` / `shadowedTokenCount` only, and the keyed slot
+    // `conversation.chat.node` holds ONE renderer per node kind — so there is no
+    // seam to append to that row, and the host's `compaction` key must stay its
+    // own. This contributes a SECOND, plugin-owned row instead: same anchor, its
+    // own kind, and no `exclusive` claim, so the host row and the command
+    // lifecycle that owns manual compactions both keep working untouched.
+    //
+    // The numbers ride in the summary text (the engine writes them there), because
+    // `compactSummary()` copies only the three documented fields out of the event
+    // and drops anything else. Parsing is therefore the only way in.
+    const PROGRESS_KIND = 'lcm-compaction-progress';
+    /** Leading text of the engine-written marker line. */
+    const PROGRESS_PREFIX = '手动压缩进度';
+
+    /**
+     * The strip's own stylesheet, scoped by its own class and installed once.
+     *
+     * It cannot ride on the panel's `Style`: the chat flow renders outside
+     * `.lcmi-view` / `.lcmi-panel`, so panel-scoped rules never reach this row.
+     * Host tokens only, and the same transition vocabulary the rest of the panel
+     * uses, so a theme switch moves both surfaces together.
+     */
+    const PROGRESS_CSS = `
+      .lcmi-progress {
+        display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+        margin: 2px 0 6px 26px; padding: 4px 10px;
+        border-left: 2px solid var(--dsw-alias-border-l2);
+        border-radius: 0 var(--lcmi-radius-tile, 8px) var(--lcmi-radius-tile, 8px) 0;
+        background: var(--dsw-alias-bg-layer-1);
+        color: var(--dsw-alias-label-secondary);
+        font-size: 11px; line-height: 1.4;
+        font-variant-numeric: tabular-nums;
+        animation: lcmi-progress-in .35s cubic-bezier(.4, 0, .2, 1) backwards;
+        transition: background-color var(--ds-transition-duration, .2s) var(--ds-ease-in-out, ease-in-out);
+      }
+      @keyframes lcmi-progress-in { 0% { opacity: 0; transform: translateY(6px); } }
+      .lcmi-progress:hover { background: var(--dsw-alias-interactive-bg-hover); }
+      .lcmi-progress-label { color: var(--dsw-alias-label-tertiary); }
+      .lcmi-progress b { color: var(--dsw-alias-label-primary); font-weight: 600; }
+      .lcmi-progress-sep { color: var(--dsw-alias-label-tertiary); margin: 0 1px; }
+      .lcmi-progress-item { display: inline-flex; align-items: center; gap: 3px; }
+      .lcmi-progress-tag {
+        font-size: 10px; padding: 0 4px; border-radius: 4px;
+        border: 1px solid var(--dsw-alias-border-l2);
+        color: var(--dsw-alias-label-tertiary);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .lcmi-progress, .lcmi-progress * { animation: none !important; transition: none !important; }
+      }
+    `;
+
+
+
+    /**
+     * Join a summary event's text blocks.
+     * @param data - `compaction/summary` payload.
+     * @returns the summary text, or '' when the payload carries none.
+     */
+    function summaryTextOf(data) {
+      const blocks = data?.summary;
+      if (!Array.isArray(blocks)) return '';
+      let out = '';
+      for (const block of blocks) if (block?.type === 'text' && typeof block.text === 'string') out += block.text;
+      return out;
+    }
+
+    /**
+     * Read the engine's progress marker out of a summary body.
+     *
+     * Every field is optional and independently parsed: the engine may grow the
+     * line, and a marker with one field missing must still show the others rather
+     * than vanish. `estimate` is what the engine GUESSED — it moves as condensations
+     * add work — so callers must never render it as a percentage or as completion.
+     * @param text - summary text.
+     * @returns the parsed fields, or null when no marker line is present.
+     */
+    function parseCompactionProgress(text) {
+      if (typeof text !== 'string' || text === '') return null;
+      // indexOf rather than startsWith: the bundle-wide "every h(...) target is a
+      // component" scan reads "startsWith(" as an element named PROGRESS_PREFIX.
+      const line = text.split('\n').map((part) => part.trim()).find((part) => part.indexOf(PROGRESS_PREFIX) === 0);
+      if (line === undefined) return null;
+      const out = {
+        raw: line,
+        done: null,
+        estimate: null,
+        seconds: null,
+        reclaimed: null,
+        reclaimedUnit: '',
+        keepsOriginal: line.includes('剩余原文保留')
+      };
+      const pair = line.match(/已压\s*(\d+)\s*\/\s*约?\s*(\d+)\s*片/u);
+      if (pair !== null) {
+        out.done = Number(pair[1]);
+        out.estimate = Number(pair[2]);
+      }
+      const seconds = line.match(/用时\s*([\d.]+)\s*(?:s|秒)/u);
+      if (seconds !== null && Number.isFinite(Number(seconds[1]))) out.seconds = Number(seconds[1]);
+      const reclaimed = line.match(/回收\s*~?\s*([\d.]+)\s*(万|k|K)?\s*(?:tokens?|个)/u);
+      if (reclaimed !== null && Number.isFinite(Number(reclaimed[1]))) {
+        out.reclaimed = Number(reclaimed[1]);
+        out.reclaimedUnit = reclaimed[2] ?? '';
+      }
+      // A marker line with no numbers at all is not worth a row.
+      if (out.done === null && out.seconds === null && out.reclaimed === null) return null;
+      return out;
+    }
+
+    /**
+     * The Chat node Definition for the progress row.
+     *
+     * Deliberately WITHOUT `exclusive`: a claim would make the host's command and
+     * compaction Definitions skip the same events, and manual compaction summaries
+     * are exactly the ones the command Definition folds into its own card.
+     * @returns a ConversationNodeDefinition for the Chat target.
+     */
+    function createProgressDefinition() {
+      return {
+        kind: PROGRESS_KIND,
+        target: 'chat',
+        match(event) {
+          if (event === null || typeof event !== 'object') return null;
+          // `start` carries no payload: it only opens the Context, because a start
+          // event cannot know whether its summary will carry a marker. The marker is
+          // read on the summary itself, which is an update.
+          if (event.type === 'compaction/start') {
+            const id = event.data?.compactionId;
+            if (typeof id !== 'string' || id === '') return null;
+            return { id, role: 'start' };
+          }
+          if (event.type === 'compaction/summary') {
+            const id = event.data?.compactionId;
+            if (typeof id !== 'string' || id === '') return null;
+            if (parseCompactionProgress(summaryTextOf(event.data)) === null) return null;
+            return { id, role: 'update' };
+          }
+          // The landed checkpoint, so the row can sit under the host's folded row
+          // instead of above it. Matched by shape only: an unfamiliar source kind
+          // simply never matches.
+          if (event.type === 'user/message') {
+            // A checkpoint is a REPLACEMENT surface event: the host's own recognizer
+            // (isReplacementSurfaceEvent) requires the top-level `surfaceOp` marker,
+            // and matching without it would anchor our row on an ordinary message
+            // that merely carries a source-shaped payload.
+            if (event.surfaceOp === undefined || event.surfaceOp === 'append') return null;
+            const source = event.data?.source;
+            if (source === null || typeof source !== 'object') return null;
+            if (source.kind !== 'compact-checkpoint') return null;
+            const id = source.compactionId;
+            if (typeof id !== 'string' || id === '') return null;
+            return { id, role: 'update' };
+          }
+          return null;
+        },
+        start: () => ({}),
+        update: (context, match) => {
+          const state = context.state ?? {};
+          const event = match.event;
+          if (event.type === 'compaction/summary') {
+            const progress = parseCompactionProgress(summaryTextOf(event.data));
+            if (progress === null) return state;
+            return { ...state, progress, summarySeq: event.seq };
+          }
+          return { ...state, checkpointSeq: event.seq };
+        },
+        buildViewNode: (context) => {
+          const state = context.state;
+          if (state?.progress === undefined || state.progress === null) return null;
+          const anchor = state.checkpointSeq ?? state.summarySeq;
+          if (typeof anchor !== 'number') return null;
+          return {
+            key: context.key,
+            kind: PROGRESS_KIND,
+            id: context.id,
+            target: 'chat',
+            // Just after the checkpoint that carries the folded row, so this reads
+            // as a second line of the same block.
+            anchorSeq: anchor + 0.1,
+            location: context.start?.location ?? context.matches?.[0]?.location ?? { kind: 'unresolved' },
+            visibility: 'visible',
+            data: { progress: state.progress }
+          };
+        }
+      };
+    }
+
+    /**
+     * Install the strip's stylesheet once per document.
+     *
+     * The chat flow renders outside `.lcmi-view` / `.lcmi-panel`, so the panel's own
+     * `Style` never reaches this row. `data-plugin` makes the sheet OURS: the client
+     * module loader removes owned styles when this module unloads instead of leaving
+     * a dead rule set behind.
+     * @returns a disposer that removes the sheet.
+     */
+    function installProgressStyle() {
+      if (typeof document === 'undefined' || document?.head === undefined) return undefined;
+      const style = document.createElement('style');
+      style.setAttribute('data-plugin', PLUGIN);
+      style.setAttribute('data-plugin-css', PLUGIN + '-progress');
+      style.textContent = PROGRESS_CSS;
+      document.head.append(style);
+      return () => { style.remove(); };
+    }
+
+    /** Resolve one localized string, falling back when the seat is not ours. */
+    function say(t, key, fallback) {
+      if (typeof t !== 'function') return fallback;
+      try {
+        const value = t(key);
+        return typeof value === 'string' && value !== '' && value !== key ? value : fallback;
+      } catch {
+        return fallback;
+      }
+    }
+
+    /** Compact token figure: the engine's own unit spelling is kept. */
+    function reclaimedText(progress) {
+      if (progress.reclaimed === null) return null;
+      const rounded = progress.reclaimed >= 100 || Number.isInteger(progress.reclaimed)
+        ? String(Math.round(progress.reclaimed))
+        : String(progress.reclaimed);
+      return '~' + rounded + progress.reclaimedUnit;
+    }
+
+    /**
+     * The progress strip under a folded compaction row.
+     *
+     * Text only, no bar and no percentage: `estimate` is a moving guess, and a
+     * proportion would state as a measurement something the engine only estimated.
+     * Nothing pulses — a finished compaction is not a live state.
+     */
+    function CompactionProgressRow(props) {
+      const progress = props?.node?.data?.progress;
+      if (progress === undefined || progress === null) return null;
+      const t = props?.t;
+      const chips = [];
+      if (progress.done !== null) {
+        chips.push(h('span', { key: 'done', className: 'lcmi-progress-item' },
+          h('b', null, String(progress.done)),
+          h('span', { className: 'lcmi-progress-sep' }, '/'),
+          // The "about" word is localized: a seat in another language must not be
+          // reading a Chinese qualifier glued to an estimated number.
+          h('span', { className: 'lcmi-progress-sep' }, say(t, 'progressAbout', '约')),
+          h('b', null, String(progress.estimate)),
+          h('span', null, say(t, 'progressUnit', ' 片'))
+        ));
+      }
+      if (progress.seconds !== null) {
+        chips.push(h('span', { key: 'time', className: 'lcmi-progress-item' },
+          say(t, 'progressTimeLabel', '用时'),
+          h('b', null, String(progress.seconds) + 's')
+        ));
+      }
+      const reclaimed = reclaimedText(progress);
+      if (reclaimed !== null) {
+        chips.push(h('span', { key: 'reclaimed', className: 'lcmi-progress-item' },
+          say(t, 'progressReclaimedLabel', '回收'),
+          h('b', null, reclaimed),
+          h('span', null, ' tokens')
+        ));
+      }
+      if (progress.keepsOriginal) {
+        chips.push(h('span', { key: 'keeps', className: 'lcmi-progress-item' }, say(t, 'progressKeeps', '剩余原文保留')));
+      }
+      // Nothing parsed means nothing worth a strip: an empty box would read as a
+      // broken row rather than as a compaction without numbers.
+      if (chips.length === 0) return null;
+      const label = say(t, 'progressLabel', '手动压缩');
+      // No <style> here: the sheet is installed once by `installProgressStyle`, because
+      // one copy per compaction row would grow with the session's history.
+      return h('div', { className: 'lcmi-progress', 'data-compaction-progress': 'true', title: progress.raw },
+        h('span', { className: 'lcmi-progress-label' }, label),
+        progress.estimate === null ? null : h('span', { className: 'lcmi-progress-tag', title: say(t, 'progressEstimateHint', '片数是动态估计：凝聚会新增工作') }, say(t, 'progressEstimateTag', '估计')),
+        chips
+      );
+    }
+    // ── end compaction progress marker ─────────────────────────────────────
+
     // ── summarization pair ─────────────────────────────────────────────────
     // The pair is ONE setting in two fields, and the form's generic rule ("an
     // emptied input means leave this key alone") is exactly wrong for it: clearing
@@ -1550,7 +1867,10 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'sessions'],
+      // `uiConversation` is where a Chat Node Definition is registered; the package
+      // already declares it in `dsh.client.inject`, so naming it here makes the
+      // dependency real instead of a `ctx.get` probe.
+      inject: ['slots', 'locale', 'sessions', 'uiConversation'],
       apply(ctx) {
         ctx.effect(function* () {
           yield ctx.locale.register(NS, DICT);
@@ -1584,6 +1904,22 @@ window.__ModuleLoader__.load({
           yield ctx.slots.inject(PANEL_SLOT, () => ctx.slots.register(
             { name: PANEL_SLOT, key: PLUGIN, locale: NS },
             (props) => h(Panel, { ...props, t, variant: 'panel', sessions: ctx.sessions })
+          ));
+
+          // The compaction progress row is a Chat contribution, not a panel one: it
+          // registers into the Chat flow's keyed node slot under its OWN kind, so the
+          // host's `compaction` renderer is never replaced. Both halves are optional
+          // — a profile without the conversation service simply gets the panel.
+          const conversation = (() => {
+            try { return ctx.uiConversation ?? undefined; } catch { return undefined; }
+          })();
+          ctx.effect(() => installProgressStyle());
+          if (typeof conversation?.events?.register === 'function') {
+            ctx.effect(() => conversation.events.register(createProgressDefinition()));
+          }
+          ctx.slots.inject('conversation.chat.node', () => ctx.slots.register(
+            { name: 'conversation.chat.node', key: PROGRESS_KIND, locale: NS },
+            CompactionProgressRow
           ));
         });
       }

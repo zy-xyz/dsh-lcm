@@ -230,6 +230,14 @@ test("manual /compact pays its leaves concurrently, and still commits them in or
   // One flush per committed leaf: the batch took the manual commit shape, not the
   // automatic one, which is the whole reason commitOptions is handed through.
   assert.equal(flushes.count, starts.length, "each manual commit was flushed exactly once");
+  const summaries = session.log.filter((event) => event.type === "compaction/summary");
+  summaries.forEach((event, index) => {
+    assert.match(event.data.summary[0].text, new RegExp("手动压缩进度：已压 " + (index + 1) + "/约\\d+ 片；累计用时 "));
+    assert.match(event.data.summary[0].text, /累计回收 ~\d+ tokens；剩余原文保留。/u);
+  });
+  for (const record of checkpointRecords(session)) {
+    assert.doesNotMatch(JSON.stringify(record.data), /手动压缩进度/u, "presentation progress must not consume model context");
+  }
   // Only the FIRST batch is ordered by construction, and that is the invariant that
   // matters: a later pass may legitimately commit a condensation, which lands at the
   // FRONT of the surface and so starts before the leaves committed before it.
@@ -536,6 +544,29 @@ test("one /compact finishes the work it planned, instead of stopping at a fixed 
   );
 });
 
+test("slow batches finish admitted work and reprice the remaining backlog", { skip }, async () => {
+  const w = buildWorld(seedFor(40), 200000, { auto: false, retainTokens: 1,
+    leafSpanTokens: 1000, fullSweepMaxSeconds: 1, leafEstimateFloorSeconds: 1,
+    fullSweepReserveSeconds: 0 });
+  const realNow = Date.now;
+  let now = realNow();
+  let calls = 0;
+  const ahead = w.engine.summarizeLeafAhead.bind(w.engine);
+  w.engine.summarizeLeafAhead = async (...args) => {
+    const result = await ahead(...args);
+    now += ++calls <= 4 ? 60000 : 1000;
+    return result;
+  };
+  Date.now = () => now;
+  try {
+    assert.ok(await w.engine.compactNow(w.agent, undefined, "cmd-slow"));
+    assert.ok(calls > 4, "the pass must continue after its initially underpriced batch");
+    assert.equal(await w.engine.compactNow(w.agent, undefined, "cmd-after-slow"), null);
+    assert.equal(w.session.log.filter(e => e.type === "compaction/start").length,
+      w.session.log.filter(e => e.type === "compaction/end").length);
+  } finally { Date.now = realNow; }
+});
+
 test("a repeat /compact with nothing new returns null instead of re-summarising", { skip }, async () => {
   // The same defect had a second face. With fanin 0 the whole compactable prefix
   // after the manual run is the checkpoint itself, so a repeat /compact either
@@ -556,4 +587,65 @@ test("a repeat /compact with nothing new returns null instead of re-summarising"
   assert.equal(llmCalls.length, callsAfterFirst, "no model call is spent on a repeated /compact");
   assert.equal(flushes.count, 1, "and no second durability checkpoint");
   assert.deepEqual(surfaceCheckpoints(session).map((entry) => entry.depth), [1], "the checkpoint is not summarised again");
+});
+
+// ── the progress line's cumulative reclaim, priced like the surface ─────────
+
+test("the progress line reports the tokens the surface actually lost, on every commit", { skip }, async () => {
+  // The line used to subtract the summary BODY (`compiled.stats.tokens`) and
+  // nothing else, so it never paid for the checkpoint header, the intro line, the
+  // retention footer or the progress line itself. Measured over fifteen leaves of a
+  // real /compact: 11 725 reported against 11 409 actually reclaimed - 2.8% high,
+  // and the gap grew with every leaf because each one under-priced itself.
+  //
+  // The invariant is exact, not approximate: the token meter folds a replacement
+  // as `estimateMessage(replacement) - shadowedTokenCount`, so
+  // "pass start total - this commit's total" IS the reclaim, and the reported
+  // cumulative figure has to equal it. A body-priced line fails this on the first
+  // leaf that has a header.
+  const { session, meter, engine, agent } = buildWorld(seedFor(40), 200000, {
+    auto: false,
+    retainTokens: 1,
+    leafSpanTokens: 400
+  });
+  const baseline = meter.measure(session).totalTokens;
+
+  await engine.compactNow(agent, new AbortController().signal, "cmd-progress");
+
+  // Read the run back from the LOG, not from a wrapper: the manual pass commits
+  // through two shapes (a batch's `compactRegion` and the single-leaf
+  // `compactSurfaceRegion`), and a per-commit reclaim is derivable from the durable
+  // record alone - the shadow price the meter folds is on the summary event, and the
+  // framed price is `estimateMessage` of the replacement that immediately follows it.
+  const steps = [];
+  let cumulative = 0;
+  for (const event of session.log) {
+    if (event.type !== "compaction/summary") continue;
+    const replacement = session.log.find((candidate) => candidate.seq === event.seq + 1);
+    const framed = meter.estimateMessage(session.deriveEventMessage(replacement));
+    cumulative += event.data.shadowedTokenCount - framed;
+    const text = (event.data.summary ?? []).map((block) => block.text ?? "").join("");
+    const match = /累计回收 ~(\d+) tokens/u.exec(text);
+    assert.ok(match !== null, "every commit carries the progress line");
+    steps.push({ reported: Number(match[1]), cumulative });
+  }
+  assert.ok(steps.length >= 4, "this fixture must commit several leaves, got " + steps.length);
+
+  for (const [index, step] of steps.entries()) {
+    assert.ok(
+      Math.abs(step.reported - step.cumulative) <= 2,
+      "commit " + (index + 1) + " reported ~" + step.reported + " but the surface lost " + step.cumulative
+    );
+  }
+  // "累计" has to mean cumulative: within one batch the later leaves keep adding the
+  // earlier ones, which is only true while the figure is priced against the pass
+  // baseline rather than the leaf itself.
+  const reported = steps.map((step) => step.reported);
+  assert.deepEqual([...reported].sort((a, b) => a - b), reported, "the cumulative figure never goes backwards: " + reported.join(", "));
+  assert.ok(reported[reported.length - 1] > reported[0], "and it grows with the leaves committed");
+  const finalTotal = meter.measure(session).totalTokens;
+  assert.ok(
+    Math.abs(reported[reported.length - 1] - (baseline - finalTotal)) <= 2,
+    "the last line matches the surface: reported " + reported[reported.length - 1] + " vs " + (baseline - finalTotal)
+  );
 });

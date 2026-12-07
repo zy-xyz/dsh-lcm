@@ -28,6 +28,7 @@ import {
   resolveTargetPolicy
 } from "./config.js";
 import { LeafPrepCache, preparedLeafKey } from "./prep.js";
+import { manualBudget } from "./manual-budget.js";
 import { appendAssertions, buildAssertionInstruction, markMined, parseAssertions, readMined, unminedCheckpoints } from "./assertion.js";
 import { appendRollup, buildRollupInstruction, buildRollupRecord, isChronology, pendingRollups, planDayRollups, readRollups } from "./rollup.js";
 import { assertNoActiveCompaction, compactSurfaceRegion, compileRegionLeaf, prepareCompaction, selectCompactableRange, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
@@ -1881,7 +1882,9 @@ export class LcmCompactionEngine extends CompactionEngine {
         if (outcome.ahead.start !== planned.start || outcome.ahead.end !== planned.end) {
           throw new Error(`compaction: planned leaf seqs ${planned.start}-${planned.end} came back as ${outcome.ahead.start}-${outcome.ahead.end}`);
         }
-        result = await this.compactRegion(planned.start, planned.end, agent, signal, outcome.ahead.compiled, limits.commitOptions);
+        const commitOptions = limits.progress === undefined ? limits.commitOptions
+          : { ...limits.commitOptions, progress: limits.progress(committed + 1) };
+        result = await this.compactRegion(planned.start, planned.end, agent, signal, outcome.ahead.compiled, commitOptions);
         committed += 1;
         this.stallBySession.delete(agent.session.id);
         measurement = this.ctx.tokenMeter.measure(agent.session);
@@ -2005,6 +2008,7 @@ export class LcmCompactionEngine extends CompactionEngine {
           const startedAt = Date.now();
           let passes = 0;
           let result = null;
+          let deadline = startedAt;
           for (;;) {
             operationSignal.throwIfAborted();
             const current = this.ctx.tokenMeter.measure(agent.session);
@@ -2029,19 +2033,43 @@ export class LcmCompactionEngine extends CompactionEngine {
               PARALLEL_LEAF_LIMIT
             );
             if (plan.length === 0) return result;
-            const deadline = startedAt + Math.max(
-              this.config.fullSweepMaxSeconds * 1000,
-              plannedLeaves * leafWallMs + reserveMs
-            );
-            // Admission BEFORE the call: the first pass is exempt because nothing has
-            // been measured yet, later ones must fit together with the finalize reserve.
-            if (passes > 0 && Date.now() + leafWallMs + reserveMs > deadline) {
-              engineDebug(
-                this.config,
-                `manual compaction stop: derived budget of ${deadline - startedAt}ms spent after ${passes}/${plannedLeaves} leaf(s) at ${leafWallMs}ms/leaf`
-              );
-              return result;
-            }
+            // Reprice only REMAINING work. The old formula repriced all elapsed
+            // time at the latest (possibly faster) rate and moved the deadline back.
+            const remainingLeaves = Math.max(plan.length, Math.ceil(Math.max(0, current.totalTokens - retainTokens) / Math.max(1, this.config.leafSpanTokens)));
+            deadline = manualBudget({ startedAt, now: Date.now(), remainingLeaves,
+              batchWidth: plan.length, leafWallMs, reserveMs, previousDeadline: deadline,
+              floorMs: this.config.fullSweepMaxSeconds * 1000 });
+            const estimatedTotal = Math.max(plannedLeaves, passes + remainingLeaves);
+            // The cumulative figure, in HEURISTIC tokens end to end.
+            //
+            // Two terms, and both have to be the price the surface actually folds:
+            //
+            //   already committed - `measurement` is the PASS baseline and
+            //     `prepared.measurement` is re-measured inside this commit
+            //     (`prepareCompaction`), so the difference already covers every leaf
+            //     committed before this one - including the earlier leaves of the
+            //     same batch, which is why the number keeps climbing within a batch;
+            //   this leaf         - the surface has not folded it yet at the moment
+            //     the line is written, so it is added here at the FRAMED price
+            //     (`framedTokenCount`, the same number the meter folds). Pricing it
+            //     at the summary BODY instead over-reported by the header, the intro
+            //     line, the retention footer and this line: measured 11 725 against
+            //     11 409 over fifteen leaves, 2.8% high and growing.
+            //
+            // `prepared.shadowedRouteTokenCount` is deliberately NOT used: that is
+            // the route price and the shrink gate's comparison basis, not a surface
+            // size. `shadowedTokenCount`, `framedTokenCount` and the measured totals
+            // are all the heuristic estimator's numbers.
+            const progress = (offset) => (prepared, compiled, framedTokens) => {
+              const replacement = framedTokens ?? compiled?.stats?.tokens ?? 0;
+              const reclaimed = (measurement.totalTokens - prepared.measurement.totalTokens)
+                + (prepared.shadowedTokenCount - replacement);
+              return `手动压缩进度：已压 ${passes + offset}/约${estimatedTotal} 片；累计用时 ${Math.round((Date.now() - startedAt) / 1000)}s；累计回收 ~${Math.max(0, reclaimed)} tokens；剩余原文保留。`;
+            };
+            engineDebug(this.config, `manual budget: elapsed=${Date.now() - startedAt}ms remaining≈${remainingLeaves} width=${plan.length} unit=${leafWallMs}ms deadline=${deadline - startedAt}ms`);
+            // This rolling deadline is a workload estimate, not an independent hard
+            // timeout: a finite backlog may get slower without losing its remaining
+            // leaves. Cancellation and bounded per-request retries terminate failures.
             // Manual compaction's own commit shape: it is not a turn, it is labelled
             // with the command that asked for it, and each commit is flushed.
             const commitOptions = {
@@ -2054,9 +2082,13 @@ export class LcmCompactionEngine extends CompactionEngine {
             if (plan.length > 1) {
               const batchStarted = Date.now();
               const batch = await this.sweepLeafBatch(agent, plan, operationSignal, {
-                deadline,
+                // Finish an admitted batch: a slow/retried body must not cause its
+                // already-generated siblings to be discarded by a stale estimate.
+                // Agent cancellation and bounded stream retries still apply.
+                deadline: Number.POSITIVE_INFINITY,
+                progress,
                 // Manual has no target to reclaim: the operator asked for the backlog,
-                // so the batch stops on its clock or on the plan, never on a floor.
+                // so the admitted batch finishes its plan, never a reclaim floor.
                 floorTokens: 0,
                 commitOptions
               });
@@ -2082,6 +2114,7 @@ export class LcmCompactionEngine extends CompactionEngine {
             result = await compactSurfaceRegion(this.regionDependencies(), agent.session, range.start, range.end, agent, {
               owner: null,
               stability: "selected-span",
+              progress: progress(1),
               ...sourceCommandId === undefined ? {} : { sourceCommandId },
               flush: async () => {
                 await this.ctx.sessions.flush(agent.session);

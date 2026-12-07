@@ -431,8 +431,8 @@ export async function compactSurfaceRegion(dependencies, session, start, end, ag
     // line and the retention footer describe the span this transaction actually
     // replaces - never the span the batch planner saw.
     const compiled = options.precompiled === undefined
-      ? await compileCompaction(dependencies, prepared, agent, compactionId, options.sourceCommandId, signal, assertStable)
-      : frameCompiled(dependencies, prepared, options.precompiled, compactionId, options.sourceCommandId);
+      ? await compileCompaction(dependencies, prepared, agent, compactionId, options.sourceCommandId, signal, assertStable, options.progress)
+      : frameCompiled(dependencies, prepared, options.precompiled, compactionId, options.sourceCommandId, options.progress);
     if (options.owner === null) signal?.throwIfAborted();
     assertStable(dependencies, session, compiled);
     stage = "commit";
@@ -568,9 +568,9 @@ export function prepareCompaction(dependencies, session, selection) {
  * @param assertStable - the surface-stability rule this transaction was opened with.
  * @returns the compiled summary, provenance, and framed checkpoint message.
  */
-async function compileCompaction(dependencies, prepared, agent, compactionId, sourceCommandId, signal, assertStable) {
+async function compileCompaction(dependencies, prepared, agent, compactionId, sourceCommandId, signal, assertStable, progress) {
   const { compiled, prepared: current } = await compileLeafBody(dependencies, prepared, agent, signal, assertStable);
-  return frameCompiled(dependencies, current, compiled, compactionId, sourceCommandId);
+  return frameCompiled(dependencies, current, compiled, compactionId, sourceCommandId, progress);
 }
 
 /**
@@ -666,7 +666,7 @@ export async function compileRegionLeaf(dependencies, session, start, end, agent
  * @param sourceCommandId - initiating manual command, when present.
  * @returns the framed checkpoint plus provenance.
  */
-function frameCompiled(dependencies, prepared, compiled, compactionId, sourceCommandId) {
+function frameCompiled(dependencies, prepared, compiled, compactionId, sourceCommandId, progress) {
   // The UI-facing summary IS the compiled body: the checkpoint row expands to
   // exactly the entries the model sees. The body is joined with separators
   // and wrapped in an adaptive Markdown fence, so the UI renders the whole
@@ -685,18 +685,38 @@ function frameCompiled(dependencies, prepared, compiled, compactionId, sourceCom
   const retainedTokenCount = retainedNodes.reduce((total, node) => total + node.tokens, 0);
   const footerLine = retainedNodes.length === 0 ? undefined
     : `尾部原文保留: ${retainedNodes.length} 节点 / ~${retainedTokenCount} tokens（未被压缩,仍在对话中）`;
-  const bodyEntries = [
-    introLine,
-    headerLine,
-    ...compiled.entries,
-    ...(footerLine === undefined ? [] : [footerLine])
-  ];
-  const summary = [{ type: "text", text: fenceCode(joinCompiledEntries(bodyEntries)) }];
   const checkpointMessage = createUserMessage({
     content: frameCheckpoint(compiled.entries, headerLine, introLine, footerLine),
     source: compactCheckpointSource(compactionId, sourceCommandId)
   });
   const framedTokenCount = dependencies.meter.estimateMessage(checkpointMessage);
+  // Presentation-only: elapsed/progress metadata is not model context and must
+  // neither bloat the checkpoint nor change its shrink guarantee. It is built
+  // AFTER framing, because a reclaim report has to be priced against what the
+  // surface will actually fold in: the FRAMED replacement, not the summary body.
+  //
+  // Measured defect: the progress line subtracted the body alone
+  // (`compiled.stats.tokens`) and therefore never paid for the header, the intro
+  // line, the retention footer or the progress line itself. Fifteen leaves of a
+  // real /compact reported 11 725 tokens reclaimed where the surface had lost
+  // 11 409 - 2.8% high, and the gap grows with every leaf. `framedTokenCount` is
+  // the number the token meter folds when the replacement lands
+  // (`estimateMessage(replacement) - shadowedTokenCount`), so "pass start total
+  // - this commit's total" and this report agree exactly.
+  //
+  // Both terms here are HEURISTIC prices: `estimateMessage` is the estimator that
+  // produces `heuristicTokens`, and `shadowedTokenCount` is their sum.
+  // `shadowedRouteTokenCount` is the ROUTE price and stays out of this
+  // arithmetic - it is the shrink gate's comparison basis, not a surface size.
+  const progressLine = progress?.(prepared, compiled, framedTokenCount);
+  const bodyEntries = [
+    introLine,
+    ...(progressLine === undefined ? [] : [progressLine]),
+    headerLine,
+    ...compiled.entries,
+    ...(footerLine === undefined ? [] : [footerLine])
+  ];
+  const summary = [{ type: "text", text: fenceCode(joinCompiledEntries(bodyEntries)) }];
   // The shrink guarantee is stated in ROUTE prices, exactly as
   // `dsh-compaction-basic` states it (its `shadowedRouteTokenCount`): the
   // question is whether the replacement request is cheaper than the request it
