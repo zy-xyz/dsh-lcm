@@ -52,6 +52,11 @@ async function* withText(text) {
   yield { type: "finish", reason: { kind: "stop" }, replayState: undefined };
 }
 
+/** A transport failure: the stream ends in the error protocol, not in text. */
+async function* streamError(code = "UPSTREAM_TIMEOUT") {
+  yield { type: "finish", reason: { kind: "error", failure: { message: "upstream stream timeout", code } }, replayState: undefined };
+}
+
 /** A response cut off at the output cap: deterministic, never retried. */
 async function* truncated() {
   yield { type: "block-start", index: 0, blockType: "text" };
@@ -118,6 +123,41 @@ test("a reply that calls a tool is retried with one corrective turn, not a bigge
   assert.equal(nudge.role, "user", "the corrective turn is a user turn");
   assert.match(JSON.stringify(nudge.content), /Do not call any tool/u, "and it says what went wrong");
   assert.match(result.summary[0].text, /压缩完成/u);
+});
+
+test("a transport failure is retried, because it says nothing about the span", async () => {
+  // Measured live 2026-12-07: the summarization route went silent for 60 s, the host
+  // ended the stream with an error, and the leaf was dropped without one retry — a
+  // transient stall cost the pass three already-generated bodies. A stall is not a
+  // verdict about the span, so it uses the same attempt budget as an empty answer.
+  const stub = stubLlm([streamError, () => withText("## 已完成\n- 重试成功")]);
+  const p = prepared();
+  const result = await summarizeLeaf({ llm: stub.llm }, resolveConfig({}), p, { session: p.session, options: {} }, 512, undefined);
+  assert.equal(stub.calls.length, 2, "the stalled attempt was retried once");
+  assert.match(result.summary[0].text, /重试成功/);
+});
+
+test("a transport failure that never clears still throws after the same budget", async () => {
+  const stub = stubLlm([streamError]);
+  const p = prepared();
+  await assert.rejects(
+    summarizeLeaf({ llm: stub.llm }, resolveConfig({ emptySummaryRetries: 2 }), p, { session: p.session, options: {} }, 512, undefined),
+    (error) => error.code === "UPSTREAM_TIMEOUT"
+  );
+  assert.equal(stub.calls.length, 3, "1 attempt + 2 retries, no more");
+});
+
+test("an image-offload failure is NOT retried: it asks for a different request", async () => {
+  // IMAGE_OFFLOAD_REQUIRED is answered by the compaction/summary-error waterfall,
+  // which drops the oldest retained images and retries itself. Retrying it here would
+  // starve that listener and turn a recoverable span into a hard failure.
+  const stub = stubLlm([() => streamError("IMAGE_OFFLOAD_REQUIRED")]);
+  const p = prepared();
+  await assert.rejects(
+    summarizeLeaf({ llm: stub.llm }, resolveConfig({}), p, { session: p.session, options: {} }, 512, undefined),
+    (error) => error.code === "IMAGE_OFFLOAD_REQUIRED"
+  );
+  assert.equal(stub.calls.length, 1, "thrown on the first attempt, for the waterfall to answer");
 });
 
 test("all attempts empty throws the original error after 1 + emptySummaryRetries calls", async () => {

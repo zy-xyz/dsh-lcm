@@ -162,14 +162,19 @@ test("a truncated response that carries text retries with a RAISED ceiling", asy
   assert.deepEqual(ceilings, [4096, 8192, 16384], "each retry doubles");
 });
 
-test("an error finish throws the transport failure without retrying", async () => {
-  const stub = stubLlm([failed, () => withText("never reached")]);
+test("an error finish is retried before the failure is reported", async () => {
+  // This used to assert one call: "a transport failure is not retried". Measured live
+  // 2026-12-07, that rule cost a manual /compact three already-generated bodies when
+  // the summarization route stalled for 60 s — a stall is not a verdict about the span,
+  // so it now uses the same attempt budget as an empty answer. What must hold is that
+  // the budget is BOUNDED and the last failure still surfaces.
+  const stub = stubLlm([failed]);
   const p = prepared();
   await assert.rejects(
     summarizeLeaf({ llm: stub.llm }, resolveConfig({}), p, { session: p.session, options: {} }, 512, undefined),
     /transport exploded/
   );
-  assert.equal(stub.calls.length, 1);
+  assert.equal(stub.calls.length, 3, "1 attempt + the default emptySummaryRetries of 2");
 });
 
 test("a summary longer than checkpointCap is accepted: the cap is a target, not a post-hoc gate", async () => {

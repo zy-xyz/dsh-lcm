@@ -22,7 +22,7 @@
  *
  * @module dsh-lcm/summarize
  */
-import { BlockAssembler, LlmError, createUserMessage } from "@deepseek-ai/dsh-llm";
+import { BlockAssembler, IMAGE_OFFLOAD_REQUIRED_CODE, LlmError, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { resolveTargetPolicy } from "./config.js";
 import { resolveEventAt, sessionEvents } from "./events.js";
 import { renderEventBody } from "./compiler.js";
@@ -478,7 +478,30 @@ export async function summarizeLeaf(ctx, config, prepared, agent, budgetTokens, 
     const assembler = new BlockAssembler();
     for await (const chunk of ctx.llm.stream(options)) assembler.push(chunk);
     const finish = assembler.finish;
-    if (finish.kind === "error" || finish.kind === "aborted") throw summarizationFailure(finish.failure);
+    if (finish.kind === "aborted") throw summarizationFailure(finish.failure);
+    if (finish.kind === "error") {
+      // A transport failure is not a verdict about the span, so it is retried inside
+      // the same attempt budget as an empty answer. Measured 2026-12-07 on a live
+      // /compact: the summarization route went silent for 60 s, the host aborted the
+      // stream, and three bodies that had already been generated were dropped without
+      // a single retry — a transient stall became a lost pass.
+      //
+      // The offload contract is the exception: IMAGE_OFFLOAD_REQUIRED is a REQUEST to
+      // change the request (drop the oldest retained images), not a stall, and the
+      // waterfall in ./index.js answers it. Retrying it here would starve that
+      // listener and turn a recoverable image-heavy span into a hard failure.
+      const failure = summarizationFailure(finish.failure);
+      const recoverable = failure?.code !== IMAGE_OFFLOAD_REQUIRED_CODE;
+      if (!recoverable || attempts > emptyRetries) throw failure;
+      engineDebug(
+        config,
+        `summarize stream error attempt=${attempts}/${emptyRetries + 1}: ${failure.message}; retrying`
+      );
+      // Short backoff, growing with the attempt: a stalled route usually answers the
+      // same leaf on the second try, and a fixed 250 ms burst would just re-queue.
+      await new Promise((resolve) => setTimeout(resolve, 400 * attempts));
+      continue;
+    }
     finishKind = finish.kind;
     raw = assembler.blocks();
     produced = raw
