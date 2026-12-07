@@ -161,6 +161,11 @@ function world(opts = {}) {
         try {
           await Promise.race([gate.promise, untilAborted(options.signal), delay(2_000)]);
           if (Array.isArray(opts.delays) && typeof opts.delays[index] === 'number') await delay(opts.delays[index]);
+          // A leaf whose summary never arrives: the host aborts a stalled upstream
+          // stream, and the batch has to survive it without undoing its own commits.
+          if (Array.isArray(opts.failIndexes) && opts.failIndexes.includes(index)) {
+            throw new Error('upstream stream timeout: no upstream events for 60s');
+          }
           yield { type: 'block-start', index: 0, blockType: 'text' };
           yield { type: 'text-delta', index: 0, text: MODEL_SUMMARY };
           yield { type: 'block-end', index: 0, block: { type: 'text', text: MODEL_SUMMARY } };
@@ -266,6 +271,34 @@ test('an out-of-order return is still committed in surface order', { skip }, asy
 });
 
 // ── the plan itself ────────────────────────────────────────────────────────
+
+test('a leaf whose summary never arrives keeps the commits already made', { skip }, async () => {
+  // Measured live 2026-12-07: four leaves of a manual /compact went out together,
+  // the first committed in 1.7 s, then the route stalled for 60 s and the host
+  // aborted the stream. The whole command failed and threw away the three bodies it
+  // had already paid for, even though the surface had legitimately moved. The batch
+  // still stops at the failed leaf — skipping it would leave raw text between two
+  // checkpoints — but what it committed stays committed.
+  const w = world({ config: { condensationFanin: 5, debug: true }, failIndexes: [1] });
+  const ranges = planOf(w, 4);
+  assert.equal(ranges.length, 4, 'the fixture must owe four leaves');
+
+  const result = await w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false);
+  assert.ok(result !== null, 'the pass reports the checkpoint it did land');
+
+  const written = commits(w.session);
+  assert.equal(written.length, 1, 'exactly the leaf before the failed one was committed, got ' + written.length);
+  assert.equal(written[0].data.shadowedRange.start + '-' + written[0].data.shadowedRange.end, ranges[0].start + '-' + ranges[0].end);
+  // Nothing stranded: the failed leaf and everything after it are still raw text on
+  // the surface, and the transaction that DID commit closed cleanly.
+  const nodes = w.session.surface.nodes;
+  for (const range of ranges.slice(1)) {
+    assert.ok(nodes.includes(range.start), 'leaf ' + range.start + ' is still verbatim on the surface');
+  }
+  assert.equal(w.session.log.filter((e) => e.type === 'compaction/start').length, 1);
+  assert.equal(w.session.log.filter((e) => e.type === 'compaction/end').length, 1);
+  assert.equal(w.session.log.filter((e) => e.type === 'compaction/end')[0].data.error, undefined, 'the committed leaf ended cleanly');
+});
 
 test('a plan never reaches the retained tail, and its leaves are contiguous', { skip }, async () => {
   const w = world();

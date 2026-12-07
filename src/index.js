@@ -1858,7 +1858,25 @@ export class LcmCompactionEngine extends CompactionEngine {
           break;
         }
         const outcome = await pending[index];
-        if (outcome.ok !== true) throw outcome.error;
+        if (outcome.ok !== true) {
+          // A body that never arrived must not undo the ones that did. Measured
+          // 2026-12-07 on a live /compact: four leaves went out together, the first
+          // committed in 1.7 s, and the route then stalled for 60 s until the host
+          // aborted the stream — the whole command failed and the three bodies that
+          // were already generated were thrown away with it, even though the surface
+          // had legitimately moved on. Leaves are ordered, so the batch still stops
+          // HERE (skipping a leaf would leave its raw text between two checkpoints),
+          // but "stopped after committing N" is progress, not failure. The first
+          // leaf is the exception: with nothing committed there is no progress to
+          // report, and the caller has to see the error.
+          if (committed === 0) throw outcome.error;
+          stopReason = "leaf_failed";
+          engineDebug(
+            this.config,
+            `batch stopped on a failed leaf after ${committed}/${plan.length} commit(s): ${outcome.error instanceof Error ? outcome.error.message : String(outcome.error)}`
+          );
+          break;
+        }
         const planned = plan[index];
         if (outcome.ahead.start !== planned.start || outcome.ahead.end !== planned.end) {
           throw new Error(`compaction: planned leaf seqs ${planned.start}-${planned.end} came back as ${outcome.ahead.start}-${outcome.ahead.end}`);
