@@ -139,12 +139,24 @@ function buildWorld(seed, contextWindow, config = { auto: false, retainTokens: 1
   const ctx = new Context();
   const llmCalls = [];
   const flushes = { count: 0 };
+  // How many summary calls were in flight at once. A manual pass plans a batch the
+  // same way an automatic sweep does, so this is the observation that proves it.
+  const inFlight = { now: 0, max: 0 };
   // cordis: a service must be declared before it can be set, as the loader does.
   ctx.provide("llm");
   ctx.set("llm", {
     stream(options) {
       llmCalls.push(options);
-      return textStream(MODEL_SUMMARY, summaryDelayMs);
+      inFlight.now += 1;
+      inFlight.max = Math.max(inFlight.max, inFlight.now);
+      const stream = textStream(MODEL_SUMMARY, summaryDelayMs);
+      return (async function* () {
+        try {
+          yield* stream;
+        } finally {
+          inFlight.now -= 1;
+        }
+      })();
     },
     imageRequestPricing() {
       return undefined;
@@ -167,7 +179,7 @@ function buildWorld(seed, contextWindow, config = { auto: false, retainTokens: 1
     // The idle-agent gate: run this one maintenance task under a live signal.
     runMaintenance: (task) => task(new AbortController().signal)
   };
-  return { session: session, ctx: ctx, meter: meter, engine: engine, agent: agent, llmCalls: llmCalls, flushes: flushes };
+  return { session: session, ctx: ctx, meter: meter, engine: engine, agent: agent, llmCalls: llmCalls, flushes: flushes, inFlight: inFlight };
 }
 
 /** One world with a number of complete seeded turns. */
@@ -188,6 +200,46 @@ function onlySeq(session, type) {
 }
 
 // ── the manual transaction ─────────────────────────────────────────────────
+
+test("manual /compact pays its leaves concurrently, and still commits them in order", { skip }, async () => {
+  // Manual compaction used to walk the backlog one round trip at a time: measured
+  // 2026-12-07 on a live session, six leaves at 20-25 s each ran strictly one after
+  // another for about nine minutes inside a single /compact. The leaves are
+  // independent spans, so only their summary calls overlap; the commits stay
+  // ordered, one transaction each, because a commit rewrites the surface.
+  //
+  // A small leaf span is what makes this fixture owe several leaves from a short
+  // seeded log; retention is 1 token so nothing is held back by accident.
+  const { session, engine, agent, flushes, inFlight } = buildWorld(seedFor(40), 200000, {
+    auto: false,
+    retainTokens: 1,
+    leafSpanTokens: 400
+  });
+
+  const result = await engine.compactNow(agent, new AbortController().signal, "cmd-batch");
+  assert.ok(result !== null, "the pass must land at least one checkpoint");
+  assert.ok(inFlight.max >= 2, "at least two summary calls were in flight at once, got " + inFlight.max);
+
+  const starts = session.log.filter((event) => event.type === "compaction/start");
+  const ends = session.log.filter((event) => event.type === "compaction/end");
+  assert.ok(starts.length >= 2, "several leaves landed, got " + starts.length);
+  assert.equal(ends.length, starts.length, "every start closed, so no lock or transaction leaked");
+  for (const event of [...starts, ...ends]) {
+    assert.equal(event.data.sourceCommandId, "cmd-batch", event.type + " keeps the command identity the batch now commits with");
+  }
+  // One flush per committed leaf: the batch took the manual commit shape, not the
+  // automatic one, which is the whole reason commitOptions is handed through.
+  assert.equal(flushes.count, starts.length, "each manual commit was flushed exactly once");
+  // Only the FIRST batch is ordered by construction, and that is the invariant that
+  // matters: a later pass may legitimately commit a condensation, which lands at the
+  // FRONT of the surface and so starts before the leaves committed before it.
+  const firstBatch = session.log
+    .filter((event) => event.type === "compaction/summary")
+    .slice(0, inFlight.max)
+    .map((event) => event.data.shadowedRange.start);
+  assert.ok(firstBatch.length >= 2, "the first batch had more than one leaf to order");
+  assert.deepEqual([...firstBatch].sort((a, b) => a - b), firstBatch, "the first batch committed oldest first");
+});
 
 test("compactNow runs the manual /compact transaction on a real Session", { skip }, async () => {
   const { session, engine, agent, llmCalls, flushes } = world(3);

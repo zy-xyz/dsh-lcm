@@ -1762,9 +1762,14 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param signal - optional cancellation signal.
    * @returns the successful durable compaction result.
    */
-  async compactRegion(start, end, agent, signal, precompiled) {
+  async compactRegion(start, end, agent, signal, precompiled, commitOptions) {
     return compactSurfaceRegion(this.regionDependencies(), agent.session, start, end, agent, {
       owner: "current-turn",
+      // Manual compaction carries two things the sweep does not: the command id its
+      // checkpoint header is labelled with, and a persistence flush after each
+      // commit. A batch that took the automatic path would drop both, so the caller
+      // hands them through instead of the batch assuming one shape.
+      ...commitOptions ?? {},
       // A body generated ahead of its commit is committed against a surface that has
       // legitimately moved: the earlier leaves of the same batch already replaced
       // their spans. What must NOT have moved is THIS span, and that is exactly what
@@ -1858,7 +1863,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         if (outcome.ahead.start !== planned.start || outcome.ahead.end !== planned.end) {
           throw new Error(`compaction: planned leaf seqs ${planned.start}-${planned.end} came back as ${outcome.ahead.start}-${outcome.ahead.end}`);
         }
-        result = await this.compactRegion(planned.start, planned.end, agent, signal, outcome.ahead.compiled);
+        result = await this.compactRegion(planned.start, planned.end, agent, signal, outcome.ahead.compiled, limits.commitOptions);
         committed += 1;
         this.stallBySession.delete(agent.session.id);
         measurement = this.ctx.tokenMeter.measure(agent.session);
@@ -1987,8 +1992,25 @@ export class LcmCompactionEngine extends CompactionEngine {
             const current = this.ctx.tokenMeter.measure(agent.session);
             // minTokens stays 0: the operator asked for this pass explicitly, and a
             // prefix shorter than the summary floor is still theirs to compact.
-            const range = selectCompactableRange(agent.session, current, retainTokens, 0, this.config.leafSpanTokens, this.config.condensationFanin);
-            if (range === null) return result;
+            //
+            // The leaves are INDEPENDENT spans of the same prefix, exactly as in an
+            // automatic sweep, so a manual pass plans a batch too and pays for its
+            // summary calls concurrently. What differs is only the stop rule: manual
+            // has no reclaim target (floor 0 below), and its clock is the work it was
+            // asked to do rather than a fixed sweep budget. Measured 2026-12-07 on a
+            // real /compact: six leaves at 20-25 s each ran strictly one after another
+            // for about nine minutes of wall clock; four in flight turns the same six
+            // into roughly three minutes with no change to a single leaf.
+            const plan = selectCompactableRanges(
+              agent.session,
+              current,
+              retainTokens,
+              0,
+              this.config.leafSpanTokens,
+              this.config.condensationFanin,
+              PARALLEL_LEAF_LIMIT
+            );
+            if (plan.length === 0) return result;
             const deadline = startedAt + Math.max(
               this.config.fullSweepMaxSeconds * 1000,
               plannedLeaves * leafWallMs + reserveMs
@@ -2002,6 +2024,42 @@ export class LcmCompactionEngine extends CompactionEngine {
               );
               return result;
             }
+            // Manual compaction's own commit shape: it is not a turn, it is labelled
+            // with the command that asked for it, and each commit is flushed.
+            const commitOptions = {
+              owner: null,
+              ...sourceCommandId === undefined ? {} : { sourceCommandId },
+              flush: async () => {
+                await this.ctx.sessions.flush(agent.session);
+              }
+            };
+            if (plan.length > 1) {
+              const batchStarted = Date.now();
+              const batch = await this.sweepLeafBatch(agent, plan, operationSignal, {
+                deadline,
+                // Manual has no target to reclaim: the operator asked for the backlog,
+                // so the batch stops on its clock or on the plan, never on a floor.
+                floorTokens: 0,
+                commitOptions
+              });
+              passes += batch.committed;
+              if (batch.result !== null) result = batch.result;
+              // The per-leaf wall the deadline estimate uses: a batch's wall is four
+              // calls overlapped, so divide by what it actually committed.
+              leafWallMs = Math.max(
+                Math.round((Date.now() - batchStarted) / Math.max(1, batch.committed)),
+                this.config.leafEstimateFloorSeconds * 1000
+              );
+              if (batch.stopReason.length > 0) {
+                engineDebug(
+                  this.config,
+                  `manual batch stopped (${batch.stopReason}) after ${batch.committed} leaf/leaves of ${plan.length} planned, ${passes}/${plannedLeaves} done`
+                );
+                return result;
+              }
+              continue;
+            }
+            const range = plan[0];
             const leafStarted = Date.now();
             result = await compactSurfaceRegion(this.regionDependencies(), agent.session, range.start, range.end, agent, {
               owner: null,
