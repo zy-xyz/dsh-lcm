@@ -1665,6 +1665,17 @@ export class LcmCompactionEngine extends CompactionEngine {
         /* v8 ignore next -- paired with the defensive post-success branch above. */
         break;
       }
+      // Which shape the planner actually returned, because "the batch is running"
+      // and "the batch never had a second leaf to run" look identical in a log that
+      // only shows one summary call at a time. Measured 2026-12-07: a sweep logged
+      // three leaves as start -> done -> start, i.e. width 1, and nothing in the log
+      // said whether that was a condensation run, a narrow window, or a bug.
+      if (wantsBatch) {
+        engineDebug(
+          this.config,
+          `plan width=${plan.length}/${batchWidth} ${plan.map((range) => range.start + '-' + range.end).join(' ') || '(empty)'}`
+        );
+      }
       if (plan.length > 1) {
         // A real batch: the bodies are paid for at once, the commits land in surface
         // order, and the next pass plans against the surface they produced. A batch

@@ -8,10 +8,18 @@
 // prepare one leaf, then force a sweep over the SAME span and count model calls.
 // One call total proves the reuse; two proves the prep was thrown away.
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+
+// The live panel persists hot keys (including a dedicated summarization route)
+// into $DSH_HOME/lcm-live.json and the engine overlays them when it resolves a
+// config. Without this the file under test quietly inherits whatever the operator
+// has set on this machine, and a prep key computed against the conversation route
+// stops matching a prep entry written against the summarization route.
+process.env.DSH_HOME = mkdtempSync(path.join(tmpdir(), "lcm-prep-home-"));
 
 import { Context } from "@deepseek-ai/cordis";
 import LcmCompactionEngine from "../src/index.js";
