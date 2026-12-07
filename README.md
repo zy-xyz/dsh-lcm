@@ -104,6 +104,10 @@ Full annotated file: [`config.example.yaml`](config.example.yaml).
     thresholdRatio: 0.75       # trigger = min(W*ratio, W-O-headroom); lcm-x's context_threshold
     headroomTokens: 65536
     retainRatio: 0.05          # mutually exclusive with retainTokens; ~47k on a 1M window
+    # The pair is set TOGETHER or not at all: "" + "" follows the session's own
+    # route, a filled pair sends every leaf summary to another provider/model.
+    # The settings panel renders them as one "follow the session / dedicated
+    # model" choice for that reason.
     summarizationProvider: ""  # "" = the routed model
     summarizationModel: ""
     maxTokens: 65536           # caps the summary target; the request ceiling is 2 x the target
@@ -116,6 +120,13 @@ Full annotated file: [`config.example.yaml`](config.example.yaml).
     summaryFloorTokens: 2000   # lcm-x leaf_target_min_tokens
     checkpointCap: 2000        # lcm-x leaf_target_max_tokens (equal on purpose)
     leafSpanTokens: 24000      # one compaction summarises at most this much; 48000 halves the call count
+    # An automatic sweep generates up to PARALLEL_LEAF_LIMIT (4) of these leaves
+    # CONCURRENTLY, then commits them oldest first: the leaves are independent
+    # spans, but a commit rewrites the surface, so exactly one runs at a time and
+    # the order is the surface's. Measured on one seed and a stubbed 2.5 s leaf:
+    # serial 15 046 ms, four-wide 5 028 ms (2.99x), same tokens reclaimed.
+    # Manual /compact, overflow recovery, the nightly pass and the idle force pass
+    # stay serial.
     condensationFanin: 4       # same-depth checkpoints merge into one higher node at this fanin
     anchorPointers: true       # post-hoc (seq N) on each verbatim anchor
     emptySummaryRetries: 2     # retry a response with no text block (a truncated-but-textual one is never retried)
