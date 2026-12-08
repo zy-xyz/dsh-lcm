@@ -749,6 +749,16 @@ test("the desktop drawing keeps its curves, its two states, its ARIA and its det
   assert.equal(close.props["aria-label"], "close");
 });
 
+test("the mobile mini-map hides the dense hairball and reveals only the selected checkpoint relations", () => {
+  const graph = graphHarness();
+  const roots = graphData().report.tree.roots;
+  const groups = graph.depthGroups(graph.layoutGraph(roots).nodes);
+  const mini = (selected) => expand(graph.GraphMiniMap({ groups, activeDepth: 0, selected, t: (k) => k }));
+  assert.equal(classes(mini(null), "lcmi-gmini-link").length, 0, "an unselected overview shows the checkpoint distribution without crossing lines");
+  assert.equal(classes(mini(21), "lcmi-gmini-link").length, 5, "selecting a rollup exposes its five direct relationships");
+  assert.equal(classes(mini(11), "lcmi-gmini-link").length, 1, "selecting a leaf exposes only its direct parent link");
+});
+
 test("the overview stays bounded: a 300-node, five-depth DAG is still one small picture", () => {
   // The failure mode this pins: "compact" turning into a 550 px poster, which is the
   // same problem as the drawer it replaced. The overview's viewBox height is capped

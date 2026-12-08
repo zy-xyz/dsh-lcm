@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
         graphColumnSwitch: 'Switch layout column',
         graphPrev: 'Previous page',
         graphNext: 'Next page',
-        graphMobileHint: 'Every dot is a checkpoint, left to right by layout column. Pick a column to page through its nodes; tap one for its numbers.',
+        graphMobileHint: 'Every dot is a checkpoint, left to right by layout column. Pick a column to page through its nodes; tap one for its numbers and direct links.',
         layerPrefix: 'compression layer',
         layerSuffix: '',
         columnLabel: 'col',
@@ -217,7 +217,7 @@ window.__ModuleLoader__.load({
         graphColumnSwitch: '切换布局列',
         graphPrev: '上一页',
         graphNext: '下一页',
-        graphMobileHint: '每个点是一个检查点，从左到右按布局列排列。选一列逐页翻它的节点，点节点看数字。',
+        graphMobileHint: '每个点是一个检查点，从左到右按布局列排列。选一列逐页翻节点；点节点看数字，并只高亮它的直接关系。',
         layerPrefix: '压缩第',
         layerSuffix: ' 层',
         columnLabel: '列',
@@ -839,6 +839,9 @@ window.__ModuleLoader__.load({
         fill: none;
         stroke: color-mix(in srgb, var(--dsw-alias-label-secondary) 30%, transparent);
         stroke-width: 0.5;
+      }
+      .lcmi-gmini-link[data-active='true'] {
+        stroke: var(--dsw-alias-brand-primary); stroke-width: 0.8;
       }
       .lcmi-gmini-dot { fill: var(--dsw-alias-border-l4, var(--dsw-alias-label-secondary)); opacity: .75; }
       .lcmi-gmini-dot[data-window='true'] { fill: var(--dsw-alias-brand-primary); opacity: 1; }
@@ -1929,16 +1932,21 @@ window.__ModuleLoader__.load({
           position.set(node.seq, { x: xAt(column), y: middle + (row - (count - 1) / 2) * rowH });
         });
       });
-      // Edges are straight here: at this scale a curve is a pixel and the MERGE is the
-      // only thing worth seeing, which a line between the two dots already says.
+      // The overview is a distribution map, not the edge-reading surface: every edge at
+      // once creates a dense fan/hairball on phone-size coordinates (the full relation
+      // graph remains on desktop). Selecting a node reveals only its direct links, keeping
+      // the relationships exact without laying every branch over every other branch.
       const links = [];
-      for (const group of groups) {
-        for (const node of group.nodes) {
-          for (const child of node.children ?? []) {
-            const from = position.get(node.seq);
-            const to = position.get(child.seq);
-            if (from === undefined || to === undefined) continue;
-            links.push('M' + from.x + ',' + from.y + 'L' + to.x + ',' + to.y);
+      if (selected !== null && selected !== undefined) {
+        for (const group of groups) {
+          for (const node of group.nodes) {
+            for (const child of node.children ?? []) {
+              if (node.seq !== selected && child.seq !== selected) continue;
+              const from = position.get(node.seq);
+              const to = position.get(child.seq);
+              if (from === undefined || to === undefined) continue;
+              links.push({ d: 'M' + from.x + ',' + from.y + 'L' + to.x + ',' + to.y, from: node.seq, to: child.seq });
+            }
           }
         }
       }
@@ -1955,7 +1963,12 @@ window.__ModuleLoader__.load({
             className: 'lcmi-gmini-band',
             x: xAt(activeColumn) - 4, y: 0, width: 8, height, rx: 2
           }),
-          links.map((d, index) => h('path', { key: 'l' + index, className: 'lcmi-gmini-link', d })),
+          links.map((link) => h('path', {
+            key: link.from + '-' + link.to,
+            className: 'lcmi-gmini-link',
+            'data-active': 'true',
+            d: link.d
+          })),
           groups.map((group) => group.nodes.map((node) => {
             const at = position.get(node.seq);
             return h('circle', {
