@@ -257,6 +257,27 @@ test('four leaves are generated at once and committed oldest first', { skip }, a
   assert.equal(w.session.log.filter((event) => event.type === 'compaction/end').length, written.length);
 });
 
+test('every checkpoint an automatic sweep commits carries its own progress line', async () => {
+  // End to end, through the real region pipeline: the marker has to survive framing
+  // and land in the committed summary text, not merely be produced at a seam.
+  const w = world({ config: { condensationFanin: 5 } });
+  await w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false);
+  const written = commits(w.session);
+  assert.ok(written.length >= 2, 'this fixture must commit more than one leaf');
+  const lineOf = (event) => {
+    const text = event.data.summary.filter((block) => block.type === 'text').map((block) => block.text).join('');
+    return text.split('\n').map((part) => part.trim()).find((part) => part.indexOf('自动压缩进度') === 0);
+  };
+  const lines = written.map(lineOf);
+  for (const [index, line] of lines.entries()) {
+    assert.match(line, /^自动压缩进度：已压 \d+\/约\d+ 片；累计用时 \d+s；累计回收 ~\d+ tokens；剩余原文保留。$/u, 'commit ' + index + ' has no marker: ' + line);
+  }
+  const done = lines.map((line) => Number(/已压 (\d+)/u.exec(line)[1]));
+  assert.deepEqual(done, done.map((_, index) => index + 1), 'the sweep counts its commits cumulatively');
+  const reclaimed = lines.map((line) => Number(/回收 ~(\d+)/u.exec(line)[1]));
+  assert.ok(reclaimed.at(-1) > reclaimed[0], 'and the reclaim grows with every committed leaf');
+});
+
 test('an out-of-order return is still committed in surface order', { skip }, async () => {
   const w = world({ delays: [200, 0, 0, 0], config: { condensationFanin: 5 } });
   const result = await w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false);

@@ -116,6 +116,7 @@ window.__ModuleLoader__.load({
         configSummaryPairHint: 'Fill the provider and the model together: one half alone is not a route, and it is not saved.',
         configSummaryEmptyHint: 'A dedicated model needs both a provider and a model. Switch back to "follow this session" to clear the pair.',
         progressLabel: 'Manual compaction',
+        progressLabelAuto: 'Automatic compaction',
         progressUnit: ' slices',
         progressAbout: '~',
         progressEstimateTag: 'estimate',
@@ -322,6 +323,7 @@ window.__ModuleLoader__.load({
         configSummaryPairHint: '提供商和模型要一起填：只填一个不构成路由，也不会被保存。',
         configSummaryEmptyHint: '指定模型需要同时有提供商和模型。想清空就切回「跟随会话」。',
         progressLabel: '手动压缩',
+        progressLabelAuto: '自动压缩',
         progressUnit: ' 片',
         progressAbout: '约',
         progressEstimateTag: '估计',
@@ -2261,8 +2263,19 @@ window.__ModuleLoader__.load({
     // `compactSummary()` copies only the three documented fields out of the event
     // and drops anything else. Parsing is therefore the only way in.
     const PROGRESS_KIND = 'lcm-compaction-progress';
-    /** Leading text of the engine-written marker line. */
+    /** Leading text of the engine-written MANUAL marker line (/compact). */
     const PROGRESS_PREFIX = '手动压缩进度';
+    /** Leading text of the engine-written AUTOMATIC marker (a threshold sweep). */
+    const PROGRESS_PREFIX_AUTO = '自动压缩进度';
+    /**
+     * Both markers, one parser.
+     *
+     * The two passes write the same field shape and differ only in the prefix, so a
+     * single parse reads both and the row can say which pass produced the checkpoint.
+     * The list is not a priority order: a line matches at most one of them, because
+     * the test is an exact leading-position match.
+     */
+    const PROGRESS_PREFIXES = [PROGRESS_PREFIX_AUTO, PROGRESS_PREFIX];
 
     /**
      * The strip's own stylesheet, scoped by its own class and installed once.
@@ -2328,12 +2341,18 @@ window.__ModuleLoader__.load({
      */
     function parseCompactionProgress(text) {
       if (typeof text !== 'string' || text === '') return null;
-      // indexOf rather than startsWith: the bundle-wide "every h(...) target is a
-      // component" scan reads "startsWith(" as an element named PROGRESS_PREFIX.
-      const line = text.split('\n').map((part) => part.trim()).find((part) => part.indexOf(PROGRESS_PREFIX) === 0);
+      // indexOf rather than startsWith, for both prefixes: the bundle-wide "every
+      // h(...) target is a component" scan reads "startsWith(" as an element named
+      // after the constant. A marker only counts at the START of a line — a checkpoint
+      // that quotes one mid-body is prose about compaction, not its progress.
+      const line = text.split('\n').map((part) => part.trim()).find(
+        (part) => PROGRESS_PREFIXES.some((prefix) => part.indexOf(prefix) === 0)
+      );
       if (line === undefined) return null;
       const out = {
         raw: line,
+        /** 'auto' for a threshold sweep, 'manual' for /compact. */
+        mode: line.indexOf(PROGRESS_PREFIX_AUTO) === 0 ? 'auto' : 'manual',
         done: null,
         estimate: null,
         seconds: null,
@@ -2518,7 +2537,11 @@ window.__ModuleLoader__.load({
       // Nothing parsed means nothing worth a strip: an empty box would read as a
       // broken row rather than as a compaction without numbers.
       if (chips.length === 0) return null;
-      const label = say(t, 'progressLabel', '手动压缩');
+      // The operator is the label's job: the same numbers come from two different
+      // passes, and which one ran is the only thing that tells them apart.
+      const label = progress.mode === 'auto'
+        ? say(t, 'progressLabelAuto', '自动压缩')
+        : say(t, 'progressLabel', '手动压缩');
       // No <style> here: the sheet is installed once by `installProgressStyle`, because
       // one copy per compaction row would grow with the session's history.
       return h('div', { className: 'lcmi-progress', 'data-compaction-progress': 'true', title: progress.raw },

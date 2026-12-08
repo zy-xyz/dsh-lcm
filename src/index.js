@@ -58,6 +58,45 @@ export { TargetPressureConfigError, resolveCompactSpec, resolveConfig, resolveTa
  */
 const PARALLEL_LEAF_LIMIT = 4;
 
+/**
+ * How many of a route's recent batch walls the admission estimate reads.
+ *
+ * lcm-x prices its next call from the p90 of the last eight calls PER ROUTE
+ * (`ForegroundBudget.admit`, escalation.py:159). This runner samples batch wall instead
+ * of individual call wall because up to four summaries overlap: the batch wall is the
+ * actual cost of starting the next batch. A deterministic fixture of the defect showed
+ * why one sample is insufficient: an 85 s first batch in a 120 s sweep leaves 25 s; a
+ * 20 s second batch can make a last-wall estimate admit a third batch despite the 85 s
+ * cost that preceded it. The rolling p90 keeps the slow batch's vote.
+ *
+ * The window is kept PER ROUTE, not per run: a sweep that ends on its clock and the
+ * next crossing on the same route are pricing the same model with the same transport,
+ * so forgetting the 85 s batch at the sweep boundary is how the second crossing walks
+ * straight back into the third batch the first one could not afford. Different routes
+ * never share samples — a fast model must not inherit a slow one's history.
+ */
+const LEAF_WALL_SAMPLES = 8;
+
+/**
+ * The p90 of the recent batch walls, newest last.
+ *
+ * A batch's wall is what the NEXT batch costs when it is planned at the same width,
+ * which is the estimate the admission test needs. Dividing it by the number of
+ * committed leaves would price a parallel batch as if its calls had run in series.
+ *
+ * The window is the ROUTE's, kept across sweeps in this engine instance: what the same
+ * model and transport have paid is what its next batch will cost, and a slow batch
+ * keeps its vote until eight newer ones have replaced it.
+ * @param walls - measured batch walls in ms, at most LEAF_WALL_SAMPLES.
+ * @returns the p90 in ms, or 0 when nothing has been measured yet.
+ */
+function recentWallP90(walls) {
+  if (walls.length === 0) return 0;
+  const sorted = [...walls].sort((a, b) => a - b);
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.9) - 1));
+  return sorted[index];
+}
+
 /** Resolve the exact provider/model durably routed for the latest request. */
 export function routedTarget(session) {
   const config = session.requestHeader()?.config;
@@ -1598,10 +1637,41 @@ export class LcmCompactionEngine extends CompactionEngine {
     // draining a backlog. A model switch never batches at all: its budget is the retry
     // budget and `sweep` is false for it, which is exactly what this flag encodes.
     const wantsBatch = sweep && !force;
+    // What the sweep's checkpoint lines report. `passes` stays the loop's own count;
+    // these are the estimate and the cumulative figures built from it, and they are
+    // updated on every plan so a checkpoint's line is priced against the target that
+    // is still outstanding rather than the one the sweep started with.
+    const sweepStartTotal = measurement.totalTokens;
+    let sweepEstimate = passBudget;
+    let passBaseline = measurement.totalTokens;
+    let reclaimedBeforePass = 0;
+    /**
+     * The automatic sweep's progress line, written into EVERY checkpoint it commits.
+     *
+     * Same field shape as `/compact`'s so one parser reads both, different prefix so
+     * the UI can say which pass produced the checkpoint: a threshold crossing and an
+     * explicit backlog request are not the same operation.
+     *
+     * The estimate is an estimate and is labelled as one: it is the remaining distance
+     * to the target divided by what a leaf has actually bought in THIS sweep, so
+     * condensation (which adds work) makes it grow, and a cheaper leaf makes it shrink.
+     * @param done - leaves committed when this line is written, this one included.
+     */
+    const progressFor = (done) => (prepared, compiled, framedTokens) => {
+      const replacement = framedTokens ?? compiled?.stats?.tokens ?? 0;
+      const reclaimed = reclaimedBeforePass
+        + Math.max(0, passBaseline - prepared.measurement.totalTokens)
+        + (prepared.shadowedTokenCount - replacement);
+      return `自动压缩进度：已压 ${done}/约${Math.max(done, sweepEstimate)} 片；累计用时 ${Math.round((Date.now() - sweepStart) / 1000)}s；累计回收 ~${Math.max(0, reclaimed)} tokens；剩余原文保留。`;
+    };
     return await this.runCompactionPasses(agent, signal, {
       mode: "sweep",
       baseline: measurement,
       header,
+      // The route whose transport pays for these leaves. Keyed here rather than
+      // inferred later so a model switch's pass (which also measures real walls on its
+      // NEW route) contributes to that route's window and to no other.
+      wallKey: targetKey,
       passBudget,
       retainTokens: spec.retainTokens,
       // The span floor is what stops the "span=1 seqs=24-24 shadowedTokens=428
@@ -1650,20 +1720,57 @@ export class LcmCompactionEngine extends CompactionEngine {
       // only shows one summary call at a time. Measured 2026-12-07: a sweep logged
       // three leaves as start -> done -> start, i.e. width 1, and nothing in the log
       // said whether that was a condensation run, a narrow window, or a bug.
-      afterPlan: ({ plan, planWidth }) => {
+      afterPlan: ({ plan, planWidth, passes, measurement: current }) => {
+        // The one reading of this plan that both the marker and the next admission
+        // test use: how far the surface still is from the TARGET (not from the
+        // threshold — a sweep is done when the share is reclaimed), and what a leaf
+        // has actually bought so far in this sweep.
+        passBaseline = current.totalTokens;
+        reclaimedBeforePass = Math.max(0, sweepStartTotal - current.totalTokens);
+        const perLeaf = passes > 0
+          ? Math.max(1, Math.round(reclaimedBeforePass / passes))
+          : this.config.leafSpanTokens;
+        const remaining = Math.max(1, Math.ceil(Math.max(0, current.totalTokens - sweepFloorTokens) / perLeaf));
+        sweepEstimate = passes + remaining;
         if (!wantsBatch) return;
         engineDebug(
           this.config,
           `plan width=${plan.length}/${planWidth} ${plan.map((range) => range.start + "-" + range.end).join(" ") || "(empty)"}`
         );
       },
-      batchLimits: () => ({ deadline: sweepDeadline, floorTokens: sweepFloorTokens }),
+      batchLimits: (snapshot) => ({
+        deadline: sweepDeadline,
+        floorTokens: sweepFloorTokens,
+        // `progress(committed + 1)` is the offset within this batch; `snapshot.passes`
+        // is what the sweep had already committed when the batch was admitted.
+        //
+        // Gated on `sweep`: a model switch runs this same policy with `sweep` false, no
+        // target (0) and a retry budget, and "已压 1/约1 片" there would report a sweep
+        // that never ran.
+        ...sweep ? { progress: (offset) => progressFor(snapshot.passes + offset) } : {}
+      }),
+      // The serial branch takes the policy's commit options too: the planner returns a
+      // single range whenever the window is narrow, so wiring the marker only into a
+      // batch would leave the most common sweep with no line at all. Absent entirely
+      // when `sweep` is false, for the reason above.
+      //
+      // `force` (idle/nightly) still counts as a sweep here and takes this branch with
+      // `wantsBatch` false: it is an automatic pass, not an operator's /compact, so the
+      // automatic label is the honest one.
+      ...sweep ? {
+        serialCommitOptions: (snapshot) => {
+          passBaseline = snapshot.measurement.totalTokens;
+          return { progress: progressFor(snapshot.passes + 1) };
+        }
+      } : {},
       // Four calls in flight cost about what one costs in wall time, so the estimate
-      // the next admission test uses is the batch's own wall. Both shapes are clamped
-      // to the floor seeder and the hard ceiling lcm-x uses (15 s .. hard budget), so
-      // one freak slow leaf cannot end the sweep early on its own.
-      leafWallAfter: (measuredMs) => Math.min(
-        Math.max(measuredMs, this.config.leafEstimateFloorSeconds * 1000),
+      // the next admission test uses is the batch's own wall — read from this run's
+      // recent walls (p90) instead of the last one, so a slow batch keeps its vote
+      // (85 s still prices 85 s three batches later) and a fast batch cannot re-open a
+      // budget a slow one already spent. Clamped to the floor seeder and the hard
+      // budget, 15 s .. hard.
+      leafWallAfter: (walls) => Math.min(
+        Math.max(recentWallP90(walls), this.config.leafEstimateFloorSeconds * 1000),
         this.config.fullSweepMaxSeconds * 1000
       ),
       onEmptyPlan: ({ measurement, result }) => {
@@ -1814,6 +1921,26 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param limits - the sweep's target floor and hard deadline.
    * @returns the committed count, the last result, the stop reason, and the re-measured surface.
    */
+  /**
+   * The recent batch walls this engine has measured on one route.
+   *
+   * In memory only, bounded per route (`LEAF_WALL_SAMPLES`). Deliberately NOT capped in
+   * routes: lcm-x's `Calls` is a dict keyed by route holding the same last-eight window
+   * and no route-count limit, and every route here is a provider/model pair the session
+   * actually used — a magic ceiling would silently drop a window the engine may price
+   * again. A restart forgets the history, which is the point: a stale window from
+   * another transport is worse than no window.
+   * @param key - `provider/model`, the same identity the pressure policy is priced on.
+   * @returns the route's sample window, oldest first; empty the first time.
+   */
+  wallSamplesFor(key) {
+    if (this.wallSamplesByRoute === undefined) this.wallSamplesByRoute = new Map();
+    let samples = this.wallSamplesByRoute.get(key);
+    if (samples !== undefined) return samples;
+    samples = [];
+    this.wallSamplesByRoute.set(key, samples);
+    return samples;
+  }
   async sweepLeafBatch(agent, plan, signal, limits) {
     const controller = new AbortController();
     const relayAbort = () => controller.abort(signal?.reason);
@@ -1938,6 +2065,17 @@ export class LcmCompactionEngine extends CompactionEngine {
     const meter = this.ctx.tokenMeter;
     let measurement = policy.baseline;
     let leafWallMs = this.config.leafEstimateFloorSeconds * 1000;
+    // The walls the ROUTE has actually paid, newest last, kept across sweeps: the policy
+    // names the route it prices (`wallKey`) and lcm-x reads the p90 of that route's last
+    // eight. One slow batch therefore keeps its vote for eight samples, not until the
+    // next sweep starts and forgets it. A policy with no route gets a private window, so
+    // nothing is recorded for a pass that cannot be priced (a manual /compact).
+    const recentWalls = policy.wallKey === undefined ? [] : this.wallSamplesFor(policy.wallKey);
+    const priceWall = (measuredMs, committed) => {
+      recentWalls.push(measuredMs);
+      while (recentWalls.length > LEAF_WALL_SAMPLES) recentWalls.shift();
+      return policy.leafWallAfter(recentWalls, measuredMs, committed);
+    };
     let passes = 0;
     let result = null;
     let stopReason = "";
@@ -1986,7 +2124,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         passes += batch.committed;
         measurement = batch.measurement;
         if (batch.result !== null) result = batch.result;
-        leafWallMs = policy.leafWallAfter(Date.now() - batchStarted, batch.committed);
+        leafWallMs = priceWall(Date.now() - batchStarted, batch.committed);
         if (batch.stopReason.length > 0) {
           // A batch that stopped early stopped for a reason; the policy turns it into
           // "this pass is over" (sweep: report it) or into an answer (manual).
@@ -2002,10 +2140,14 @@ export class LcmCompactionEngine extends CompactionEngine {
       // The COMMIT SHAPE is the policy's, because the two genuinely differ: the sweep
       // commits inside the live turn ("whole-surface" stability), a manual pass is a
       // between-turns transaction labelled with the command and flushed.
+      // A serial leaf takes the policy's commit options too: a sweep's progress marker
+      // must ride on EVERY checkpoint it commits, not only on a multi-leaf batch's.
+      // Measured: the planner commonly returns one range for a narrow window, so the
+      // batch-only wiring would have left the most common sweep with no marker at all.
       result = policy.serialLeaf === undefined
-        ? await this.compactRegion(range.start, range.end, agent, signal)
+        ? await this.compactRegion(range.start, range.end, agent, signal, undefined, policy.serialCommitOptions?.(snap()))
         : await policy.serialLeaf({ range, agent, signal });
-      leafWallMs = policy.leafWallAfter(Date.now() - leafStarted, 1);
+      leafWallMs = priceWall(Date.now() - leafStarted, 1);
       // A stored checkpoint is the one unambiguous progress signal, and lcm-x clears
       // its hold on exactly that. Anything that reaches here has a new node on the
       // surface, so the session is no longer stalled.
@@ -2206,7 +2348,10 @@ export class LcmCompactionEngine extends CompactionEngine {
             }),
             // The per-leaf wall the deadline estimate uses: a batch's wall is four
             // calls overlapped, so divide by what it actually committed.
-            leafWallAfter: (measuredMs, committed) => Math.max(
+            // A manual pass has no admission test to price, only the rolling estimate its
+            // log line and progress text print, so it keeps dividing a batch's wall by
+            // what that batch actually committed.
+            leafWallAfter: (walls, measuredMs, committed) => Math.max(
               Math.round(measuredMs / Math.max(1, committed)),
               this.config.leafEstimateFloorSeconds * 1000
             ),

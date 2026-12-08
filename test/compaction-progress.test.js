@@ -85,13 +85,33 @@ test("the marker as the engine writes it for real parses", () => {
   assert.equal(block.reclaimedText(progress), "~2048");
 });
 
-test("a summary without the marker produces no row at all", () => {
-  // Automatic compaction writes no marker, so it must stay exactly as it was.
+test("a summary without a marker produces no row at all", () => {
+  // An ordinary checkpoint — no sweep, no /compact — must stay exactly as it was.
   assert.equal(block.parseCompactionProgress("## 目标与约束\n- 压缩上下文"), null);
   assert.equal(block.parseCompactionProgress(""), null);
-  // The engine's own line, but for an automatic pass, never carries the marker.
   assert.equal(block.parseCompactionProgress(null), null);
   assert.equal(block.parseCompactionProgress(undefined), null);
+});
+
+test("the automatic sweep's marker parses, and says it is automatic", () => {
+  // Byte-for-byte the template in src/index.js (the sweep's progress line). The
+  // automatic sweep now writes one too, and the row must say WHICH pass it belongs
+  // to: the two are different operators (a threshold crossing vs. an explicit
+  // /compact) reading the same checkpoint list.
+  const real = "自动压缩进度：已压 2/约5 片；累计用时 0s；累计回收 ~20000 tokens；剩余原文保留。";
+  const progress = block.parseCompactionProgress("## 目标与约束\n- x\n" + real);
+  assert.notEqual(progress, null);
+  assert.equal(progress.mode, "auto", "an automatic sweep's marker is marked as such");
+  assert.equal(progress.done, 2);
+  assert.equal(progress.estimate, 5);
+  assert.equal(progress.reclaimed, 20000);
+  assert.equal(progress.keepsOriginal, true);
+  // The manual line keeps its own mode, so neither is mistaken for the other.
+  const manual = block.parseCompactionProgress(MARKER);
+  assert.equal(manual.mode, "manual");
+  // Only a LEADING marker counts: a checkpoint that merely quotes one mid-body is
+  // prose about compaction, not its progress.
+  assert.equal(block.parseCompactionProgress("- 参考：自动压缩进度：已压 2/约5 片"), null);
 });
 
 test("a partial marker still shows what it has", () => {
@@ -555,8 +575,28 @@ test("a manual compaction keeps its command card AND gains the progress row", ()
   assert.ok(oursAt > hostAt, "and the progress strip follows it");
 });
 
-test("an automatic compaction is untouched: no progress row, host row intact", () => {
-  const run = runPipeline(automaticCompactionEvents("cmp-2", "## 目标与约束\n- 压缩上下文"));
+test("an automatic compaction keeps the host's card AND gains the progress row", () => {
+  // The automatic sweep writes a marker too now. The host's `compaction` row owns the
+  // events (our Definition declares no claim), so both must be published — the same
+  // non-exclusive property the manual case pins.
+  const autoMarker = "自动压缩进度：已压 2/约5 片；累计用时 30s；累计回收 ~20000 tokens；剩余原文保留。";
+  const run = runPipeline(automaticCompactionEvents("cmp-2", "## 目标与约束\n- 压缩上下文\n" + autoMarker));
+  const kinds = run.nodes.map((node) => node.kind).sort();
+  assert.deepEqual(kinds, ["compaction", "lcm-compaction-progress"], "the host row survives beside ours");
+  const progress = run.nodes.find((node) => node.kind === "lcm-compaction-progress");
+  assert.equal(progress.data.progress.mode, "auto", "and the row knows which pass wrote it");
+  assert.equal(progress.data.progress.done, 2);
+  assert.equal(progress.anchorSeq, 22.1, "anchored just after the checkpoint the sweep landed");
+  const hostAt = run.order.indexOf(run.nodes.find((node) => node.kind === "compaction").key);
+  assert.ok(hostAt >= 0, "the host's folded row is in the published order");
+  assert.ok(run.order.indexOf(progress.key) > hostAt, "and the strip follows it");
+});
+
+test("an ordinary automatic summary without a marker is untouched: no progress row", () => {
+  // Not every automatic checkpoint is a sweep step: a pass that wrote no marker (a
+  // retry-budget model switch, or any pre-marker history) must render exactly as the
+  // host always did, with nothing of ours attached.
+  const run = runPipeline(automaticCompactionEvents("cmp-2b", "## 目标与约束\n- 压缩上下文"));
   assert.deepEqual(run.nodes.map((node) => node.kind), ["compaction"]);
 });
 
@@ -635,6 +675,19 @@ test("the row states the numbers and never a proportion", () => {
   assert.equal(elements(tree).some((node) => node.type === "style"), false, "and no stylesheet rides in the row");
   // The raw engine line is the tooltip, so a reader can check the parse.
   assert.equal(flat.find((node) => node.props["data-compaction-progress"] === "true").props.title, MARKER);
+});
+
+test("the row labels an automatic sweep and a manual pass differently", () => {
+  // Same numbers, different operator: the label is the only thing that says which
+  // pass produced the checkpoint, so it must follow the marker, not the locale alone.
+  const auto = block.parseCompactionProgress("自动压缩进度：已压 2/约5 片；累计用时 30s；累计回收 ~20000 tokens；剩余原文保留。");
+  const autoShown = texts(renderRow(auto, (key) => (key === "progressLabelAuto" ? "自动压缩" : key))).join(" ");
+  assert.match(autoShown, /自动压缩/u, "the automatic marker renders the automatic label");
+  assert.doesNotMatch(autoShown, /手动压缩/u);
+
+  const manual = block.parseCompactionProgress(MARKER);
+  const manualShown = texts(renderRow(manual, (key) => (key === "progressLabel" ? "手动压缩" : key))).join(" ");
+  assert.match(manualShown, /手动压缩/u, "and the manual marker keeps its own");
 });
 
 test("a partial row renders only what it has", () => {
