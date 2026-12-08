@@ -820,6 +820,11 @@ window.__ModuleLoader__.load({
       @media (max-width: 559px) {
         .lcmi-gdesktop { display: none; }
         .lcmi-gmobile { display: flex; flex-direction: column; gap: 8px; }
+        /* The host's sticky composer sits over the bottom of the scroll body. Lead with the
+           context graph on phones so its mini-map and node cards occupy the first fold
+           instead of leaving the last visible card behind the composer. Desktop order stays
+           KPI-first. */
+        .lcmi-view > .lcmi-context-card { order: -1; }
       }
       .lcmi-gmini {
         border: var(--lcmi-line); border-radius: var(--lcmi-radius-tile);
@@ -1195,8 +1200,9 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function Card({ title, children, note }) {
-      return h('div', { className: 'lcmi-card lcmi-anim-fade' },
+    function Card({ title, children, note, className }) {
+      const rootClass = className === undefined ? 'lcmi-card lcmi-anim-fade' : 'lcmi-card lcmi-anim-fade ' + className;
+      return h('div', { className: rootClass },
         title === undefined ? null : h('h3', null, title),
         children,
         note === undefined ? null : h('div', { className: 'lcmi-note', style: { marginTop: '8px' } }, note)
@@ -2274,7 +2280,7 @@ window.__ModuleLoader__.load({
                   + ' · ' + t('embedPending') + ' ' + tok(embedding.pending)
               })
         ),
-        h(Card, { title: t('context'), note: t('graphHint') }, h(ContextGraph, { data, t })),
+        h(Card, { title: t('context'), note: t('graphHint'), className: 'lcmi-context-card' }, h(ContextGraph, { data, t })),
         h(Card, { title: t('embeddings'), note: t('embedFirstNote') },
           embedding === null
             ? h('div', { className: 'lcmi-note', 'data-unavailable': 'true' },

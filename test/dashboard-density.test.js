@@ -916,6 +916,12 @@ test("the narrow-viewport controls are thumb-sized and the overview is height-ca
   assert.doesNotMatch(offBreakpoint, /min-height: 44px/u, "and it does not leak onto the desktop tree");
   // The card head still spans the card, so only its height changed.
   assert.match(css, /\.lcmi-gcard-head \{[^}]*width: 100%;/u);
+  assert.match(narrow, /\.lcmi-view > \.lcmi-context-card \{ order: -1; \}/u,
+    'on phones the context graph precedes the KPI cards so the fixed composer cannot hide its last visible node');
+  assert.doesNotMatch(offBreakpoint, /lcmi-context-card/u,
+    'desktop keeps the existing KPI-first reading order');
+  assert.match(CLIENT, /className: 'lcmi-context-card'/u,
+    'the graph card has an explicit responsive hook');
 });
 
 test("every dense table scrolls inside its card and keeps every column and aria-sort", () => {
