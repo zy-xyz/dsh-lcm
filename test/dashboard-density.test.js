@@ -782,8 +782,27 @@ test("the overview stays bounded: a 300-node, five-depth DAG is still one small 
   const [, , width, height] = svg.props.viewBox.split(" ").map(Number);
   assert.ok(height <= 64, "the overview height is capped, got " + height);
   assert.ok(height / width <= 0.7, "so it stays a landscape picture, got " + (height / width).toFixed(2));
-  assert.equal(all(mob, (el) => typeof el.props?.className === "string"
-    && el.props.className.split(/\s+/u)[0] === "lcmi-gmini-dot").length, total, "every node is a dot");
+  const dots = all(mob, (el) => typeof el.props?.className === "string"
+    && el.props.className.split(/\s+/u)[0] === "lcmi-gmini-dot");
+  assert.equal(dots.length, total, "every node is a dot");
+  const byColumn = new Map();
+  for (const dot of dots) {
+    const column = String(dot.props.cx);
+    const nodes = byColumn.get(column) ?? [];
+    nodes.push(dot);
+    byColumn.set(column, nodes);
+  }
+  for (const nodes of byColumn.values()) {
+    nodes.sort((a, b) => a.props.cy - b.props.cy);
+    for (let i = 0; i < nodes.length; i += 1) {
+      const radius = nodes[i].props.r;
+      assert.ok(radius <= graph.MINI.maxRowH * 0.42, "dot radius follows row pitch without a fixed minimum");
+      if (i > 0) {
+        const pitch = nodes[i].props.cy - nodes[i - 1].props.cy;
+        assert.ok(radius + nodes[i - 1].props.r < pitch, "dense checkpoints remain visually separate, pitch=" + pitch);
+      }
+    }
+  }
   const chips = classes(mob, "lcmi-gdepth");
   assert.equal(chips.length, 4, "one chip per depth");
   assert.ok(classes(mob, "lcmi-gcard").length <= graph.MOBILE_PAGE, "a page never exceeds the page size");

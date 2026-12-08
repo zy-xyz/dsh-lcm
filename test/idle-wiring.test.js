@@ -172,8 +172,11 @@ test("the leaf-prep pass runs only under threshold and only when enabled", async
 
   const on = harness({ backgroundLeafPrep: true, rollupDir: dir, assertionDir: dir });
   on.registry.push({ session: sessionShape(), options: {} });
+  // Isolate the independent prep dispatch: the continuation owns an idle session and
+  // decides whether there is any under-threshold leaf worth handing off.
+  on.engine._backgroundCompact = () => {};
   on.listeners.get("agent/status")({ status: "idle", agent: { session: sessionShape(), options: {} } });
-  assert.equal(on.engine.prepPasses.size, 1, "enabled, it takes its guard");
+  assert.equal(on.engine.prepPasses.size, 1, "enabled, it takes its prep guard");
   on.release();
   await rm(dir, { recursive: true, force: true });
 });

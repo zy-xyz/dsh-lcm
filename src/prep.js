@@ -26,6 +26,11 @@ import { createHash } from "node:crypto";
 /** How many prepared leaves to keep. One sweep's worth plus slack. */
 const PREP_CAPACITY = 4;
 
+// The background job has NO failure constant of its own: how many fruitless attempts
+// end it is the configured `compactionRetries` + 1 — the same budget the foreground
+// spends before it gives up on a leaf. A second, parallel threshold would be a knob
+// nobody can find and a number nobody chose.
+
 /**
  * Digest of the span a prepared summary belongs to.
  *
@@ -123,5 +128,143 @@ export class LeafPrepCache {
   /** @returns a one-line summary for the status surface. */
   describe() {
     return `prepared=${this.entries.size}/${this.capacity} hits=${this.hits} misses=${this.misses} computed=${this.computed}`;
+  }
+}
+
+/**
+ * One session's background compaction job.
+ *
+ * The foreground sweep is bounded by a WALL CLOCK, which makes reclaimed tokens a
+ * function of how fast the model is: a 20 s leaf finishes four in the time an 85 s leaf
+ * finishes one. The job here is bounded by a TOKEN TARGET fixed when it starts, so a
+ * slow route simply takes more idle ticks to get there — the amount of context that
+ * ends up folded is the same.
+ *
+ * Nothing in this class talks to a session: it holds compiled bodies that a later,
+ * short transaction may commit, and the bookkeeping that decides whether more work is
+ * owed.
+ */
+export class BackgroundCompactionJob {
+  /**
+   * @param options - `{ floorTokens, targetTokens, requestRouteKey, routeKey, stamp, maxFailures, capacity }`.
+   */
+  constructor({ floorTokens, targetTokens, requestRouteKey, routeKey, stamp, maxFailures, capacity = PREP_CAPACITY }) {
+    /**
+     * The ABSOLUTE surface size this job works down to.
+     *
+     * Not "N tokens reclaimed": the foreground sweep aims at the same floor, so a job
+     * that counted its own reclaim would re-fold a share the sweep already folded and
+     * push the session past the floor. Done is "the surface is at or under this".
+     */
+    this.floorTokens = Math.max(0, Math.trunc(floorTokens));
+    /** What the job owed when it started; for the log line, not the stop rule. */
+    this.targetTokens = Math.max(0, Math.trunc(targetTokens));
+    /** How many fruitless attempts end this job: the configured retry budget. */
+    this.maxFailures = Math.max(1, Math.trunc(maxFailures));
+    /** Last measured surface size; null until the first measurement. */
+    this.lastTotal = null;
+    /** Bumped when the job is invalidated, so a late generation cannot land. */
+    this.epoch = 0;
+    this.requestRouteKey = requestRouteKey;
+    this.routeKey = routeKey;
+    /** Identifies the configuration the target was priced under. */
+    this.stamp = stamp;
+    this.capacity = capacity;
+    /** key → `{ key, start, end, shadowedTokens, compiled }`, oldest first. */
+    this.entries = new Map();
+    /** Net tokens committed so far. */
+    this.reclaimed = 0;
+    /** Batches that produced no net reclaim, or threw: the spin guard. */
+    this.failures = 0;
+    /** Bumped whenever the job has to give up (see `stalled`). */
+    this.spins = 0;
+  }
+
+  /** @returns true when the surface has reached the floor this job works to. */
+  get done() {
+    return this.lastTotal !== null && this.lastTotal <= this.floorTokens;
+  }
+
+  /**
+   * Record the surface size after a commit.
+   * @param total - the meter's total for the session.
+   */
+  observe(total) {
+    this.lastTotal = Math.trunc(total);
+  }
+
+  /**
+   * Is there room for another generated body?
+   *
+   * False while a body waits to be committed: a job holding one uncommitted leaf must
+   * not keep paying for new ones, or a failing commit would pile up bodies nobody can
+   * use. Failures do NOT gate this — `stalled` is what ends a job, and a body rejected
+   * by the shrink guard has to be followed by another attempt to find that out.
+   */
+  get hasCapacity() {
+    return this.entries.size === 0;
+  }
+
+  /** @returns true when this span is already paid for. */
+  has(key) {
+    return this.entries.has(key);
+  }
+
+  /**
+   * Queue one compiled body.
+   * @param entry - `{ key, start, end, shadowedTokens, compiled }`.
+   * @returns true when it was stored.
+   */
+  add(entry) {
+    if (this.entries.has(entry.key)) return false;
+    if (this.entries.size >= this.capacity) return false;
+    this.entries.set(entry.key, entry);
+    return true;
+  }
+
+  /** @returns the oldest queued body, or undefined. */
+  next() {
+    const first = this.entries.values().next();
+    return first.done === true ? undefined : first.value;
+  }
+
+  /**
+   * Forget one body: it was committed, or its span moved and it can never be used.
+   * @param key - the span key.
+   */
+  drop(key) {
+    this.entries.delete(key);
+  }
+
+  /**
+   * Credit the net tokens one commit actually folded.
+   * @param tokens - measured difference, not the span estimate.
+   */
+  credit(tokens) {
+    this.reclaimed += Math.max(0, Math.trunc(tokens));
+  }
+
+  /**
+   * Record an attempt that produced nothing.
+   *
+   * A job that cannot make progress must END rather than re-plan the same leaf every
+   * idle tick: the failure count is what turns "no progress" into "stop this job"
+   * instead of an unbounded loop that pays for a summary each time.
+   * @returns the failure count after this one.
+   */
+  fail() {
+    this.failures += 1;
+    this.spins += 1;
+    return this.failures;
+  }
+
+  /** @returns true when the job must stop trying. */
+  get stalled() {
+    return this.failures >= this.maxFailures;
+  }
+
+  /** @returns one line for the debug log and the status surface. */
+  describe() {
+    return `floor=${this.floorTokens} target=${this.targetTokens} at=${this.lastTotal} reclaimed=${this.reclaimed} queued=${this.entries.size} failures=${this.failures}/${this.maxFailures}`;
   }
 }

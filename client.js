@@ -1919,7 +1919,9 @@ window.__ModuleLoader__.load({
     function GraphMiniMap({ groups, activeDepth, selected, t }) {
       const tallest = groups.reduce((max, group) => Math.max(max, group.nodes.length), 1);
       const rowH = Math.min(MINI.maxRowH, MINI.maxHeight / tallest);
-      const radius = Math.max(0.6, Math.min(MINI.r, rowH * 0.42));
+      // Never impose a minimum radius: in a dense column even 0.6 viewBox units is wider
+      // than the row pitch, so adjacent checkpoints merge into one solid vertical bar.
+      const radius = Math.min(MINI.r, rowH * 0.42);
       const height = MINI.pad * 2 + tallest * rowH;
       const span = MINI.w - MINI.pad * 2;
       const step = groups.length <= 1 ? 0 : span / (groups.length - 1);

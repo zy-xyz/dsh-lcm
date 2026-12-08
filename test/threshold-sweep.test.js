@@ -275,7 +275,12 @@ function idleEngine(opts = {}) {
   engine.pressureConfigFaults = new Map();
   engine.overflowRetries = new WeakMap();
   engine.overflowAgents = new WeakMap();
+  // The idle continuation is the background job now, so this fixture carries ITS
+  // fields: the guard set, the jobs and the floors a sweep hands over.
   engine.idlePasses = new Set();
+  engine.backgroundPasses = new Set();
+  engine.backgroundJobs = new Map();
+  engine.pendingFloors = new Map();
   engine.ctx = {
     logger: { info: (line) => state.infos.push(line), warn: () => {} },
     tokenMeter: { measure: () => ({ totalTokens: state.total, nodes: live, baseline: { kind: "estimated", tokens: 0 }, surfaceDeltaTokens: 0 }) },
@@ -294,24 +299,26 @@ function idleEngine(opts = {}) {
   return { engine, session, state };
 }
 
-test("the idle hook runs one pass, ignores a concurrent second one, and clears its guard", async () => {
-  // The soft target deliberately stops a sweep with the session still over
-  // threshold. Before the idle hook the only thing that resumed it was the next
-  // pre-step — i.e. the operator typing something; lcm-x has no such gap because
-  // its corpus maintenance runs in a bounded background pass.
-  // Short clocks: this test is about the GUARD, not the budget, and a 600 s sweep
-  // over 20 leaves would keep the pass in flight for the whole wait window.
+test("the idle hook starts one continuation job, ignores a concurrent second one, and clears its guard", async () => {
+  // The soft target deliberately stops a sweep with the session still over threshold.
+  // Before this the only thing that resumed it was the next pre-step — i.e. the
+  // operator typing something. The continuation is now the background job: it owns the
+  // session while it runs, and a second idle notification must not start a second one.
   const { engine, session, state } = idleEngine({ softSeconds: 5, hardSeconds: 5, reserveSeconds: 0, leafMs: 100 });
   const agent = { session, options: { provider: "p", model: "m" } };
 
-  engine._continueOnIdle(agent);
-  assert.equal(engine.idlePasses.size, 1, "a pass is in flight");
-  engine._continueOnIdle(agent);
-  assert.equal(engine.idlePasses.size, 1, "a second idle notification must not start a second pass");
+  engine._backgroundCompact(agent);
+  assert.equal(engine.backgroundPasses.size, 1, "a job is in flight");
+  engine._backgroundCompact(agent);
+  assert.equal(engine.backgroundPasses.size, 1, "a second idle notification must not start a second job");
+  // Over threshold with nothing owed is the case this path exists for: it opens the
+  // floor a sweep would have priced, and hands it to the job. The pass is detached, so
+  // the floor appears once the async body has priced the route, not synchronously.
+  for (let i = 0; i < 40 && engine.pendingFloors.size === 0; i += 1) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(engine.pendingFloors.size, 1, "the continuation inherits a floor to work to");
 
-  for (let i = 0; i < 80 && engine.idlePasses.size > 0; i += 1) await new Promise((r) => setTimeout(r, 100));
-  assert.equal(engine.idlePasses.size, 0, "the guard releases when the pass ends");
-  assert.ok(state.leaves > 0, "the idle pass actually compacted");
+  for (let i = 0; i < 80 && engine.backgroundPasses.size > 0; i += 1) await new Promise((r) => setTimeout(r, 100));
+  assert.equal(engine.backgroundPasses.size, 0, "the guard releases when the job ends");
   // NOT asserted: the `compaction (idle)` log line. It is written only after a
   // successful COMMIT, and this fixture has no host services (sessions, session
   // store) for the engine to commit through, so the pass always ends in the
@@ -320,13 +327,14 @@ test("the idle hook runs one pass, ignores a concurrent second one, and clears i
   // visible in the guard releasing without a throw.
 });
 
-test("the idle hook is a no-op under threshold", async () => {
+test("the idle hook is a no-op under threshold with nothing owed", async () => {
   const { engine, session, state } = idleEngine({ softSeconds: 600, hardSeconds: 600 });
   state.total = 100000;
-  engine._continueOnIdle({ session, options: { provider: "p", model: "m" } });
-  for (let i = 0; i < 40 && engine.idlePasses.size > 0; i += 1) await new Promise((r) => setTimeout(r, 50));
+  await engine._backgroundCompactPass({ session, options: { provider: "p", model: "m" } }, session);
+  for (let i = 0; i < 40 && engine.backgroundPasses.size > 0; i += 1) await new Promise((r) => setTimeout(r, 50));
   assert.equal(state.leaves, 0, "no leaf is released below the threshold");
-  assert.equal(engine.idlePasses.size, 0, "the guard still releases");
+  assert.equal(engine.pendingFloors.size, 0, "and no floor is invented for work nobody owes");
+  assert.equal(engine.backgroundJobs.size, 0);
 });
 
 test("the hard clock reserves a slice for the finalize", async () => {

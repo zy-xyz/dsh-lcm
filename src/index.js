@@ -27,7 +27,7 @@ import {
   resolveSummaryBudget,
   resolveTargetPolicy
 } from "./config.js";
-import { LeafPrepCache, preparedLeafKey } from "./prep.js";
+import { BackgroundCompactionJob, LeafPrepCache, preparedLeafKey } from "./prep.js";
 import { manualBudget } from "./manual-budget.js";
 import { appendAssertions, buildAssertionInstruction, markMined, parseAssertions, readMined, unminedCheckpoints } from "./assertion.js";
 import { appendRollup, buildRollupInstruction, buildRollupRecord, isChronology, pendingRollups, planDayRollups, readRollups } from "./rollup.js";
@@ -589,6 +589,35 @@ export class LcmCompactionEngine extends CompactionEngine {
   leafPrep = new LeafPrepCache();
   /** Sessions with a background prep pass in flight, same role as `idlePasses`. */
   prepPasses = new Set();
+  /**
+   * Sessions with a continuation job in flight.
+   *
+   * Separate from `prepPasses` on purpose: they guard two different features, and a
+   * shared guard would make one of them look busy while only the other was running.
+   */
+  backgroundPasses = new Set();
+  /**
+   * Token-targeted background compaction jobs, one per session.
+   *
+   * Separate from `leafPrep` because the two hold DIFFERENT bodies: `leafPrep` caches
+   * a `summarizeLeaf` result for the foreground to promote, while a job holds the
+   * `compileRegionLeaf` output that `compactSurfaceRegion` accepts as `precompiled`.
+   * Both are keyed by `preparedLeafKey`, so they agree about what "the same span" means.
+   */
+  backgroundJobs = new Map();
+  /**
+   * Floors a FOREGROUND sweep already committed to and did not reach.
+   *
+   * This map IS the trigger, and it is the reason this feature needs no config key: an
+   * entry exists only because an automatic pressure sweep already fired in this session
+   * and stopped short of the floor it priced. The background job is the CONTINUATION of
+   * that pass — not speculation about a future one — so it never causes a model call a
+   * sweep would not have made, and `auto` remains the only switch.
+   *
+   * Cleared when the floor is reached, when the route or the configuration changes, and
+   * when the session goes away (the pass deletes on completion).
+   */
+  pendingFloors = new Map();
   /** Sessions with a rollup maintenance pass in flight. */
   rollupPasses = new Set();
   /** Sessions with an assertion extraction pass in flight. */
@@ -620,13 +649,21 @@ export class LcmCompactionEngine extends CompactionEngine {
     // to find the other's instance. Registration is an effect, so unloading the
     // row also withdraws it from the panel's patch routing.
     if (typeof this.ctx?.effect === "function") {
-      this.ctx.effect(() => registerLiveConsumer(
-        "compaction-lcm",
-        "compaction",
-        () => hotKeysFor("compaction"),
-        (patch, options) => this.applyConfig(patch, options),
-        () => this.describeLive()
-      ));
+      this.ctx.effect(() => {
+        const unregister = registerLiveConsumer(
+          "compaction-lcm",
+          "compaction",
+          () => hotKeysFor("compaction"),
+          (patch, options) => this.applyConfig(patch, options),
+          () => this.describeLive()
+        );
+        // Detached background model calls are not Cordis listeners, so scope disposal
+        // must explicitly revoke them before the old engine can outlive its plugin row.
+        return () => {
+          this._cancelBackgroundJobs("compaction engine disposed");
+          unregister?.();
+        };
+      });
     }
   }
   /**
@@ -680,6 +717,10 @@ export class LcmCompactionEngine extends CompactionEngine {
   /** Register or dispose the automatic-compaction listeners with the `auto` flag. */
   _syncAuto() {
     const active = this.config.auto === true;
+    // Turning automatic compaction off cancels outstanding background work: a job is
+    // automatic compaction by another name, and committing one after the switch went
+    // off would be exactly the behaviour the switch promises to stop.
+    if (!active) this._cancelBackgroundJobs("automatic compaction was switched off");
     if (active === this._autoActive) return;
     if (this._autoDisposer !== null) {
       this._autoDisposer();
@@ -708,6 +749,11 @@ export class LcmCompactionEngine extends CompactionEngine {
     const next = resolveConfig(mergeCompactionConfig(this.declared, overlayFor("compaction"), patch));
     const commit = () => {
       this.config = next;
+      // Any hot key may have changed what a background job is worth: the target, the
+      // leaf width, the retention. Its queued bodies were priced under the old values,
+      // so the whole job goes. `applyConfig` already stages+commits atomically, which is
+      // why this is safe to do unconditionally.
+      this._cancelBackgroundJobs("the configuration changed");
       this._syncAuto();
     };
     if (options.dryRun === true) return commit;
@@ -786,6 +832,14 @@ export class LcmCompactionEngine extends CompactionEngine {
     // agent that has an owner — i.e. essentially all of them. Wrapping this block in
     // a `roots()` loop made four idle passes that were merely suspect into passes
     // that provably never ran, and the `?? []` swallowed the difference.
+    // A user message interrupts the background job IMMEDIATELY, not at the next idle
+    // tick. `agent/status` reports `maintenance` as `idle` (dsh-agent-loop/lib/index.js
+    // status getter), so status alone cannot say whether the session is free — but this
+    // event is emitted synchronously right after the inbox change, which is exactly the
+    // moment a summary nobody is waiting for must stop being paid for.
+    disposers.push(ctx.on("agent/inbox/inserted", ({ agent }) => {
+      this._abortBackground(agent);
+    }));
     disposers.push(ctx.on("agent/status", ({ agent, status }) => {
       if (status !== "idle") return;
       if (agent === undefined) return;
@@ -808,10 +862,16 @@ export class LcmCompactionEngine extends CompactionEngine {
       // middleware chain, and blocking it would stall whatever the host does
       // next. Failures go to the debug log only — an idle pass that cannot make
       // progress must never surface as an error the operator has to dismiss.
-      this._continueOnIdle(agent);
-      // Prep is the opposite case to the idle sweep: it runs when the session is
-      // still UNDER threshold, so the next crossing has a leaf already written.
-      this._prepareNextLeaf(agent);
+      // ONE owner per session, and it is the job. The old idle pass called
+      // `compactPressure` inline: that held the session for a whole model call inside a
+      // status notification, priced a FRESH share on every idle tick, and raced whatever
+      // the user did next. The job continues to the SAME floor instead — generating
+      // off-surface and committing in short transactions — so the old branch is gone
+      // rather than kept beside it.
+      this._backgroundCompact(agent);
+      // The speculative cache is a different feature with its own switch: unchanged, and
+      // never while a job is folding this session.
+      this._prepareNextLeaf(agent, { fromIdle: true });
       // Rollups are time-indexed, not pressure-driven: idle is the only moment they
       // can be built without competing with a request for the model.
       this._maintainRollups(agent);
@@ -1268,11 +1328,560 @@ export class LcmCompactionEngine extends CompactionEngine {
    * Never throws — the caller is a status notification with no turn to fail.
    * @param agent - the agent that just went idle.
    */
-  _prepareNextLeaf(agent) {
+  /**
+   * Identity of everything the background job's pricing depends on.
+   *
+   * A job that outlived a configuration change would commit bodies priced against
+   * the old knobs: a different leaf width, retention or share is a different target.
+   * Built from the hot keys rather than from the whole config so unrelated edits
+   * (debug, nightly) do not throw away paid work.
+   * @returns a short stable string.
+   */
+  backgroundStamp() {
+    const keys = ["leafSpanTokens", "retainTokens", "retainRatio", "summaryFloorTokens", "condensationFanin", "thresholdRatio", "fullSweepTargetShare", "maxTokens", "headroomTokens", "summarizationProvider", "summarizationModel"];
+    return keys.map((key) => `${key}=${this.config[key] ?? ""}`).join(";");
+  }
+
+  /**
+   * Drive one background compaction job for an idle agent.
+   *
+   * This is the piece the foreground clock could never be: a sweep is bounded by a
+   * hard wall clock, so how much a session reclaims depends on how fast its route
+   * answers — a 20 s leaf folds four spans in the time an 85 s leaf folds one. The job
+   * instead fixes a TOKEN TARGET when it starts (the same share a sweep aims for) and
+   * keeps working across idle ticks until that many tokens are actually folded. Slow
+   * and fast routes therefore converge on the same amount of context folded, and the
+   * foreground crosses its threshold rarely instead of repeatedly.
+   *
+   * Two halves, and the order matters:
+   *   - COMMIT what is queued (a short transaction with the same `selected-span`
+   *     validation a batch commit uses), then
+   *   - GENERATE the next leaf off-surface.
+   * Generation writes NOTHING: no `compaction/start`, no surface event, no lock. That
+   * is the property that makes it background — the old shape called `compactPressure`
+   * inside the idle notification, which held the session for a whole model call and
+   * left the next user message waiting.
+   *
+   * Never throws: the caller is a status notification with no turn to fail.
+   * @param agent - the agent that just went idle.
+   */
+  /**
+   * Abort every background job of one agent, synchronously.
+   *
+   * Called from `agent/inbox/inserted`, which the host emits immediately after it
+   * appends the queue change (`dsh-agent-loop/src/inbox.ts:227-228`). Synchronous on
+   * purpose: `runMaintenance` only LATCHES a wake while a phase is running and the
+   * driver starts after it ends, so a background model call that keeps running is
+   * time the user waits.
+   * @param agent - the agent whose inbox just changed.
+   */
+  /**
+   * End every background trace of one session, synchronously.
+   *
+   * Both maps go together: a job without its floor would re-open the same work on the
+   * next idle tick, and a floor without its job would make the foreground aim at a
+   * number nobody is working towards. `reason` is for the log — a yield keeps the floor
+   * (see `_abortBackground`), a met or exhausted job clears it.
+   * @param session - the session whose background work ends.
+   * @param reason - one short phrase for the debug line.
+   * @param options - `{ keepFloor }`; true only for a YIELD (the user is speaking).
+   */
+  _cancelBackgroundJobs(reason) {
+    for (const job of this.backgroundJobs?.values() ?? []) {
+      job.epoch += 1;
+      job.abort?.abort(new Error(reason));
+    }
+    this.backgroundJobs?.clear();
+    this.pendingFloors?.clear();
+  }
+
+  _settleBackground(session, reason, options = {}) {
+    const id = session?.id;
+    if (id === undefined) return;
+    const job = this.backgroundJobs?.get(id);
+    if (job !== undefined) {
+      job.epoch += 1;
+      job.abort?.abort(new Error(reason));
+      this.backgroundJobs?.delete(id);
+    }
+    if (options.keepFloor !== true) this.pendingFloors?.delete(id);
+    engineDebug(this.config, `background settled (${reason})${options.keepFloor === true ? " floor kept" : ""}`);
+  }
+
+  _abortBackground(agent) {
+    const id = agent?.session?.id;
+    if (id === undefined) return;
+    const job = this.backgroundJobs?.get(id);
+    if (job === undefined) return;
+    // A YIELD: the job goes, the floor stays. The user is back, and the sweep that runs
+    // for them must aim at the same floor rather than pricing a fresh share on top.
+    this._settleBackground(agent?.session, "inbox has new work", { keepFloor: true });
+  }
+
+  _backgroundCompact(agent) {
+    // NO feature flag here, and deliberately NOT `backgroundLeafPrep`: this is the idle
+    // continuation of an automatic sweep, so `auto` is the switch. The prep switch would
+    // be wrong twice over — off by default it would make this path dead, and on it would
+    // silently enable a different feature (a speculative cache) that nobody asked for.
+    if (this.config.auto !== true) return;
+    const session = agent?.session;
+    if (session === undefined || session === null) return;
+    // One pass at a time per session; `agent/status` can fire `idle` more than once.
+    if (this.backgroundPasses?.has(session.id) === true) return;
+    this.backgroundPasses?.add(session.id);
+    void (async () => {
+      try {
+        // SELF-DRIVING: one idle notification drives the job to its target. The old
+        // shape advanced one step per idle signal, which meant one leaf per conversation
+        // turn — not background work at all. Each iteration yields a macrotask so the
+        // event loop (and any request the host wants to start) runs between leaves, and
+        // the loop stops the moment it stops making progress.
+        for (;;) {
+          const progressed = await this._backgroundCompactPass(agent, session);
+          if (progressed !== true) return;
+          if (!this.backgroundJobs?.has(session.id)) return;
+          const job = this.backgroundJobs?.get(session.id);
+          if (job.abort?.signal?.aborted === true) return;
+          if (agent?.inbox?.hasPending === true) return;
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      } catch (error) {
+        // A background pass that cannot price, plan or commit is an ordinary answer to
+        // "is there work?"; it must never become an error the operator has to dismiss.
+        engineDebug(this.config, `background compaction skipped: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        this.backgroundPasses?.delete(session.id);
+      }
+    })();
+  }
+
+  /**
+   * Lease a background body for a matching range without consuming it yet.
+   *
+   * The key includes the route, seqs and every source message body. Verify that digest
+   * against the current surface before reusing a body; matching seqs and token counts
+   * alone do not prove the text is unchanged. The caller consumes the lease only after
+   * the region transaction commits, so an early stop leaves paid work available.
+   * @param agent - the current foreground owner and summary route.
+   * @param range - the planned leaf.
+   * @returns the compiled body, or undefined.
+   */
+  _takeBackgroundBody(agent, range) {
+    const session = agent?.session;
+    const job = this.backgroundJobs?.get(session?.id);
+    if (job === undefined || range === undefined) return undefined;
+    let prepared;
+    try {
+      const selection = validateSurfaceRegion(session, range.start, range.end);
+      prepared = selection === null ? null : prepareCompaction(this.regionDependencies(), session, selection);
+    } catch (error) {
+      engineDebug(this.config, `background body unavailable for seqs ${range.start}-${range.end}: ${describeError(error)}`);
+      return undefined;
+    }
+    if (prepared === null) return undefined;
+    const route = resolveSummarizationTarget(this.config, agent);
+    const key = preparedLeafKey(prepared, route);
+    const entry = job.entries.get(key);
+    if (entry !== undefined && entry.start === range.start && entry.end === range.end) return entry.compiled;
+    for (const stale of job.entries.values()) {
+      if (stale.start !== range.start || stale.end !== range.end) continue;
+      job.drop(stale.key);
+      engineDebug(this.config, `background body discarded: source digest changed for seqs ${range.start}-${range.end}`);
+    }
+    return undefined;
+  }
+
+  /** Consume a leased body only after its checkpoint reached the session surface. */
+  _consumeBackgroundBody(session, range) {
+    const job = this.backgroundJobs?.get(session?.id);
+    if (job === undefined || range === undefined) return false;
+    for (const entry of job.entries.values()) {
+      if (entry.start !== range.start || entry.end !== range.end) continue;
+      job.drop(entry.key);
+      this.backgroundTaken = (this.backgroundTaken ?? 0) + 1;
+      engineDebug(this.config, `foreground committed a prepared background body seqs ${entry.start}-${entry.end}`);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * One commit + one generation for the session's job.
+   * @param agent - the idle agent.
+   * @param session - its session.
+   * @returns when there was nothing to do.
+   */
+  async _backgroundCompactPass(agent, session) {
+    // A user message means "stop being background". The host emits `agent/inbox/inserted`
+    // synchronously right after it appends the queue change, and `wake` waits for the
+    // current phase to finish — so paying for a summary here is exactly the wait this
+    // path exists to avoid. Checked on every iteration, not once per idle tick.
+    if (agent?.inbox?.hasPending === true) {
+      engineDebug(this.config, "background pass skipped: inbox has pending work");
+      return;
+    }
+    const header = session.requestHeader();
+    const target = header?.config;
+    if (target === undefined || target.provider.length === 0 || target.model.length === 0) return;
+    const route = resolveSummarizationTarget(this.config, agent);
+    const requestRouteKey = target.provider + "/" + target.model;
+    const routeKey = route.provider + "/" + route.model;
+    const routeIdentity = JSON.stringify({ request: requestRouteKey, summary: routeKey });
+    const stamp = this.backgroundStamp();
+    let job = this.backgroundJobs?.get(session.id);
+    // Route or configuration moved: the queued bodies were priced for the old world.
+    // Dropping them is the only honest answer — committing one would fold a span with
+    // a summary written for a different model or a different leaf width.
+    if (job !== undefined && (job.requestRouteKey !== requestRouteKey || job.routeKey !== routeKey || job.stamp !== stamp)) {
+      this._settleBackground(session, job.requestRouteKey !== requestRouteKey || job.routeKey !== routeKey ? "route changed" : "configuration changed");
+      job = undefined;
+    }
+    let owed = this.pendingFloors?.get(session.id);
+    if (owed !== undefined && (owed.routeIdentity !== routeIdentity || owed.stamp !== stamp)) {
+      this.pendingFloors.delete(session.id);
+      engineDebug(this.config, `background floor discarded: its request/summary route or configuration changed (${owed.routeIdentity ?? "unknown"} → ${routeIdentity})`);
+      owed = undefined;
+    }
+    const policy = resolveTargetPolicy(this.config, target);
+    const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model);
+    const context = info.context;
+    if (context === undefined) return;
+    const spec = resolveCompactSpec(policy, context.contextWindow, reservedCompletionTokens(header, info.defaultMaxTokens));
+    // Model metadata may resolve asynchronously. Revalidate identity before creating a
+    // job or paying for a body.
+    if (this.config.auto !== true || this.backgroundStamp() !== stamp) return;
+    const currentRequestTarget = routedTarget(session);
+    const currentRequestRouteKey = currentRequestTarget === undefined ? undefined : currentRequestTarget.provider + "/" + currentRequestTarget.model;
+    const currentSummaryTarget = resolveSummarizationTarget(this.config, agent);
+    const currentSummaryRouteKey = currentSummaryTarget === undefined ? undefined : currentSummaryTarget.provider + "/" + currentSummaryTarget.model;
+    if (currentRequestRouteKey !== requestRouteKey || currentSummaryRouteKey !== routeKey) return;
+    if (agent?.inbox?.hasPending === true) return;
+    if (job !== undefined && this.backgroundJobs?.get(session.id) !== job) return;
+    let measurement = this.ctx.tokenMeter.measure(session, header);
+    if (job === undefined) {
+      // Start only when compaction is actually near. One leaf of headroom, because a
+      // job started at the threshold would lose its race with the foreground sweep it
+      // is meant to prevent.
+      // Two ways in, and only two:
+      //   - a sweep already fired here and stopped short of its floor (INHERITED: its
+      //     number is used verbatim, never re-priced);
+      //   - the session is genuinely OVER its threshold, which is the case the old idle
+      //     continuation existed for. The floor is then the same one that sweep would
+      //     have priced, so the job continues the pass the sweep owed.
+      // Below threshold with nothing owed is not this path's business: it returns, and
+      // the speculative cache (if enabled) is the only thing that runs.
+      let owed = this.pendingFloors?.get(session.id);
+      if (owed !== undefined && (owed.routeIdentity !== routeIdentity || owed.stamp !== stamp)) {
+        this.pendingFloors.delete(session.id);
+        engineDebug(this.config, `background floor discarded: its request/summary route or configuration changed (${owed.routeIdentity ?? "unknown"} → ${routeIdentity})`);
+        owed = undefined;
+      }
+      let sweepFloor;
+      if (owed !== undefined) {
+        sweepFloor = owed.floorTokens;
+      } else {
+        if (measurement.totalTokens < spec.thresholdTokens) {
+          this._prepareNextLeaf(agent, { fromIdle: true, backgroundProbe: true });
+          return;
+        }
+        sweepFloor = measurement.totalTokens - Math.floor(spec.thresholdTokens * this.config.fullSweepTargetShare);
+        this.pendingFloors?.set(session.id, { floorTokens: sweepFloor, at: Date.now(), routeIdentity, stamp });
+      }
+      // The sweep got there before us: nothing is owed, and re-folding a share would
+      // push the session past the floor both paths were aiming at.
+      if (measurement.totalTokens <= sweepFloor) {
+        this.pendingFloors?.delete(session.id);
+        return;
+      }
+      job = new BackgroundCompactionJob({
+        floorTokens: sweepFloor,
+        targetTokens: measurement.totalTokens - sweepFloor,
+        // The stop budget is the CONFIGURED retry allowance, not a constant invented
+        // here: `onExhausted` already ends a foreground leaf after `compactionRetries +
+        // 1` attempts, and a second number would be a knob nobody can find.
+        maxFailures: (this.config.compactionRetries ?? 0) + 1,
+        requestRouteKey,
+        routeKey,
+        stamp
+      });
+      job.observe(measurement.totalTokens);
+      // Its own cancellation: the host tells us the user is speaking, and the job must
+      // stop paying for a summary nobody is waiting for.
+      job.abort = new AbortController();
+      this.backgroundJobs?.set(session.id, job);
+      this.logCompaction(session, "compaction/background", "info", `background job started: target ${job.targetTokens} tokens down to floor ${job.floorTokens}`, {
+        mode: "background",
+        phase: "start",
+        target: job.targetTokens,
+        floor: job.floorTokens,
+        tokens: measurement.totalTokens,
+        threshold: spec.thresholdTokens
+      });
+    }
+    // ── commit ────────────────────────────────────────────────────────────
+    let progressed = false;
+    const queued = job.next();
+    if (queued !== undefined) {
+      const committed = await this._commitBackgroundBody(agent, session, queued, job, spec);
+      if (committed === false) {
+        // The span moved under the body: it can never be used, and the job must not
+        // count it as evidence that the plan is wrong. Dropping it is progress enough to
+        // try again with a fresh plan rather than ending the job.
+        job.drop(queued.key);
+        progressed = true;
+      }
+      if (committed === true) progressed = true;
+      if (committed !== undefined) {
+        measurement = this.ctx.tokenMeter.measure(session, header);
+        job.observe(measurement.totalTokens);
+      } else if (job.stalled !== true) {
+        // Busy is a yield and an ordinary commit error consumes retry budget, but neither
+        // is evidence that the surface reached the floor. Do not credit its in-memory size.
+        return false;
+      }
+    }
+    // ── the target, which is what ends a job ──────────────────────────────
+    if (job.done) {
+      this._settleBackground(session, "floor reached");
+      this.logCompaction(session, "compaction/background", "info", `background job finished: reclaimed ${job.reclaimed}/${job.targetTokens} tokens`, {
+        mode: "background",
+        phase: "done",
+        target: job.targetTokens,
+        floor: job.floorTokens,
+        reclaimed: job.reclaimed,
+        tokens: measurement.totalTokens
+      });
+      return false;
+    }
+    if (job.stalled) {
+      // Exhausted: job AND floor go. A kept floor would build a NEW job on the next
+      // idle tick with a reset retry budget, so the same unworkable leaf would be paid
+      // for forever — the unbounded retry this budget exists to stop.
+      this._settleBackground(session, "exhausted after " + job.failures + " attempt(s)");
+      this.logCompaction(session, "compaction/background", "warn", `background job stopped after ${job.failures} fruitless attempt(s)`, {
+        mode: "background",
+        phase: "stalled",
+        target: job.targetTokens,
+        reclaimed: job.reclaimed,
+        failures: job.failures
+      });
+      return false;
+    }
+    // ── generate ──────────────────────────────────────────────────────────
+    if (!job.hasCapacity) return progressed;
+    const generated = await this._generateBackgroundLeaf(agent, session, job, spec);
+    // A generate that produced nothing ends this tick: the loop above only continues
+    // while the job is moving, so a dead plan cannot spin.
+    return progressed || generated === true;
+  }
+
+  /**
+   * Generate one leaf body off-surface and queue it.
+   *
+   * Writes nothing: `compileRegionLeaf` validates the span and pays for the summary,
+   * and the result is only a candidate a later commit re-validates. That is what lets
+   * this run while the conversation is idle without holding the session.
+   * @param agent - the idle agent.
+   * @param session - its session.
+   * @param job - the job to queue into.
+   * @param spec - the priced compaction spec.
+   */
+  async _generateBackgroundLeaf(agent, session, job, spec) {
+    const measurement = this.ctx.tokenMeter.measure(session, session.requestHeader());
+    const [range] = selectCompactableRanges(
+      session,
+      measurement,
+      spec.retainTokens,
+      this.config.summaryFloorTokens,
+      this.config.leafSpanTokens,
+      this.config.condensationFanin,
+      1
+    );
+    if (range === undefined) {
+      // This floor cannot be reached from the current surface under its retention and
+      // leaf rules. End the attempt once instead of rebuilding its retry budget on every
+      // idle notification.
+      this._settleBackground(session, "no compactable range for the owed floor");
+      this.logCompaction(session, "compaction/background", "warn", "background job stopped: no compactable range for the owed floor", {
+        mode: "background", phase: "no-range", floor: job.floorTokens, tokens: measurement.totalTokens
+      });
+      return false;
+    }
+    // The span price, taken from the meter the commit will fold: the same estimator the
+    // shrink gate compares against, so a body that cannot shrink is caught HERE rather
+    // than paying for a transaction that must fail.
+    let spanTokens = 0;
+    for (const node of measurement.nodes ?? []) {
+      if (node.seq >= range.start && node.seq <= range.end) spanTokens += node.tokens ?? node.heuristicTokens ?? 0;
+    }
+    // The generation is ABORTABLE: the host tells us the moment the user speaks, and a
+    // summary nobody is waiting for must not keep a model call busy.
+    const epoch = job.epoch;
+    const ahead = await this.summarizeLeafAhead(agent, range.start, range.end, job.abort?.signal);
+    if (ahead === undefined || ahead === null) return;
+    // A body that came back AFTER the job was replaced or invalidated belongs to a job
+    // nobody will commit: landing it would hand a stale summary to a new configuration.
+    if (this.backgroundJobs?.get(session.id) !== job || job.epoch !== epoch || job.abort?.signal?.aborted === true) {
+      engineDebug(this.config, "background body dropped: the job it was generated for is gone");
+      return;
+    }
+    const key = preparedLeafKey({ shadowedSeqs: ahead.shadowedSeqs, session }, resolveSummarizationTarget(this.config, agent));
+    if (job.has(key)) return;
+    const kept = ahead.compiled?.stats?.tokens ?? 0;
+    // Same guard the foreground applies: a body at least as long as the span cannot
+    // survive the shrink gate, so queueing it would only turn a paid call into a paid
+    // call plus a wasted slot — and here it would also stall the job on a dead body.
+    if (kept <= 0 || kept >= spanTokens) {
+      engineDebug(this.config, `background body discarded (kept=${kept} span=${spanTokens})`);
+      job.fail();
+      return;
+    }
+    const queued = job.add({ key, start: range.start, end: range.end, shadowedTokens: spanTokens, compiled: ahead.compiled });
+    if (queued === false) return false;
+    this.logCompaction(session, "compaction/background", "info", `background leaf prepared: seqs ${range.start}-${range.end} (~${spanTokens} tokens)`, {
+      mode: "background",
+      phase: "generate",
+      start: range.start,
+      end: range.end,
+      span: spanTokens,
+      kept,
+      queued,
+      target: job.targetTokens,
+      reclaimed: job.reclaimed
+    });
+    return queued === true;
+  }
+
+  /**
+   * Commit one queued body in a short transaction.
+   *
+   * `compactRegion` with a `precompiled` body is the SAME path a parallel batch uses
+   * for its second and later leaves: `selected-span` stability, the shrink gate, the
+   * retention footer — every guard the foreground has, re-checked against the surface
+   * as it is NOW. Nothing here trusts the generation-time pricing.
+   * @param agent - the idle agent.
+   * @param session - its session.
+   * @param entry - the queued body.
+   * @param job - the job it belongs to.
+   * @param spec - the priced compaction spec.
+   * @returns true when committed, false when the body was stale, undefined on error.
+   */
+  async _commitBackgroundBody(agent, session, entry, job, spec) {
+    const before = this.ctx.tokenMeter.measure(session).totalTokens;
+    // The selection is re-planned with the CURRENT configuration before anything is
+    // committed. `selected-span` re-validates identity, membership and pricing, but not
+    // "the planner would still pick this span" — and the job body was generated tens of
+    // seconds ago, while the knobs may have moved. A span the planner no longer selects
+    // could sit inside the retained tail, and folding it would eat fresh context.
+    const current = this.ctx.tokenMeter.measure(session);
+    const planned = selectCompactableRanges(
+      session,
+      current,
+      spec.retainTokens,
+      this.config.summaryFloorTokens,
+      this.config.leafSpanTokens,
+      this.config.condensationFanin,
+      PARALLEL_LEAF_LIMIT
+    );
+    if (!planned.some((range) => range.start === entry.start && range.end === entry.end)) {
+      engineDebug(this.config, `background body stale: ${entry.start}-${entry.end} is not a planned range under the current config`);
+      // Reported as a DISCARD, not as a failure: the surface (or the knobs) moved while
+      // the body was being generated, so the body is simply unusable. No transaction was
+      // opened, which is why this is a background-phase line and not a partial.
+      this.logCompaction(session, "compaction/background", "warn", "background body discarded: its span is no longer a planned leaf", {
+        mode: "background",
+        phase: "discard",
+        stale: true,
+        start: entry.start,
+        end: entry.end
+      });
+      return false;
+    }
+    const trace = this.beginCompactionLog(
+      session,
+      `background commit: seqs ${entry.start}-${entry.end}`,
+      { mode: "background", target: job.targetTokens, reclaimed: job.reclaimed, start: entry.start, end: entry.end, span: entry.shadowedTokens }
+    );
+    try {
+      // The commit runs inside the HOST's idle gate: `runMaintenance` refuses when the
+      // agent is not idle (`dsh-agent-loop/lib/index.js:205`) and latches a wake, which is
+      // exactly the "the user is back" signal. The body is already paid for, so what runs
+      // inside is a short transaction, never a model call.
+      const commit = () => this.compactRegion(entry.start, entry.end, agent, undefined, entry.compiled, {
+        // OWNER `null`, not "current-turn". An idle agent has no open turn (the host
+        // ends it before it reports idle), so the turn-enclosed shape throws here —
+        // and `null` also states the constraint this path depends on: a background
+        // commit may only happen BETWEEN turns.
+        owner: null,
+        // The body was generated before this transaction; only THIS span must be
+        // unchanged, not the whole surface.
+        stability: "selected-span",
+        // Persist before the job reports progress: a checkpoint that is not durable
+        // must not count towards the target.
+        flush: async () => {
+          await this.ctx.sessions.flush(session);
+        }
+      });
+      const result = typeof agent.runMaintenance === "function" ? await agent.runMaintenance(commit) : await commit();
+      const after = this.ctx.tokenMeter.measure(session).totalTokens;
+      const net = Math.max(0, before - after);
+      job.credit(net);
+      job.drop(entry.key);
+      const met = after <= job.floorTokens;
+      trace.settle(
+        met ? "compaction/finish" : "compaction/partial",
+        "info",
+        `background commit folded ${net} tokens (job ${job.reclaimed}/${job.targetTokens})`,
+        { mode: "background", phase: "commit", net, reclaimed: job.reclaimed, target: job.targetTokens, tokens: after }
+      );
+      return true;
+    } catch (error) {
+      // YIELD, not failure: a turn opened between generation and commit, so this is the
+      // wrong moment rather than a wrong plan — the job tries again at the next idle.
+      const busy = error?.code === "busy" || /already has an open turn|already has active work/iu.test(String(error?.message ?? ""));
+      if (busy) {
+        trace.settle("compaction/partial", "warn", "background commit yielded: the agent is no longer idle", { mode: "background", phase: "yield", busy: true });
+        return undefined;
+      }
+      // A span that moved is not a broken plan: the surface legitimately changed
+      // between generation and commit, and the body is simply unusable.
+      const stale = error?.code === "changed" || error?.cause?.name === "SurfaceChangedError" || error?.name === "SurfaceChangedError" || /surface changed|selected span/iu.test(String(error?.message ?? ""));
+      if (stale) {
+        trace.settle("compaction/partial", "warn", "background body discarded: its span moved before commit", { mode: "background", phase: "discard", stale: true });
+        return false;
+      }
+      if (error?.code === "persistence") {
+        // The region transaction closed in memory, but its durability flush failed. Do not
+        // re-attempt this body or credit it as durable reclaim; the next engine/session pass
+        // must remeasure from its recovered surface.
+        job.drop(entry.key);
+        this._settleBackground(session, "durability flush failed");
+        trace.settle("compaction/error", "error", `background commit was not durable: ${describeError(error)}`, { mode: "background", phase: "persistence", durable: false });
+        return undefined;
+      }
+      trace.settle("compaction/error", "error", `background commit failed: ${describeError(error)}`, { mode: "background", phase: "error" });
+      job.fail();
+      return undefined;
+    }
+  }
+
+  _prepareNextLeaf(agent, options = {}) {
+    // The switch still decides, because this is the SPECULATIVE cache and the job is a
+    // different feature: with the job on, the idle hook owns the work and this must not
+    // also pay for a leaf. `options.fromIdle` is that one caller saying "the hook already
+    // dispatched to me".
+    // Prep is off unless its own switch says otherwise — unchanged from the original.
     if (this.config.backgroundLeafPrep !== true) return;
-    if (!this.leafPrep.hasCapacity) return;
     const session = agent?.session;
     if (session === undefined) return;
+    // The idle hook dispatches the continuation and speculative prep in the same turn.
+    // The pass is single-flight before its first await, so check it too: otherwise a
+    // metadata lookup can let both paths pay for the same prefix leaf. The continuation
+    // may explicitly hand off to prep only after it proves the current surface is below
+    // threshold and has no owed floor.
+    if (this.backgroundPasses?.has(session.id) === true && options.backgroundProbe !== true) return;
+    if (this.backgroundJobs?.has(session.id) === true) return;
+    if (this.leafPrep?.hasCapacity !== true) return;
     // One prep at a time per session: two would select the same leaf and pay twice.
     if (this.prepPasses.has(session.id)) return;
     this.prepPasses.add(session.id);
@@ -1316,53 +1925,6 @@ export class LcmCompactionEngine extends CompactionEngine {
         engineDebug(this.config, `prep skipped: ${error instanceof Error ? error.message : String(error)}`);
       } finally {
         this.prepPasses.delete(session.id);
-      }
-    })();
-  }
-
-  /**
-   * Continue a sweep that stopped on its soft target, once the agent is idle.
-   *
-   * The soft target exists so a leaf never overruns the hard ceiling, which means
-   * a sweep deliberately stops with the session still over threshold. Before this,
-   * the only thing that resumed it was the next `agent/pre-step` — i.e. the
-   * operator typing something. lcm-x has no such gap: its corpus maintenance runs
-   * in a bounded background pass, so a partial sweep finishes without a user turn.
-   *
-   * `idle` is the safe moment here. It is the signal the base engine already
-   * trusts (it clears `overflowRetries` on it), nothing is mid-turn and no request
-   * is in flight, so a compaction cannot race a live surface edit. The pass is the
-   * SAME automatic path, so every guard still applies: threshold, retained tail,
-   * span floor, its own two clocks. Under threshold it is a no-op that returns
-   * before any model call.
-   *
-   * Not awaited by the caller: `agent/status` is a notification, not middleware.
-   * One in-flight pass per session, because a second one would only re-measure the
-   * same surface and lose the race to the first.
-   * @param agent - the agent that just went idle.
-   */
-  _continueOnIdle(agent) {
-    const id = agent?.session?.id;
-    if (id === undefined) return;
-    if (this.idlePasses.has(id)) return;
-    this.idlePasses.add(id);
-    // A detached promise, so the host's idle handling is never blocked. The
-    // catch is the only place an idle failure can go: there is no turn to fail.
-    void (async () => {
-      try {
-        const result = await this.compactIfNeeded(agent, "pressure", undefined);
-        if (result !== null) {
-          this.ctx.logger.info(
-            `compaction (idle): shadowed ${result.shadowedSeqs.length} surface nodes (seqs ${result.shadowedRange.start}-${result.shadowedRange.end}, ~${result.shadowedTokenCount} tokens)`
-          );
-        }
-      } catch (error) {
-        // Under threshold, misconfigured, or nothing compactable: all of these are
-        // ordinary answers to "is there work?", and none of them is worth an error
-        // the operator has to dismiss. The debug log keeps them findable.
-        engineDebug(this.config, `idle compaction skipped: ${error instanceof Error ? error.message : String(error)}`);
-      } finally {
-        this.idlePasses.delete(id);
       }
     })();
   }
@@ -1686,7 +2248,20 @@ export class LcmCompactionEngine extends CompactionEngine {
     const sweepTargetTokens = sweep
       ? Math.floor(spec.thresholdTokens * this.config.fullSweepTargetShare)
       : 0;
-    const sweepFloorTokens = sweep ? measurement.totalTokens - sweepTargetTokens : 0;
+    // HANDOFF: an active background job already fixed the floor this session is working
+    // down to. If the foreground recomputed its own, the two would disagree about what
+    // is still owed — the job would keep folding after the sweep considered itself done,
+    // or stop short of it. Whichever is lower wins, so no path over-folds.
+    // The floor to honour, in order: an ACTIVE job's, else the one a previous sweep
+    // recorded and did not reach. The second half matters: when the user's message
+    // aborts a job mid-flight the job is dropped but the floor is kept, so the sweep that
+    // runs when they come back must aim at the SAME floor rather than pricing a new
+    // share on top of it.
+    const jobFloor = this.backgroundJobs?.get(agent.session.id)?.floorTokens
+      ?? this.pendingFloors?.get(agent.session.id)?.floorTokens;
+    const sweepFloorTokens = sweep
+      ? (jobFloor === undefined ? measurement.totalTokens - sweepTargetTokens : Math.min(measurement.totalTokens - sweepTargetTokens, jobFloor))
+      : 0;
     // `0` disables the soft stop entirely (lcm-x guards its own test with `soft > 0`
     // and `force` sets it to 0). Without this, 0 would evaluate to `sweepStart` and
     // refuse the second leaf on every sweep — the opposite of what 0 means.
@@ -1736,6 +2311,17 @@ export class LcmCompactionEngine extends CompactionEngine {
      * condensation (which adds work) makes it grow, and a cheaper leaf makes it shrink.
      * @param done - leaves committed when this line is written, this one included.
      */
+    const preparedLeases = new Set();
+    const preparedRangeKey = (range) => range.start + ":" + range.end;
+    const takePrepared = (range) => {
+      const compiled = this._takeBackgroundBody(agent, range);
+      if (compiled !== undefined) preparedLeases.add(preparedRangeKey(range));
+      return compiled;
+    };
+    const consumePrepared = (range) => {
+      if (!preparedLeases.delete(preparedRangeKey(range))) return;
+      this._consumeBackgroundBody(agent.session, range);
+    };
     const progressFor = (done) => (prepared, compiled, framedTokens) => {
       const replacement = framedTokens ?? compiled?.stats?.tokens ?? 0;
       const reclaimed = reclaimedBeforePass
@@ -1843,6 +2429,8 @@ export class LcmCompactionEngine extends CompactionEngine {
       batchLimits: (snapshot) => ({
         deadline: sweepDeadline,
         floorTokens: sweepFloorTokens,
+        takePrepared,
+        consumePrepared,
         // `progress(committed + 1)` is the offset within this batch; `snapshot.passes`
         // is what the sweep had already committed when the batch was admitted.
         //
@@ -1860,9 +2448,16 @@ export class LcmCompactionEngine extends CompactionEngine {
       // `wantsBatch` false: it is an automatic pass, not an operator's /compact, so the
       // automatic label is the honest one.
       ...sweep ? {
-        serialCommitOptions: (snapshot) => {
+        // A finished background body is spent HERE, on the foreground path, so the user's
+      // own request pays only the commit instead of the model call. Nothing waits on a
+      // generation: a body that is not ready simply is not taken.
+      takePrepared,
+      consumePrepared,
+      // Preserve the serial sweep whole-surface transaction contract even when its body
+      // was prepared earlier; only multi-leaf batch mode uses selected-span stability.
+      serialCommitOptions: (snapshot) => {
           passBaseline = snapshot.measurement.totalTokens;
-          return { progress: progressFor(snapshot.passes + 1) };
+          return { progress: progressFor(snapshot.passes + 1), stability: "whole-surface" };
         }
       } : {},
       // Four calls in flight cost about what one costs in wall time, so the estimate
@@ -1966,6 +2561,22 @@ export class LcmCompactionEngine extends CompactionEngine {
         // turned into a return/throw.
         if (sweep && result !== null) {
           const met = measurement.totalTokens <= sweepFloorTokens;
+          // HANDOFF: a sweep that stopped short owes exactly this floor, and the job
+          // continues to THIS number rather than pricing its own. A met sweep clears it,
+          // so the next crossing starts from a fresh promise.
+          if (met) {
+            // The floor is met, so nothing of the background attempt survives it: the
+            // residual prepared bodies were priced for spans that are now folded, and a
+            // kept job would be read by the next sweep as work still owed.
+            this._settleBackground(agent.session, "foreground reached the floor");
+          } else {
+            this.pendingFloors?.set(agent.session.id, {
+              floorTokens: sweepFloorTokens,
+              at: Date.now(),
+              routeIdentity: JSON.stringify({ request: targetKey, summary: resolveSummarizationTarget(this.config, agent).provider + "/" + resolveSummarizationTarget(this.config, agent).model }),
+              stamp: this.backgroundStamp()
+            });
+          }
           engineDebug(
             this.config,
             `sweep stopped (${stopReason.length > 0 ? stopReason : "pass_budget_exhausted"}) after ${passes} leaf pass(es): ${measurement.totalTokens} tokens, target ${sweepFloorTokens}, threshold ${spec.thresholdTokens}; ${met ? "target met" : "the next pass continues"}`
@@ -2016,12 +2627,10 @@ export class LcmCompactionEngine extends CompactionEngine {
       // commit. A batch that took the automatic path would drop both, so the caller
       // hands them through instead of the batch assuming one shape.
       ...commitOptions ?? {},
-      // A body generated ahead of its commit is committed against a surface that has
-      // legitimately moved: the earlier leaves of the same batch already replaced
-      // their spans. What must NOT have moved is THIS span, and that is exactly what
-      // `selected-span` revalidates (start/end identity, membership, pricing and both
-      // balanced cuts) before anything is appended.
-      stability: precompiled === undefined ? "whole-surface" : "selected-span",
+      // Batch bodies can be generated ahead of earlier commits, so the surrounding surface
+      // may legitimately move. In that mode `selected-span` revalidates this body's exact
+      // start/end identity, membership, pricing and balanced cuts before anything is appended.
+      stability: commitOptions?.stability ?? (precompiled === undefined ? "whole-surface" : "selected-span"),
       ...precompiled === undefined ? {} : { precompiled }
     }, signal);
   }
@@ -2103,8 +2712,17 @@ export class LcmCompactionEngine extends CompactionEngine {
     // The handler is attached AT CREATION, so a body that rejects while an earlier
     // leaf is still being committed is a stored outcome rather than an unobserved
     // rejection.
-    const pending = plan.map((range) => this.summarizeLeafAhead(agent, range.start, range.end, controller.signal)
-      .then((ahead) => ({ ok: true, ahead }), (error) => ({ ok: false, error })));
+    const pending = plan.map((range) => {
+      // A body the background job already paid for is used as-is; only the rest costs a
+      // model call. This is the whole point of the job, and it must not depend on the
+      // batch noticing.
+      const ready = limits.takePrepared?.(range);
+      if (ready !== undefined) {
+        return Promise.resolve({ ok: true, ahead: { start: range.start, end: range.end, shadowedSeqs: ready.shadowedSeqs ?? [range.start], compiled: ready } });
+      }
+      return this.summarizeLeafAhead(agent, range.start, range.end, controller.signal)
+        .then((ahead) => ({ ok: true, ahead }), (error) => ({ ok: false, error }));
+    });
     let committed = 0;
     let result = null;
     let stopReason = "";
@@ -2150,6 +2768,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         const commitOptions = limits.progress === undefined ? limits.commitOptions
           : { ...limits.commitOptions, progress: limits.progress(committed + 1) };
         result = await this.compactRegion(planned.start, planned.end, agent, signal, outcome.ahead.compiled, commitOptions);
+        limits.consumePrepared?.(planned);
         committed += 1;
         this.stallBySession.delete(agent.session.id);
         measurement = this.ctx.tokenMeter.measure(agent.session);
@@ -2320,8 +2939,9 @@ export class LcmCompactionEngine extends CompactionEngine {
       // Measured: the planner commonly returns one range for a narrow window, so the
       // batch-only wiring would have left the most common sweep with no marker at all.
       result = policy.serialLeaf === undefined
-        ? await this.compactRegion(range.start, range.end, agent, signal, undefined, policy.serialCommitOptions?.(snap()))
+        ? await this.compactRegion(range.start, range.end, agent, signal, policy.takePrepared?.(range), policy.serialCommitOptions?.(snap()))
         : await policy.serialLeaf({ range, agent, signal });
+      policy.consumePrepared?.(range);
       leafWallMs = priceWall(Date.now() - leafStarted, 1);
       // A stored checkpoint is the one unambiguous progress signal, and lcm-x clears
       // its hold on exactly that. Anything that reaches here has a new node on the
