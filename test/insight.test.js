@@ -288,6 +288,40 @@ test("the narrow viewport gets a compact, depth-paged graph instead of a shrunke
   assert.equal((source.match(/h\(ColumnChart,/gu) ?? []).length, 1, "still exactly one column chart");
 });
 
+test("a DAG with nothing to link is drawn as cards, and a narrow drawing is centred", () => {
+  // Measured on the real GUI (1376 px): three roots at d0, no edges, so the node-link
+  // layout was one 134 px column inside a 1024 px frame — ~900 px of empty box around
+  // three boxes that could still only say "seq / d0 / span".
+  const source = fs.readFileSync(path.join(ROOT, "client.js"), "utf8");
+  assert.match(source, /function GraphFlatCards\(/u, "the flat fallback is its own component");
+  assert.match(source, /const flatDesk = layout\.edges\.length === 0;/u,
+    "it is chosen by the absence of edges, which is exactly when a drawing shows nothing");
+  assert.match(source, /\.lcmi-graph \{ display: block; margin: 0 auto; \}/u,
+    "a drawing narrower than the card is centred instead of pinned to the left");
+  assert.match(source, /const NODE = \{ w: 168, h: 52,/u, "the node box is sized for its three labelled rows");
+  assert.match(source, /columnLabel: '列'/u, "the mobile chips say COLUMN, not compression layer");
+  assert.match(source, /layerPrefix: '压缩第'/u, "and the level reads 压缩第 N 层");
+  assert.match(source, /function nodeFacts\(node, t\)/u,
+    "every node's numbers go through one labelled list");
+  assert.match(source, /t\('absorbedRaw'\) \+ ' ' \+ \(node\.rawMessages \?\? 0\)/u,
+    "and the raw-message count is labelled as DIRECTLY absorbed");
+  assert.match(source, /compressionDepth: typeof node\.depth === 'number' \? node\.depth : null/u,
+    "the engine's compression level is preserved next to the layout column");
+  assert.match(source, /function layerText\(node, t\)/u, "with one formatter for it");
+  assert.match(source, /function nodeKindKey\(node\)/u, "and one for raw leaf vs rollup");
+  // The drawing must not print a bare "saved" figure: it is neither a source size nor a
+  // current occupancy, so every number a node shows is labelled.
+  const graphSource = source.slice(source.indexOf("    // ── the node graph"), source.indexOf("    // ── session view ──"));
+  assert.doesNotMatch(graphSource, /tok\(saved\)/u, "no unlabelled 'saved' number in the graph");
+  assert.match(graphSource, /layerText\(node, t\)/u, "the box speaks the engine's level");
+  assert.match(source, /localStamp\(node\.at\)/u, "and when it happened, in the reader's zone");
+  assert.match(source, /h\('title', null,/u, "with the exact instant on the node's tooltip");
+  // The fallback is a DESKTOP decision: the narrow layout keeps its own tree.
+  assert.match(source, /className: 'lcmi-gmobile'/u, "the mobile tree still renders");
+  assert.match(source, /const MOBILE_PAGE = /u, "and so does its pager");
+  assert.match(source, /\.lcmi-gflat-card \{ min-height: 44px; \}/u, "cards meet the 44 px touch floor");
+});
+
 test("the surface language follows the host: tokens, one ease, reduced motion", () => {
   // The panel sits inside the host's own chrome, so its colours must come from the
   // host's tokens rather than literals: a hardcoded grey is invisible on one theme

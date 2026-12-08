@@ -323,7 +323,20 @@ function loadFormatters() {
   return new Function(CLIENT.slice(start, end) + "\nreturn { tok, pct };")();
 }
 
+/**
+ * The panel's own timestamp formatter, which lives beside the log module and is
+ * hoisted, so the graph above it can call it too.
+ */
+function loadStamp() {
+  const start = CLIENT.indexOf("    function localStamp(at) {");
+  const end = CLIENT.indexOf("    /** The log endpoint.", start);
+  assert.notEqual(start, -1, "the shared stamp formatter must exist");
+  assert.notEqual(end, -1);
+  return new Function(CLIENT.slice(start, end) + "\nreturn { localStamp };")();
+}
+
 const { tok: tokReal, pct: pctReal } = loadFormatters();
+const { localStamp: stampReal } = loadStamp();
 
 function loadGraph() {
   const start = CLIENT.indexOf("    /** Node box geometry, in viewBox units. */");
@@ -331,8 +344,8 @@ function loadGraph() {
   assert.notEqual(start, -1, "the graph section must exist");
   assert.notEqual(end, -1, "and end at the session view");
   const source = CLIENT.slice(start, end);
-  return new Function("h", "React", "useState", "useMemo", "tok", "pct", "SERIES",
-    source + "\nreturn { layoutGraph, depthGroups, ContextGraph, GraphMiniMap, GraphDepthBar, GraphMobileNode, GraphPager, NODE, MINI, MOBILE_PAGE };");
+  return new Function("h", "React", "useState", "useMemo", "tok", "pct", "localStamp", "SERIES",
+    source + "\nreturn { layoutGraph, depthGroups, ContextGraph, GraphMiniMap, GraphDepthBar, GraphMobileNode, GraphPager, GraphFlatCards, GraphNode, layerText, nodeFacts, NODE, MINI, MOBILE_PAGE };");
 }
 
 function walk(el, visit) {
@@ -364,6 +377,15 @@ function expand(el) {
   return { type: rendered.type, props, children: (rendered.children ?? []).map(expand) };
 }
 
+/** Text content of a rendered tree, in document order. */
+function textOf(root) {
+  const parts = [];
+  walk(root, (el) => {
+    for (const child of el.children ?? []) if (typeof child === "string") parts.push(child);
+  });
+  return parts.join(" ");
+}
+
 /** One mounted ContextGraph: keeps its hook slots across renders, like React does. */
 function graphHarness() {
   const slots = { v: [] };
@@ -373,7 +395,7 @@ function graphHarness() {
     if (!(i in slots.v)) slots.v[i] = init;
     return [slots.v[i], (next) => { slots.v[i] = typeof next === "function" ? next(slots.v[i]) : next; }];
   };
-  const api = loadGraph()(element2, React2, useState, (fn) => fn(), tokReal, pctReal, ["#0", "#1"]);
+  const api = loadGraph()(element2, React2, useState, (fn) => fn(), tokReal, pctReal, stampReal, ["#0", "#1"]);
   return {
     ...api,
     render(data) {
@@ -385,10 +407,13 @@ function graphHarness() {
 
 /** Two window roots and five absorbed leaves under the first: two depths, two pages. */
 function graphData() {
-  const leaf = (seq) => ({ seq, span: seq * 10, kept: 100, rawMessages: 2, children: [] });
+  // `depth` here is the ENGINE's compression level (1 = leaf), which the layout must
+  // keep separate from its own column index.
+  const leaf = (seq) => ({ seq, span: seq * 10, kept: 100, rawMessages: 2, depth: 1, children: [] });
   const leaves = [11, 13, 15, 17, 19].map(leaf);
-  const root = { seq: 21, span: 9000, kept: 400, rawMessages: 0, children: leaves };
-  const lone = { seq: 23, span: 500, kept: 60, rawMessages: 1, fallback: true, children: [] };
+  const at = Date.parse("2026-12-08T05:00:00.000Z");
+  const root = { seq: 21, span: 9000, kept: 400, rawMessages: 0, depth: 2, at, children: leaves };
+  const lone = { seq: 23, span: 500, kept: 60, rawMessages: 1, depth: 1, fallback: true, at: at + 30000, children: [] };
   return { report: { tree: { roots: [root, lone] } } };
 }
 
@@ -433,7 +458,7 @@ test("the depth pager shows a few cards at a time and keeps the selection across
   let chips = classes(mob(), "lcmi-gdepth");
   assert.equal(chips.length, 2, "one chip per depth");
   assert.equal(chips[0].props["aria-pressed"], "true", "the window roots are the default depth");
-  assert.match(JSON.stringify(chips[0]), /d0/u);
+  assert.match(JSON.stringify(chips[0]), /columnLabel 0/u, "the chip says COLUMN: distance from a root");
   assert.match(JSON.stringify(chips[0]), /"2"/u, "the chip carries the node count of that depth");
 
   // Depth 0 = the window roots, both fit one page.
@@ -463,7 +488,7 @@ test("the depth pager shows a few cards at a time and keeps the selection across
   assert.ok(head !== undefined, "the selected card is expanded");
   const body = all(mob(), (el) => el.props?.id === head.props["aria-controls"])[0];
   assert.equal(body.props.hidden, undefined, "the detail is open, inline");
-  assert.match(JSON.stringify(body), /rawMessages/u, "and it carries the node's own numbers");
+  assert.match(JSON.stringify(body), /absorbedRaw/u, "and it carries the node's own labelled numbers");
   assert.equal(classes(mob(), "lcmi-gcard").filter((el) => el.props["data-selected"] === "true").length, 1);
 
   // Page away and back: the selection is state above the pager, so it survives.
@@ -487,12 +512,199 @@ test("a 5 s poll does not jump the depth back, and a shrinking tree clamps inste
     "the depth the reader chose is still chosen");
 
   // The tree can also lose a depth between polls: the page index is clamped, not reset.
-  const only = { seq: 31, span: 100, kept: 10, rawMessages: 1, children: [] };
+  const only = { seq: 31, span: 100, kept: 10, rawMessages: 1, depth: 1, children: [] };
   tree = graph.render({ report: { tree: { roots: [only] } } });
   const mob = classes(tree, "lcmi-gmobile")[0];
   assert.equal(classes(mob, "lcmi-gdepth").length, 1, "one depth remains");
   assert.equal(classes(mob, "lcmi-gdepth")[0].props["aria-pressed"], "true", "clamped onto the only depth");
   assert.equal(classes(mob, "lcmi-gcard").length, 1, "and it renders that node instead of an empty page");
+});
+
+/** Three checkpoints, no absorbed children: the case the drawing cannot improve on. */
+function flatData() {
+  const at = Date.parse("2026-12-08T05:33:54.000Z");
+  return {
+    report: {
+      tree: {
+        roots: [
+          { seq: 871, span: 48000, kept: 1200, rawMessages: 24, depth: 1, at, children: [] },
+          { seq: 876, span: 12000, kept: 900, rawMessages: 8, depth: 1, at: at + 60000, children: [] },
+          { seq: 880, span: 3000, kept: 700, fallback: true, rawMessages: 2, depth: 1, at: null, children: [] }
+        ]
+      }
+    }
+  };
+}
+
+test("a DAG with no edges is drawn as cards, not one column of boxes in an empty frame", () => {
+  // Measured on the real GUI: three roots at d0, no edges, so the node-link layout had
+  // one column 134 px wide inside a 1024 px card — a box of white space holding three
+  // boxes that still could not say what each checkpoint absorbed.
+  const graph = graphHarness();
+  const tree = graph.render(flatData());
+  const desk = classes(tree, "lcmi-gdesktop")[0];
+  assert.equal(classes(desk, "lcmi-graph").length, 0, "no SVG where there is nothing to link");
+  assert.equal(classes(desk, "lcmi-graph-scroll").length, 0, "and no empty scroll frame around it");
+
+  const grid = classes(desk, "lcmi-gflat")[0];
+  assert.ok(grid !== undefined, "a card grid takes its place");
+  const cards = classes(desk, "lcmi-gflat-card");
+  assert.equal(cards.length, 3, "one card per checkpoint");
+
+  // The numbers that were missing: what it absorbed, what it kept, and when.
+  const first = cards[0];
+  const text = textOf(first);
+  assert.match(text, /seq 871/u);
+  assert.match(text, /absorbedRaw 24/u, "raw messages absorbed DIRECTLY (labelled)");
+  assert.match(text, /sourceSpan 48k colTokens → keptEst 1\.2k colTokens/u,
+    "source -> kept, both in tokens, and kept marked an estimate exactly once");
+  // With the identity dictionary the suffix key renders empty in production ('' in
+  // English, ' 层' in Chinese); here it is the literal key, so match the concatenation.
+  assert.match(text, /layerPrefix 1layerSuffix/u, "the engine's compression level, not the layout column");
+  assert.match(text, /rawLeaf/u, "and the structural kind");
+  assert.equal(
+    all(first, (el) => typeof el.props?.className === "string" && el.props.className.includes("lcmi-gflat-when"))[0]
+      .children[0],
+    stampReal(Date.parse("2026-12-08T05:33:54.000Z")),
+    "the checkpoint's own timestamp, in the reader's zone"
+  );
+  // A node with no timestamp says so instead of printing a fake one.
+  const third = all(cards[2], (el) => typeof el.props?.className === "string" && el.props.className.includes("lcmi-gflat-when"))[0];
+  assert.equal(third.children[0], "—");
+  // The two states and the degraded marker survive the switch to cards.
+  assert.equal(classes(desk, "lcmi-gtag").filter((el) => el.props["data-state"] === "window").length, 3);
+  assert.equal(classes(desk, "lcmi-gtag").filter((el) => el.props["data-state"] === "fallback").length, 1);
+  // Selecting still works, from the card itself, and it is a button.
+  assert.equal(first.type, "button");
+  first.props.onClick();
+  const after = graph.render(flatData());
+  assert.equal(classes(classes(after, "lcmi-gdesktop")[0], "lcmi-gflat-card")
+    .filter((el) => el.props["aria-pressed"] === "true").length, 1);
+});
+
+/** The two dictionaries' graph vocabulary, so width checks use REAL words. */
+const DICT_EN = {
+  layerPrefix: "compression layer", layerSuffix: "", rawLeaf: "raw leaf", rollupNode: "rollup",
+  sourceSpan: "source", kept: "kept", tokShort: "tok", colTokens: "tokens",
+  absorbedRaw: "raw messages absorbed", children: "children", obsUnavailable: "unavailable",
+  inWindow: "in window", absorbed: "compacted away", depth: "depth"
+};
+const DICT_ZH = {
+  layerPrefix: "压缩第", layerSuffix: " 层", rawLeaf: "原始叶", rollupNode: "凝聚",
+  sourceSpan: "源", kept: "保留", tokShort: "tok", colTokens: "token",
+  absorbedRaw: "直接吸收原始消息", children: "子节点", obsUnavailable: "不可得",
+  inWindow: "窗口中", absorbed: "已压缩", depth: "深度"
+};
+const dictOf = (table) => (key) => (key in table ? table[key] : key);
+
+/**
+ * Width of a string at a font size, in the drawing's own units.
+ *
+ * TEST-ONLY on purpose: an SVG <text> cannot wrap and cannot be measured before it is
+ * laid out, so the check that a row fits has to be made somewhere — but production never
+ * needs the number, and a helper nobody calls is dead weight in the bundle. CJK is one em,
+ * everything else about 0.55 em (the same rule the diagram exporter uses), deliberately a
+ * slight over-estimate so a row that passes has room in the browser.
+ */
+function textWidth(text, size) {
+  let width = 0;
+  for (const character of String(text)) {
+    width += /[\u3000-\u9fff\uff00-\uffef]/u.test(character) ? size : size * 0.55;
+  }
+  return width;
+}
+
+test("every row a node prints fits the box it is drawn in, in both languages", () => {
+  // Measured complaint: a 132 px box with a row like "原始消息 24 · 48k → 1.2k" painted
+  // over its neighbour. The box now checks its own rows instead of hoping.
+  const graph = graphHarness();
+  const node = {
+    seq: 871, span: 48000, kept: 1200, rawMessages: 24, depth: 2,
+    inWindow: true, row: 0, at: Date.parse("2026-12-08T05:33:54.000Z"), children: []
+  };
+  for (const [label, dict] of [["en", DICT_EN], ["zh", DICT_ZH]]) {
+    const rendered = expand(graph.GraphNode({ node, x: 0, y: 0, selected: false, onSelect: () => {}, t: dictOf(dict) }));
+    const rows = all(rendered, (el) => el.type === "text").map((el) => el.children[0]);
+    assert.equal(rows.length, 4, label + ": seq, clock, layer+kind, source->kept");
+    for (const row of rows) {
+      const budget = graph.NODE.w - 14;
+      assert.ok(textWidth(row, 9) <= budget,
+        label + " row overflows the box: " + row + " needs " + textWidth(row, 9).toFixed(1)
+          + " of " + budget);
+    }
+  }
+  // The estimator itself is honest about what it is: CJK is wider than Latin.
+  assert.ok(textWidth("压缩第", 9) > textWidth("abc", 9));
+});
+
+test("a node whose compression level was not reported says unavailable, not zero", () => {
+  const graph = graphHarness();
+  const noDepth = { seq: 5, span: 100, kept: 10, rawMessages: 1, inWindow: true, row: 0, children: [] };
+  assert.equal(graph.layerText(noDepth, dictOf(DICT_EN)), "unavailable");
+  assert.equal(graph.layerText(noDepth, dictOf(DICT_ZH)), "不可得");
+  assert.equal(graph.layerText({ ...noDepth, compressionDepth: 3 }, dictOf(DICT_ZH)), "压缩第 3 层");
+  assert.equal(graph.layerText({ ...noDepth, compressionDepth: 1 }, dictOf(DICT_EN)), "compression layer 1");
+  // The layout column is never what the level reads from.
+  assert.equal(graph.layerText({ ...noDepth, depth: 0 }, dictOf(DICT_EN)), "unavailable",
+    "a layout column is not a compression level");
+});
+
+test("the layout column and the engine's compression level stay different numbers", () => {
+  // The regression this pins: `{ ...node, depth }` overwrote the engine's compression
+  // level with the drawing's column index, so the UI printed "d0" for a root while the
+  // depth histogram said d1 — the same checkpoint described two different ways.
+  const graph = graphHarness();
+  const layout = graph.layoutGraph([{
+    seq: 7, span: 100, kept: 10, rawMessages: 1, depth: 2,
+    children: [{ seq: 5, span: 50, kept: 5, rawMessages: 0, depth: 1, children: [] }]
+  }]);
+  const root = layout.nodes.find((node) => node.seq === 7);
+  const child = layout.nodes.find((node) => node.seq === 5);
+  assert.equal(root.depth, 0, "the root sits in layout column 0");
+  assert.equal(root.compressionDepth, 2, "while the engine calls it compression level 2");
+  assert.equal(child.depth, 1);
+  assert.equal(child.compressionDepth, 1);
+  // Geometry still keys off the LAYOUT column: the drawing is unchanged.
+  assert.equal(layout.width, 2 * (graph.NODE.w + graph.NODE.gapX) - graph.NODE.gapX + graph.NODE.padX * 2);
+});
+
+test("a node box says its layer and kind, and labels both of its numbers", () => {
+  const graph = graphHarness();
+  const desk = classes(graph.render(graphData()), "lcmi-gdesktop")[0];
+  const root = classes(desk, "lcmi-gnode").find((el) => /seq 21,/u.test(el.props["aria-label"]));
+  const texts = all(root, (el) => el.type === "text").map((el) => el.children[0]);
+  assert.ok(texts.includes("layerPrefix 2layerSuffix · rollupNode"),
+    "layer and kind on their own row, got: " + texts.join(" | "));
+  assert.ok(texts.includes("sourceSpan 9.0k tokShort → ≈400 tokShort"),
+    "source -> kept, in tokens, kept marked ≈, got: " + texts.join(" | "));
+  assert.equal(texts.some((line) => /^d\d/u.test(line)), false, "no bare layout column in the box");
+  // The tooltip spells out the rest, including that kept is an estimate.
+  const tooltip = textOf(all(root, (el) => el.type === "title")[0]);
+  assert.match(tooltip, /absorbedRaw 0/u, "raw messages are labelled as DIRECTLY absorbed");
+  assert.match(tooltip, /keptEst/u, "and kept is marked an estimate");
+  assert.match(tooltip, /2026-12-08T05:00:00\.000Z/u, "with the exact instant");
+});
+
+test("a drawn DAG keeps its curves and now says what each node absorbed", () => {
+  const graph = graphHarness();
+  const desk = classes(graph.render(graphData()), "lcmi-gdesktop")[0];
+  const svg = classes(desk, "lcmi-graph")[0];
+  assert.ok(svg !== undefined, "a tree WITH edges is still drawn");
+  const nodes = classes(desk, "lcmi-gnode");
+  const absorbedRoot = nodes.find((el) => /seq 21,/u.test(el.props["aria-label"]));
+  const text = textOf(absorbedRoot);
+  assert.match(text, /seq 21/u);
+  assert.match(text, /absorbedRaw 0/u, "a rollup says it absorbed no raw messages directly");
+  assert.match(text, /sourceSpan 9\.0k tokShort → ≈400 tokShort/u, "and its source -> kept, in tokens, kept marked ≈");
+  assert.match(text, /layerPrefix 2layerSuffix/u, "the engine's level for a rollup of leaves");
+  assert.match(text, /rollupNode/u, "and its structural kind");
+  // The exact instant rides on the node's own tooltip, not in the box.
+  const title = all(absorbedRoot, (el) => el.type === "title")[0];
+  assert.ok(title !== undefined, "a native SVG tooltip carries the full instant");
+  assert.match(textOf(title), /2026-12-08T05:00:00\.000Z/u, "as the exact ISO value, not a rounded one");
+  // The box itself carries the clock in the reader's zone.
+  assert.match(text, new RegExp(stampReal(Date.parse("2026-12-08T05:00:00.000Z")).replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")),
+    "and the local stamp is on the node itself");
 });
 
 test("the desktop drawing keeps its curves, its two states, its ARIA and its detail row", () => {
@@ -522,7 +734,8 @@ test("the desktop drawing keeps its curves, its two states, its ARIA and its det
   const root = nodes.find((el) => /seq 21,/u.test(el.props["aria-label"]));
   assert.equal(root.props.role, "button");
   assert.equal(root.props.tabIndex, 0);
-  assert.match(root.props["aria-label"], /^seq 21, depth 0, inWindow$/u);
+  assert.match(root.props["aria-label"], /^seq 21, layerPrefix 2layerSuffix, rollupNode, inWindow$/u,
+    "the label speaks the engine's level and kind, never the layout column");
 
   // Selecting on the desktop still opens the shared detail row with a real button.
   root.props.onClick();
@@ -530,7 +743,7 @@ test("the desktop drawing keeps its curves, its two states, its ARIA and its det
   const detail = classes(after, "lcmi-gdetail")[0];
   assert.ok(detail !== undefined, "the detail row appears");
   assert.match(JSON.stringify(detail), /seq 21/u);
-  assert.match(JSON.stringify(detail), /rawMessages/u);
+  assert.match(JSON.stringify(detail), /absorbedRaw/u);
   const close = all(detail, (el) => el.props?.className === "lcmi-close")[0];
   assert.equal(close.type, "button");
   assert.equal(close.props["aria-label"], "close");

@@ -40,10 +40,21 @@ window.__ModuleLoader__.load({
         refresh: 'Refresh',
         graphHint: 'Each box is a checkpoint; a box with several lines into it is a rollup of those checkpoints. A box with a solid left edge is still in the context window; a dimmed one was folded into the box on its left and takes no room any more.',
         graphOverview: 'Structure overview',
-        graphDepthSwitch: 'Switch depth',
+        graphColumnSwitch: 'Switch layout column',
         graphPrev: 'Previous page',
         graphNext: 'Next page',
-        graphMobileHint: 'Every dot is a checkpoint, left to right by depth. Pick a depth to page through its nodes; tap one for its numbers.',
+        graphMobileHint: 'Every dot is a checkpoint, left to right by layout column. Pick a column to page through its nodes; tap one for its numbers.',
+        layerPrefix: 'compression layer',
+        layerSuffix: '',
+        columnLabel: 'col',
+        tokShort: 'tok',
+        rawLeaf: 'raw leaf',
+        rollupNode: 'rollup',
+        absorbedRaw: 'raw messages absorbed',
+        sourceSpan: 'source',
+        keptEst: 'kept (est.)',
+        savedEst: 'removed (est.)',
+        columnHint: 'layout column, by distance from a root',
         depth: 'depth',
         inWindow: 'in window',
         absorbed: 'compacted away',
@@ -203,10 +214,21 @@ window.__ModuleLoader__.load({
         refresh: '刷新',
         graphHint: '每个方块是一个检查点；多条线汇入的方块是把它们合并的凝聚节点。带左侧竖条的是仍在上下文窗口里的节点，变暗的已被左侧节点吸收、不再占位置。',
         graphOverview: '结构总览',
-        graphDepthSwitch: '切换深度',
+        graphColumnSwitch: '切换布局列',
         graphPrev: '上一页',
         graphNext: '下一页',
-        graphMobileHint: '每个点是一个检查点，从左到右按深度排列。选一个深度逐页翻它的节点，点节点看数字。',
+        graphMobileHint: '每个点是一个检查点，从左到右按布局列排列。选一列逐页翻它的节点，点节点看数字。',
+        layerPrefix: '压缩第',
+        layerSuffix: ' 层',
+        columnLabel: '列',
+        tokShort: 'tok',
+        rawLeaf: '原始叶',
+        rollupNode: '凝聚',
+        absorbedRaw: '直接吸收原始消息',
+        sourceSpan: '源',
+        keptEst: '保留（估算）',
+        savedEst: '已移除（估算）',
+        columnHint: '布局列（按距根的远近）',
         depth: '深度',
         inWindow: '窗口中',
         absorbed: '已压缩',
@@ -624,7 +646,10 @@ window.__ModuleLoader__.load({
         border: var(--lcmi-line); border-radius: var(--lcmi-radius-tile);
         background: var(--dsw-alias-bg-base);
       }
-      .lcmi-graph { display: block; }
+      /* A drawing narrower than the card is CENTRED: hugging the left edge made a
+         two-column DAG look like a broken layout with a hole on the right. A drawing
+         wider than the card still overflows and scrolls — never squeezed. */
+      .lcmi-graph { display: block; margin: 0 auto; }
       .lcmi-gedge {
         fill: none;
         stroke: color-mix(in srgb, var(--dsw-alias-label-secondary) 45%, transparent);
@@ -653,6 +678,44 @@ window.__ModuleLoader__.load({
       .lcmi-gnode.is-absorbed .lcmi-gnode-meta { opacity: .55; }
       .lcmi-gnode.is-absorbed .lcmi-gnode-track,
       .lcmi-gnode.is-absorbed .lcmi-gnode-fill { opacity: .3; }
+      /* ── a DAG with nothing to link: cards, not a one-column drawing ───── */
+      .lcmi-gflat {
+        display: grid; gap: 8px;
+        grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      }
+      .lcmi-gflat-card {
+        appearance: none; font: inherit; cursor: pointer; text-align: left;
+        display: flex; flex-direction: column; gap: 5px;
+        border: var(--lcmi-line); border-radius: var(--lcmi-radius-tile);
+        background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
+        padding: 7px 9px; min-width: 0;
+        transition: border-color .2s var(--lcmi-ease), background-color .2s var(--lcmi-ease);
+      }
+      .lcmi-gflat-card:hover { border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l2)); }
+      .lcmi-gflat-card.is-selected { border-color: var(--dsw-alias-brand-primary); }
+      .lcmi-gflat-card:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+      .lcmi-gflat-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+      .lcmi-gflat-when {
+        margin-left: auto; font-size: 11px; color: var(--dsw-alias-label-secondary);
+        font-variant-numeric: tabular-nums; white-space: nowrap;
+      }
+      .lcmi-gflat-facts {
+        display: flex; flex-wrap: wrap; gap: 4px 10px;
+        font-size: 11px; color: var(--dsw-alias-label-secondary);
+        font-variant-numeric: tabular-nums;
+      }
+      .lcmi-gflat-track {
+        display: block; height: 3px; border-radius: 2px; overflow: hidden;
+        background: var(--dsw-alias-bg-layer-2);
+      }
+      .lcmi-gflat-fill {
+        display: block; height: 100%; border-radius: 2px;
+        background: var(--dsw-alias-brand-primary); opacity: .75;
+      }
+      @media (max-width: 559px) {
+        /* Same 44 px touch floor as the rest of the narrow layout. */
+        .lcmi-gflat-card { min-height: 44px; }
+      }
       .lcmi-glegend { display: flex; gap: 12px; align-items: center; padding: 0 0 6px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
       .lcmi-glegend span { display: inline-flex; align-items: center; gap: 4px; }
       .lcmi-glegend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
@@ -1551,7 +1614,11 @@ window.__ModuleLoader__.load({
     // drawn as curves so a merge reads as a merge.
 
     /** Node box geometry, in viewBox units. */
-    const NODE = { w: 118, h: 26, gapX: 46, gapY: 10, padX: 8, padY: 8, r: 5 };
+    // Wide enough for the numbers a checkpoint actually has: a 118 x 26 box could only
+    // fit "seq / depth / span", which is why the drawing read as decoration. The extra
+    // 14 px of width and 14 px of height buy a timestamp and a raw-message count on
+    // every node, and the bar still shows the compression underneath them.
+    const NODE = { w: 168, h: 52, gapX: 46, gapY: 10, padX: 8, padY: 8, r: 5 };
 
     /**
      * Lay a tree out: depth on X, leaf order on Y.
@@ -1574,10 +1641,19 @@ window.__ModuleLoader__.load({
         const y = childRows.length === 0
           ? row++
           : (childRows[0] + childRows[childRows.length - 1]) / 2;
-        // A root is a checkpoint nothing absorbed: it is still standing on the
-        // surface, i.e. inside the context window. Everything below it was folded
-        // into a parent and takes no room any more.
-        const placed = { ...node, depth, row: y, inWindow: depth === 0 };
+        // `depth` here is the LAYOUT column: distance from a root, 0-based, and it only
+        // decides where the box is drawn. The engine's own compression level (1 for a
+        // leaf, 2 for a rollup of leaves, …) is a different number and MUST NOT be
+        // overwritten — printing "d0" while the depth histogram says d1 read as a bug.
+        // It travels as `compressionDepth`, and every label that means "how deep" uses
+        // that, never the column.
+        const placed = {
+          ...node,
+          depth,
+          row: y,
+          inWindow: depth === 0,
+          compressionDepth: typeof node.depth === 'number' ? node.depth : null
+        };
         nodes.push(placed);
         for (const child of children) {
           edges.push({ from: placed, to: nodes.find((candidate) => candidate.seq === child.seq) });
@@ -1591,6 +1667,64 @@ window.__ModuleLoader__.load({
       const width = (maxDepth + 1) * (NODE.w + NODE.gapX) - NODE.gapX + NODE.padX * 2;
       const height = Math.max(1, row) * (NODE.h + NODE.gapY) - NODE.gapY + NODE.padY * 2;
       return { nodes, edges, width, height, rows: row };
+    }
+
+    /**
+     * What a checkpoint IS, structurally.
+     *
+     * A checkpoint that absorbed no earlier CHECKPOINT is a raw leaf: everything it
+     * folded was a raw message. One that absorbed checkpoints is a rollup. The
+     * distinction is not decoration — it is the difference between "the engine
+     * compressed 24 messages here" and "the engine compressed three summaries here".
+     * @param node - a laid-out node.
+     * @returns the dictionary key naming the kind.
+     */
+    function nodeKindKey(node) {
+      return (node.children?.length ?? 0) === 0 ? 'rawLeaf' : 'rollupNode';
+    }
+
+    /**
+     * The engine's compression level, spelled out.
+     * @param node - a laid-out node.
+     * @returns `压缩层级 2` (zh) / `compression layer 2` (en), or an em dash when the
+     *   report did not carry one.
+     */
+    function layerText(node, t) {
+      // "not reported" is not layer zero: an em dash would read as a number that happens
+      // to be missing, and the panel has a word for this ("unavailable").
+      return node.compressionDepth === null || node.compressionDepth === undefined
+        ? t('obsUnavailable')
+        : t('layerPrefix') + ' ' + node.compressionDepth + t('layerSuffix');
+    }
+
+    /**
+     * The numbers a checkpoint carries, each one LABELLED.
+     *
+     * `span` is what the checkpoint replaced (engine-recorded), `kept` is the summary's
+     * size and is an ESTIMATE (chars / 3.9) — printing them bare, or calling the
+     * difference "current usage", is the mistake this function exists to prevent.
+     * `rawMessages` counts the raw entries THIS checkpoint absorbed directly; it is not
+     * a count of everything its ancestors swallowed.
+     * @param node - a laid-out node.
+     * @returns `[{ key, text }]` in reading order.
+     */
+    function nodeFacts(node, t) {
+      // The KIND is not in this list: every caller already renders it as a tag beside
+      // the seq, and printing it twice in one card reads as two different facts.
+      return [
+        { key: 'layer', text: layerText(node, t) },
+        { key: 'raw', text: t('absorbedRaw') + ' ' + (node.rawMessages ?? 0) },
+        // Both figures are TOKENS and the second is an ESTIMATE: printing "48k → 1.2k"
+        // bare let a reader take them for bytes, or for what the session occupies now.
+        // The estimate label IS the word "kept" ("保留（估算）"), so it replaces it rather
+        // than following it — "保留 2.3k 保留（估算）" said kept twice.
+        {
+          key: 'size',
+          text: t('sourceSpan') + ' ' + tok(node.span) + ' ' + t('colTokens')
+            + ' → ' + t('keptEst') + ' ' + tok(node.kept) + ' ' + t('colTokens')
+        },
+        { key: 'children', text: String(node.children?.length ?? 0) + ' ' + t('children') }
+      ];
     }
 
     /** How many node cards one mobile page holds: enough to compare, few enough to page. */
@@ -1631,8 +1765,12 @@ window.__ModuleLoader__.load({
      * reading the numbers.
      */
     function GraphNode({ node, x, y, selected, onSelect, t }) {
-      const saved = Math.max(0, node.span - node.kept);
       const ratio = node.kept === 0 ? 1 : Math.min(1, node.kept / Math.max(1, node.span));
+      // The exact instant, spelled out for the tooltip: the box has room for the clock,
+      // not for the zone, and a reader who needs to match a host log gets the ISO there.
+      const instant = typeof node.at === 'number' && Number.isFinite(node.at)
+        ? new Date(node.at).toISOString()
+        : null;
       // The state is spelled out for assistive tech as well as drawn: dimming alone
       // would carry it for sighted readers only.
       const state = node.inWindow ? ' is-in-window' : ' is-absorbed';
@@ -1641,7 +1779,8 @@ window.__ModuleLoader__.load({
         className: 'lcmi-gnode' + (selected ? ' is-selected' : '') + state,
         role: 'button',
         tabIndex: 0,
-        'aria-label': 'seq ' + node.seq + ', ' + t('depth') + ' ' + node.depth + ', ' + t(node.inWindow ? 'inWindow' : 'absorbed'),
+        'aria-label': 'seq ' + node.seq + ', ' + layerText(node, t) + ', ' + t(nodeKindKey(node)) + ', '
+          + t(node.inWindow ? 'inWindow' : 'absorbed'),
         onClick: () => onSelect(node.seq),
         onKeyDown: (event) => {
           if (event.key === 'Enter' || event.key === ' ') {
@@ -1660,23 +1799,100 @@ window.__ModuleLoader__.load({
           width: NODE.w, height: NODE.h, rx: NODE.r, ry: NODE.r,
           'data-fallback': node.fallback ? 'true' : 'false'
         }),
-        h('text', { className: 'lcmi-gnode-seq', x: 7, y: 11 }, 'seq ' + node.seq),
-        h('text', { className: 'lcmi-gnode-meta', x: NODE.w - 7, y: 11, textAnchor: 'end' },
-          'd' + node.depth + ' · ' + tok(saved)),
-        h('rect', { className: 'lcmi-gnode-track', x: 7, y: 16, width: NODE.w - 14, height: 3, rx: 1.5 }),
+        instant === null
+          ? null
+          : h('title', null,
+              'seq ' + node.seq + ' · ' + instant + ' · ' + layerText(node, t) + ' · '
+              + t(nodeKindKey(node)) + ' · ' + t('absorbedRaw') + ' ' + (node.rawMessages ?? 0) + ' · '
+              + t('sourceSpan') + ' ' + node.span + ' → ' + t('kept') + ' ' + node.kept + ' ' + t('keptEst')),
+        h('text', { className: 'lcmi-gnode-seq', x: 7, y: 13 }, 'seq ' + node.seq),
+        // The clock is what a reader looks for when correlating two checkpoints; a
+        // missing stamp prints an em dash rather than a plausible-looking zero.
+        h('text', { className: 'lcmi-gnode-meta', x: NODE.w - 7, y: 13, textAnchor: 'end' },
+          localStamp(node.at)),
+        // Row 2 names the SEMANTICS: the engine's compression level and whether this is
+        // a raw leaf or a rollup. Row 1 used to say "d0" here, which was the layout
+        // column and read as a compression level of zero.
+        h('text', { className: 'lcmi-gnode-meta', x: 7, y: 27 },
+          layerText(node, t) + ' · ' + t(nodeKindKey(node))),
+        // Row 3 labels BOTH numbers: source (engine-recorded, in tokens) and kept (an
+        // estimate, hence the ≈). "48k → 1.2k" alone read as bytes or as current usage.
+        h('text', { className: 'lcmi-gnode-meta', x: 7, y: 41 },
+          t('sourceSpan') + ' ' + tok(node.span) + ' ' + t('tokShort')
+            + ' → ≈' + tok(node.kept) + ' ' + t('tokShort')),
+        h('rect', { className: 'lcmi-gnode-track', x: 7, y: 46, width: NODE.w - 14, height: 3, rx: 1.5 }),
         h('rect', {
-          className: 'lcmi-gnode-fill', x: 7, y: 16, width: (NODE.w - 14) * ratio, height: 3, rx: 1.5
+          className: 'lcmi-gnode-fill', x: 7, y: 46, width: (NODE.w - 14) * ratio, height: 3, rx: 1.5
         })
       );
     }
 
-    /** A node's numbers, shared by the desktop detail row and the mobile card body. */
+    /**
+     * A node's numbers, shared by the desktop detail row and the mobile card body.
+     *
+     * Every value is labelled with what it MEANS: the compression level (not the layout
+     * column), the structural kind, how many raw messages this node absorbed directly,
+     * and source -> kept with kept marked as an estimate.
+     */
     function NodeFacts({ node, t }) {
       return h('div', { className: 'lcmi-gdetail-row' },
-        h('span', null, t('depth') + ' ' + node.depth),
-        h('span', null, tok(node.span) + ' → ' + tok(node.kept)),
-        h('span', null, t('rawMessages') + ' ' + node.rawMessages),
-        h('span', null, String(node.children?.length ?? 0) + ' ' + t('children'))
+        nodeFacts(node, t).map((fact) => h('span', { key: fact.key }, fact.text))
+      );
+    }
+
+    /**
+     * One checkpoint as a card, for a DAG that has nothing to link.
+     *
+     * A tree whose every checkpoint is a root has ONE depth, so the node-link layout
+     * spends its width on an x axis with a single column and leaves the rest of the card
+     * empty — measured on the real GUI: 134 px of drawing inside a 1024 px frame. A card
+     * says the same structure without the void, and it has room for the numbers the
+     * drawing could not fit: what it absorbed, what it kept, and when.
+     *
+     * A <button>, so the card is the control: keyboard operable, and its selection state
+     * is announced through aria-pressed instead of being only a border colour.
+     */
+    function GraphFlatCard({ node, selected, onSelect, t }) {
+      const ratio = node.kept === 0 ? 1 : Math.min(1, node.kept / Math.max(1, node.span));
+      return h('button', {
+        type: 'button',
+        className: 'lcmi-gflat-card' + (selected ? ' is-selected' : ''),
+        'aria-pressed': selected ? 'true' : 'false',
+        'aria-label': 'seq ' + node.seq + ', ' + layerText(node, t) + ', ' + t(nodeKindKey(node)) + ', '
+          + t(node.inWindow ? 'inWindow' : 'absorbed') + ', '
+          + t('absorbedRaw') + ' ' + (node.rawMessages ?? 0),
+        onClick: () => onSelect(node.seq)
+      },
+        h('span', { className: 'lcmi-gflat-head' },
+          h('span', { className: 'lcmi-gcard-seq' }, 'seq ' + node.seq),
+          // The KIND is structural, so it leads: a raw leaf and a rollup are different
+          // events even when their token numbers look alike.
+          h('span', { className: 'lcmi-gtag', 'data-kind': nodeKindKey(node) }, t(nodeKindKey(node))),
+          h('span', { className: 'lcmi-gtag', 'data-state': node.inWindow ? 'window' : 'absorbed' },
+            t(node.inWindow ? 'inWindow' : 'absorbed')),
+          node.fallback ? h('span', { className: 'lcmi-gtag', 'data-state': 'fallback' }, t('fallback')) : null,
+          h('span', { className: 'lcmi-gflat-when', title: typeof node.at === 'number' ? new Date(node.at).toISOString() : undefined },
+            localStamp(node.at))
+        ),
+        h('span', { className: 'lcmi-gflat-facts' },
+          nodeFacts(node, t).map((fact) => h('span', { key: fact.key }, fact.text))
+        ),
+        h('span', { className: 'lcmi-gflat-track' },
+          h('span', { className: 'lcmi-gflat-fill', style: { width: ratio * 100 + '%' } })
+        )
+      );
+    }
+
+    /** The flat fallback: every checkpoint as a card, in a grid that fills the card. */
+    function GraphFlatCards({ nodes, selected, onSelect, t }) {
+      return h('div', { className: 'lcmi-gflat' },
+        nodes.map((node) => h(GraphFlatCard, {
+          key: node.seq,
+          node,
+          selected: selected === node.seq,
+          onSelect,
+          t
+        }))
       );
     }
 
@@ -1750,7 +1966,7 @@ window.__ModuleLoader__.load({
 
     /** One chip per depth: the narrow layout's whole navigation. */
     function GraphDepthBar({ groups, active, onPick, t }) {
-      return h('div', { className: 'lcmi-gdepths', role: 'group', 'aria-label': t('graphDepthSwitch') },
+      return h('div', { className: 'lcmi-gdepths', role: 'group', 'aria-label': t('graphColumnSwitch') },
         groups.map((group) => h('button', {
           key: group.depth,
           type: 'button',
@@ -1758,7 +1974,9 @@ window.__ModuleLoader__.load({
           'aria-pressed': group.depth === active ? 'true' : 'false',
           onClick: () => onPick(group.depth)
         },
-          h('span', null, 'd' + group.depth),
+          // A COLUMN, not a compression level: "col 1" is distance from a root, while
+          // "compression layer 1" is the engine's own depth. Two numbers, two words.
+          h('span', null, t('columnLabel') + ' ' + group.depth),
           h('b', null, String(group.nodes.length))
         ))
       );
@@ -1780,14 +1998,18 @@ window.__ModuleLoader__.load({
           className: 'lcmi-gcard-head',
           'aria-expanded': selected ? 'true' : 'false',
           'aria-controls': detailId,
-          'aria-label': 'seq ' + node.seq + ', ' + t('depth') + ' ' + node.depth + ', ' + t(node.inWindow ? 'inWindow' : 'absorbed'),
+          'aria-label': 'seq ' + node.seq + ', ' + layerText(node, t) + ', ' + t(nodeKindKey(node)) + ', '
+            + t(node.inWindow ? 'inWindow' : 'absorbed'),
           onClick: () => onSelect(node.seq)
         },
           h('span', { className: 'lcmi-gcard-seq' }, 'seq ' + node.seq),
+          h('span', { className: 'lcmi-gtag', 'data-kind': nodeKindKey(node) }, t(nodeKindKey(node))),
           h('span', { className: 'lcmi-gtag', 'data-state': node.inWindow ? 'window' : 'absorbed' },
             t(node.inWindow ? 'inWindow' : 'absorbed')),
           node.fallback ? h('span', { className: 'lcmi-gtag', 'data-state': 'fallback' }, t('fallback')) : null,
-          h('span', { className: 'lcmi-gcard-meta' }, tok(node.span) + ' → ' + tok(node.kept))
+          // Labelled, because "48k → 1.2k" alone reads as current usage of something.
+          h('span', { className: 'lcmi-gcard-meta' },
+            t('sourceSpan') + ' ' + tok(node.span) + ' → ' + tok(node.kept))
         ),
         h('div', { id: detailId, className: 'lcmi-gcard-body', hidden: selected ? undefined : true },
           h(NodeFacts, { node, t })
@@ -1820,6 +2042,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'lcmi-gdetail' },
         h('div', { className: 'lcmi-gdetail-row' },
           h('b', null, 'seq ' + node.seq),
+          h('span', { className: 'lcmi-gtag', 'data-kind': nodeKindKey(node) }, t(nodeKindKey(node))),
           h('span', null, t(node.inWindow ? 'inWindow' : 'absorbed')),
           h(NodeFacts, { node, t }),
           node.fallback ? h('span', { className: 'lcmi-gdetail-warn' }, t('fallback')) : null
@@ -1861,6 +2084,8 @@ window.__ModuleLoader__.load({
       // Clamped rather than trusted: the poll can add a depth under the reader's
       // cursor, and a stale page index has to land on the last real page instead of
       // an empty one.
+      // No edges = one depth = no structure for a node-link drawing to show.
+      const flatDesk = layout.edges.length === 0;
       const groups = depthGroups(layout.nodes);
       const activeDepth = Math.min(Math.max(0, mob.depth), Math.max(0, groups.length - 1));
       const group = groups[activeDepth];
@@ -1878,9 +2103,13 @@ window.__ModuleLoader__.load({
             h('span', null, h('i', { className: 'is-in-window', 'aria-hidden': 'true' }), t('inWindow')),
             h('span', null, h('i', { className: 'is-absorbed', 'aria-hidden': 'true' }), t('absorbed'))
           ),
-          // The scroll container is this DIV, not the `svg`: an SVG element with
-          // `overflow: auto` does not scroll its own content, it clips it.
-          h('div', { className: 'lcmi-graph-scroll' },
+          // A tree with no edges has ONE depth, so the drawing is a single column: on a
+          // 1376 px desktop that was 134 px of boxes inside a 1024 px frame, with ~900 px
+          // of nothing. Cards say the same structure and hold the numbers the boxes could
+          // not. A tree WITH edges keeps the drawing — that is where merging is visible.
+          flatDesk
+            ? h(GraphFlatCards, { nodes: layout.nodes, selected, onSelect, t })
+            : h('div', { className: 'lcmi-graph-scroll' },
             h('svg', {
               className: 'lcmi-graph',
               viewBox: '0 0 ' + layout.width + ' ' + layout.height,
@@ -2977,6 +3206,24 @@ window.__ModuleLoader__.load({
     // loading, error, paged). The feed is MOUNTED ONLY from the logs tab, so the other
     // tabs never ask the host for a log page.
 
+    /**
+     * A timestamp in the READER's zone: `MM-DD HH:MM:SS`, or `'—'` when the value is
+     * not a time at all.
+     *
+     * ONE implementation for the whole panel — the log rows and the checkpoint nodes
+     * above both call it. A panel that printed UTC in one place and local time in
+     * another would make two surfaces of the same session disagree by eight hours.
+     * @param at - ISO string or epoch milliseconds.
+     * @returns the local stamp, or `'—'`.
+     */
+    function localStamp(at) {
+      const stamp = typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
+      if (stamp === null || Number.isNaN(stamp.getTime())) return '—';
+      const pad = (value) => String(value).padStart(2, '0');
+      return pad(stamp.getMonth() + 1) + '-' + pad(stamp.getDate())
+        + ' ' + pad(stamp.getHours()) + ':' + pad(stamp.getMinutes()) + ':' + pad(stamp.getSeconds());
+    }
+
     /** The log endpoint. One route, so a typo cannot fork the contract. */
     const LOGS_ROUTE = '/lcm-insight/logs';
 
@@ -3015,15 +3262,11 @@ window.__ModuleLoader__.load({
      * @returns `MM-DD HH:MM:SS` in local time, or `'—'`.
      */
     function logTime(at) {
-      const stamp = typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
-      if (stamp === null || Number.isNaN(stamp.getTime())) return '—';
-      // The reader's OWN clock. A log is read while correlating it with what happened on
-      // this machine, and the endpoint stamps UTC: printing that verbatim is eight hours
-      // off in the zone this deployment runs in. The exact instant stays on the row's
-      // title (see {@link logIso}) so nothing is lost by localizing the face.
-      const pad = (value) => String(value).padStart(2, '0');
-      return pad(stamp.getMonth() + 1) + '-' + pad(stamp.getDate())
-        + ' ' + pad(stamp.getHours()) + ':' + pad(stamp.getMinutes()) + ':' + pad(stamp.getSeconds());
+      // One formatter for the whole panel: see {@link localStamp}. A log is read while
+      // correlating it with what happened on this machine, and the endpoint stamps UTC,
+      // so pressing that verbatim reads eight hours off in Asia/Shanghai. The exact
+      // instant stays on the row's title (see {@link logIso}).
+      return localStamp(at);
     }
 
     /**
