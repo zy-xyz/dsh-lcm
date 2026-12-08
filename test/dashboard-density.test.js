@@ -432,14 +432,20 @@ test("the narrow layout renders a compact overview and a depth pager instead of 
   assert.equal(classes(mob, "lcmi-graph").length, 0, "no wide SVG in the narrow tree");
   assert.equal(classes(mob, "lcmi-graph-scroll").length, 0, "no two-axis scroll box either");
 
-  // Bounded overview: ONE small svg, one dot per checkpoint, described for AT.
+  // Bounded overview: ONE small svg, ONE band per layout column; height encodes the
+  // column count. A dot per node is the bug this replaces: at 100+ nodes per column a
+  // dot shrinks under one CSS pixel and the overview reads as hairlines.
   const svgs = all(mob, (el) => el.type === "svg");
   assert.equal(svgs.length, 1, "a single overview drawing");
   assert.equal(svgs[0].props.role, "img");
   assert.match(svgs[0].props["aria-label"], /graphOverview/u);
-  const dots = all(mob, (el) => typeof el.props?.className === "string" && el.props.className.split(/\s+/u)[0] === "lcmi-gmini-dot");
-  assert.equal(dots.length, 7, "every checkpoint is a dot");
-  assert.equal(dots.filter((el) => el.props["data-window"] === "true").length, 2, "window roots are encoded");
+  const bands = all(mob, (el) => typeof el.props?.className === "string" && el.props.className.split(/\s+/u)[0] === "lcmi-gmini-col");
+  assert.equal(bands.length, 2, "one band per layout column");
+  assert.equal(bands.filter((el) => String(el.props.className).includes("is-window")).length, 1, "the window column is solid");
+  assert.equal(bands.filter((el) => String(el.props.className).includes("is-absorbed")).length, 1, "the absorbed column is muted");
+  const heights = bands.map((el) => el.props.height);
+  assert.ok(heights.every((h) => h >= graph.MINI.minBand), "a band never disappears: " + heights);
+  assert.ok(Math.max(...heights) > Math.min(...heights), "height encodes the count");
   // The two states are spelled out, because the overview is only dots.
   const legend = classes(mob, "lcmi-glegend")[0];
   assert.match(JSON.stringify(legend), /is-mob-window/u);
@@ -757,6 +763,29 @@ test("the mobile mini-map hides the dense hairball and reveals only the selected
   assert.equal(classes(mini(null), "lcmi-gmini-link").length, 0, "an unselected overview shows the checkpoint distribution without crossing lines");
   assert.equal(classes(mini(21), "lcmi-gmini-link").length, 5, "selecting a rollup exposes its five direct relationships");
   assert.equal(classes(mini(11), "lcmi-gmini-link").length, 1, "selecting a leaf exposes only its direct parent link");
+  // The selected node rides ON its band as a full-band-width tick, not a sub-pixel dot.
+  const withMark = mini(21);
+  assert.equal(classes(withMark, "lcmi-gmini-mark").length, 1, "the selected node draws a band-width tick");
+  assert.ok(classes(withMark, "lcmi-gmini-col").some((el) => String(el.props.className).includes("is-selcol")),
+    "its column band brightens");
+});
+
+test("overview bands answer the first screen: tap a band to jump to its column", () => {
+  // The band replaces the dot lattice; it must stay interactive at the level it can
+  // answer for: tapping the depth-1 band pages to that column like its chip does.
+  const graph = graphHarness();
+  graph.render(graphData());
+  let tree = graph.render(graphData());
+  const mob = classes(tree, "lcmi-gmobile")[0];
+  const miniBands = classes(classes(mob, "lcmi-gmini")[0], "lcmi-gmini-col");
+  assert.equal(miniBands.length, 2, "two bands for two columns");
+  assert.equal(typeof miniBands[1].props.onClick, "function", "bands are tappable");
+  miniBands[1].props.onClick();
+  tree = graph.render(graphData());
+  const chips = classes(classes(tree, "lcmi-gmobile")[0], "lcmi-gdepth");
+  assert.equal(chips[1].props["aria-pressed"], "true", "the band tap selected that column");
+  assert.match(CLIENT, /flex-wrap: wrap; gap: 6px; padding: 1px 0 3px;/u,
+    "column chips wrap instead of hiding later columns behind a horizontal overflow");
 });
 
 test("the overview stays bounded: a 300-node, five-depth DAG is still one small picture", () => {
@@ -782,27 +811,13 @@ test("the overview stays bounded: a 300-node, five-depth DAG is still one small 
   const [, , width, height] = svg.props.viewBox.split(" ").map(Number);
   assert.ok(height <= 64, "the overview height is capped, got " + height);
   assert.ok(height / width <= 0.7, "so it stays a landscape picture, got " + (height / width).toFixed(2));
-  const dots = all(mob, (el) => typeof el.props?.className === "string"
-    && el.props.className.split(/\s+/u)[0] === "lcmi-gmini-dot");
-  assert.equal(dots.length, total, "every node is a dot");
-  const byColumn = new Map();
-  for (const dot of dots) {
-    const column = String(dot.props.cx);
-    const nodes = byColumn.get(column) ?? [];
-    nodes.push(dot);
-    byColumn.set(column, nodes);
-  }
-  for (const nodes of byColumn.values()) {
-    nodes.sort((a, b) => a.props.cy - b.props.cy);
-    for (let i = 0; i < nodes.length; i += 1) {
-      const radius = nodes[i].props.r;
-      assert.ok(radius <= graph.MINI.maxRowH * 0.42, "dot radius follows row pitch without a fixed minimum");
-      if (i > 0) {
-        const pitch = nodes[i].props.cy - nodes[i - 1].props.cy;
-        assert.ok(radius + nodes[i - 1].props.r < pitch, "dense checkpoints remain visually separate, pitch=" + pitch);
-      }
-    }
-  }
+  const bands = all(mob, (el) => typeof el.props?.className === "string"
+    && el.props.className.split(/\s+/u)[0] === "lcmi-gmini-col");
+  assert.equal(bands.length, 4, "one band per depth — not one dot per node");
+  // Band heights cap at the plot height: the 240-node column does NOT stretch the svg.
+  const heights = bands.map((el) => el.props.height);
+  assert.ok(Math.max(...heights) <= graph.MINI.h - graph.MINI.pad * 2, "bands cap at the plot height");
+  assert.ok(Math.min(...heights) >= graph.MINI.minBand, "and never vanish: " + heights);
   const chips = classes(mob, "lcmi-gdepth");
   assert.equal(chips.length, 4, "one chip per depth");
   assert.ok(classes(mob, "lcmi-gcard").length <= graph.MOBILE_PAGE, "a page never exceeds the page size");

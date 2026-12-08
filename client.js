@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
         graphColumnSwitch: 'Switch layout column',
         graphPrev: 'Previous page',
         graphNext: 'Next page',
-        graphMobileHint: 'Every dot is a checkpoint, left to right by layout column. Pick a column to page through its nodes; tap one for its numbers and direct links.',
+        graphMobileHint: 'Each band is one layout column; its height is how many checkpoints the column holds. Pick a band or a column chip to page through its nodes; tap a node for its numbers and direct links.',
         layerPrefix: 'compression layer',
         layerSuffix: '',
         columnLabel: 'col',
@@ -217,7 +217,7 @@ window.__ModuleLoader__.load({
         graphColumnSwitch: '切换布局列',
         graphPrev: '上一页',
         graphNext: '下一页',
-        graphMobileHint: '每个点是一个检查点，从左到右按布局列排列。选一列逐页翻节点；点节点看数字，并只高亮它的直接关系。',
+        graphMobileHint: '每条竖带是一个布局列，高度=该列检查点数。选竖带或列标签逐页翻节点；点节点看数字，并只高亮它的直接关系。',
         layerPrefix: '压缩第',
         layerSuffix: ' 层',
         columnLabel: '列',
@@ -834,7 +834,18 @@ window.__ModuleLoader__.load({
          a fifth of a 667 px phone screen instead of a third, which is what keeps the
          first node card visible without scrolling. */
       .lcmi-gmini svg { display: block; width: 100%; height: auto; max-height: 140px; }
-      .lcmi-gmini-band { fill: var(--dsw-alias-bg-layer-2); }
+      /* The overview is column BANDS now: height is the checkpoint count. Solid = the
+         column still holds window roots, muted = fully absorbed; the column being paged
+         gets an outline and the column holding the selected node a brighter fill. */
+      .lcmi-gmini-col { fill: var(--dsw-alias-border-l4, var(--dsw-alias-label-secondary)); opacity: .65; cursor: pointer; }
+      .lcmi-gmini-col.is-window { fill: var(--dsw-alias-brand-primary); opacity: .95; }
+      .lcmi-gmini-col.is-absorbed { fill: var(--dsw-alias-border-l4, var(--dsw-alias-label-secondary)); opacity: .55; }
+      .lcmi-gmini-col.is-active { stroke: var(--dsw-alias-label-primary); stroke-width: .8; }
+      .lcmi-gmini-col.is-selcol { opacity: 1; }
+      .lcmi-gmini-col:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+      /* The selected node rides ON its column band: a full-band-width tick, readable at
+         one glance, unlike a sub-pixel dot. */
+      .lcmi-gmini-mark { fill: var(--dsw-alias-brand-primary); stroke: var(--dsw-alias-bg-base); stroke-width: .5; }
       .lcmi-gmini-link {
         fill: none;
         stroke: color-mix(in srgb, var(--dsw-alias-label-secondary) 30%, transparent);
@@ -843,20 +854,18 @@ window.__ModuleLoader__.load({
       .lcmi-gmini-link[data-active='true'] {
         stroke: var(--dsw-alias-brand-primary); stroke-width: 0.8;
       }
-      .lcmi-gmini-dot { fill: var(--dsw-alias-border-l4, var(--dsw-alias-label-secondary)); opacity: .75; }
-      .lcmi-gmini-dot[data-window='true'] { fill: var(--dsw-alias-brand-primary); opacity: 1; }
-      .lcmi-gmini-dot.is-selected { stroke: var(--dsw-alias-brand-primary); stroke-width: 0.9; opacity: 1; }
-      /* The mini-map's legend swatches copy the DOTS, not the desktop boxes: on this
-         surface a solid dot is in-window and a muted one was absorbed. */
+      /* The mini-map's legend swatches copy the BANDS, not the desktop boxes: a solid
+         band is a column still holding window roots, a muted one was absorbed. */
       .lcmi-glegend i.is-mob-window { background: var(--dsw-alias-brand-primary); opacity: 1; }
       .lcmi-glegend i.is-mob-absorbed {
-        background: var(--dsw-alias-border-l4, var(--dsw-alias-label-secondary)); opacity: .75;
+        background: var(--dsw-alias-border-l4, var(--dsw-alias-label-secondary)); opacity: .65;
       }
       .lcmi-gdepths {
-        display: flex; gap: 6px; overflow-x: auto; padding: 1px 0 3px;
-        scrollbar-width: none;
+        /* Wrapped rows, not a hidden horizontal overflow: on the porting session seven
+           chips measured 490 px against a 438 px row, so the last column was UNREACHABLE.
+           Every column must be tappable from the first screen. */
+        display: flex; flex-wrap: wrap; gap: 6px; padding: 1px 0 3px;
       }
-      .lcmi-gdepths::-webkit-scrollbar { display: none; }
       .lcmi-gdepth {
         appearance: none; font: inherit; cursor: pointer; flex: none;
         display: inline-flex; align-items: center; gap: 5px;
@@ -1286,7 +1295,9 @@ window.__ModuleLoader__.load({
         if (na && nb) return 0;
         if (na) return 1;
         if (nb) return -1;
-        if (numeric) return (Number(va) - Number(vb)) * factor;
+        // A string cell ('fallback') in a numeric column must not poison the sort
+        // with a NaN comparator: fall back to keeping the current order.
+        if (numeric) return ((Number(va) - Number(vb)) || 0) * factor;
         return String(va).localeCompare(String(vb)) * factor;
       });
     }
@@ -1739,8 +1750,9 @@ window.__ModuleLoader__.load({
     /** How many node cards one mobile page holds: enough to compare, few enough to page. */
     const MOBILE_PAGE = 4;
 
-    /** Mini-map geometry, in viewBox units. The picture is width-normalised. */
-    const MINI = { w: 100, pad: 6, maxRowH: 5, maxHeight: 52, r: 1.7 };
+    /** Mini-map geometry, in viewBox units: band columns on a FIXED 64-unit height, so
+        band widths and the touch target stay constant whatever the tree holds. */
+    const MINI = { w: 100, h: 64, pad: 6, minBand: 4, bandW: 6 };
 
     /**
      * Group laid-out nodes by depth, for the narrow-viewport pager.
@@ -1813,7 +1825,7 @@ window.__ModuleLoader__.load({
           : h('title', null,
               'seq ' + node.seq + ' · ' + instant + ' · ' + layerText(node, t) + ' · '
               + t(nodeKindKey(node)) + ' · ' + t('absorbedRaw') + ' ' + (node.rawMessages ?? 0) + ' · '
-              + t('sourceSpan') + ' ' + node.span + ' → ' + t('kept') + ' ' + node.kept + ' ' + t('keptEst')),
+              + t('sourceSpan') + ' ' + node.span + ' → ' + t('keptEst') + ' ' + node.kept),
         h('text', { className: 'lcmi-gnode-seq', x: 7, y: 13 }, 'seq ' + node.seq),
         // The clock is what a reader looks for when correlating two checkpoints; a
         // missing stamp prints an em dash rather than a plausible-looking zero.
@@ -1916,54 +1928,83 @@ window.__ModuleLoader__.load({
      * of a poster, and the dots degrade into a dense tick row rather than overlapping
      * into an unreadable blob.
      */
-    function GraphMiniMap({ groups, activeDepth, selected, t }) {
-      const tallest = groups.reduce((max, group) => Math.max(max, group.nodes.length), 1);
-      const rowH = Math.min(MINI.maxRowH, MINI.maxHeight / tallest);
-      // Never impose a minimum radius: in a dense column even 0.6 viewBox units is wider
-      // than the row pitch, so adjacent checkpoints merge into one solid vertical bar.
-      const radius = Math.min(MINI.r, rowH * 0.42);
-      const height = MINI.pad * 2 + tallest * rowH;
+    function GraphMiniMap({ groups, activeDepth, selected, onSelectDepth, t }) {
+      // A column-density BAND chart, not a dot lattice. Real sessions put 100+ checkpoints
+      // into one layout column; a dot per node at phone width then shrinks under one CSS
+      // pixel and the whole overview reads as a set of vertical hairlines (measured:
+      // 0.88 px dots, 1.04 px pitch on a 347-node session). What the first screen must
+      // answer — which columns exist, how big each is, which is being read — survives a
+      // one-dimensional height encoding; the per-node relations stay pointwise (below).
+      const viewH = MINI.h;
+      const maxH = viewH - MINI.pad * 2;
       const span = MINI.w - MINI.pad * 2;
       const step = groups.length <= 1 ? 0 : span / (groups.length - 1);
       const xAt = (column) => (groups.length <= 1 ? MINI.w / 2 : MINI.pad + column * step);
-      const middle = MINI.pad + (height - MINI.pad * 2) / 2;
-      const position = new Map();
+      // Height is the COUNT, floored so a 1-node column stays visible and capped at the
+      // plot height; linear, so relative column sizes stay comparable.
+      const tallest = groups.reduce((max, group) => Math.max(max, group.nodes.length), 1);
+      const bandH = (count) => Math.min(maxH, Math.max(MINI.minBand, count * maxH / tallest));
+      const baseline = viewH - MINI.pad;
+      const selectedGroup = selected === null || selected === undefined
+        ? null
+        : groups.find((group) => group.nodes.some((node) => node.seq === selected)) ?? null;
+      const activeColumn = groups.findIndex((group) => group.depth === activeDepth);
+      const total = groups.reduce((sum, group) => sum + group.nodes.length, 0);
+      // The ONE pointwise relation read: the selected node and its direct links. The band
+      // carries the distribution; the marker and edges carry the exact structure, drawn
+      // only for the selection so 300+ edges never fan into a hairball.
+      const marker = new Map();
       groups.forEach((group, column) => {
         const count = group.nodes.length;
+        const h = bandH(count);
         group.nodes.forEach((node, row) => {
-          position.set(node.seq, { x: xAt(column), y: middle + (row - (count - 1) / 2) * rowH });
+          const y = count <= 1 ? baseline - h / 2 : baseline - (h * (row + 0.5) / count);
+          marker.set(node.seq, { x: xAt(column), y, column });
         });
       });
-      // The overview is a distribution map, not the edge-reading surface: every edge at
-      // once creates a dense fan/hairball on phone-size coordinates (the full relation
-      // graph remains on desktop). Selecting a node reveals only its direct links, keeping
-      // the relationships exact without laying every branch over every other branch.
       const links = [];
       if (selected !== null && selected !== undefined) {
         for (const group of groups) {
           for (const node of group.nodes) {
             for (const child of node.children ?? []) {
               if (node.seq !== selected && child.seq !== selected) continue;
-              const from = position.get(node.seq);
-              const to = position.get(child.seq);
+              const from = marker.get(node.seq);
+              const to = marker.get(child.seq);
               if (from === undefined || to === undefined) continue;
               links.push({ d: 'M' + from.x + ',' + from.y + 'L' + to.x + ',' + to.y, from: node.seq, to: child.seq });
             }
           }
         }
       }
-      const activeColumn = groups.findIndex((group) => group.depth === activeDepth);
-      const total = groups.reduce((sum, group) => sum + group.nodes.length, 0);
+      const selectedAt = selected === null || selected === undefined ? undefined : marker.get(selected);
       return h('div', { className: 'lcmi-gmini' },
         h('svg', {
-          viewBox: '0 0 ' + MINI.w + ' ' + height,
+          viewBox: '0 0 ' + MINI.w + ' ' + viewH,
           preserveAspectRatio: 'xMidYMid meet',
           role: 'img',
           'aria-label': t('graphOverview') + ': ' + groups.length + ' ' + t('depths') + ', ' + total + ' ' + t('nodes')
         },
-          activeColumn < 0 ? null : h('rect', {
-            className: 'lcmi-gmini-band',
-            x: xAt(activeColumn) - 4, y: 0, width: 8, height, rx: 2
+          groups.map((group, column) => {
+            const bh = bandH(group.nodes.length);
+            const anyInWindow = group.nodes.some((node) => node.inWindow);
+            const isActive = column === activeColumn;
+            const isSelectedColumn = selectedGroup !== null && selectedGroup === group;
+            return h('rect', {
+              key: 'band' + group.depth,
+              className: 'lcmi-gmini-col'
+                + (anyInWindow ? ' is-window' : ' is-absorbed')
+                + (isActive ? ' is-active' : '')
+                + (isSelectedColumn ? ' is-selcol' : ''),
+              'data-column': String(group.depth),
+              x: xAt(column) - MINI.bandW / 2,
+              y: baseline - bh,
+              width: MINI.bandW,
+              height: bh,
+              rx: 1.5,
+              // Tapping a band jumps to that column, same as its chip: the overview is
+              // interactive at the level it can answer for.
+              onClick: () => onSelectDepth(group.depth)
+            });
           }),
           links.map((link) => h('path', {
             key: link.from + '-' + link.to,
@@ -1971,16 +2012,16 @@ window.__ModuleLoader__.load({
             'data-active': 'true',
             d: link.d
           })),
-          groups.map((group) => group.nodes.map((node) => {
-            const at = position.get(node.seq);
-            return h('circle', {
-              key: node.seq,
-              className: 'lcmi-gmini-dot' + (selected === node.seq ? ' is-selected' : ''),
-              'data-window': node.inWindow ? 'true' : 'false',
-              cx: at.x, cy: at.y,
-              r: selected === node.seq ? radius * 1.7 : radius
-            });
-          }))
+          selectedAt === undefined
+            ? null
+            : h('rect', {
+                className: 'lcmi-gmini-mark',
+                x: selectedAt.x - MINI.bandW / 2 - 1.5,
+                y: selectedAt.y - 1.5,
+                width: MINI.bandW + 3,
+                height: 3,
+                rx: 1
+              })
         )
       );
     }
@@ -2176,7 +2217,14 @@ window.__ModuleLoader__.load({
               })
         ),
         h('div', { className: 'lcmi-gmobile' },
-          h(GraphMiniMap, { groups, activeDepth, selected, t }),
+          h(GraphMiniMap, {
+            groups,
+            activeDepth,
+            selected,
+            // Bands jump to a column, exactly like the chips below them.
+            onSelectDepth: (depth) => setMob({ depth, page: 0 }),
+            t
+          }),
           // The overview is dots, so the two states have to be spelled out here: a
           // filled dot is a checkpoint still in the window, a muted one was absorbed.
           h('div', { className: 'lcmi-glegend' },
