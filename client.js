@@ -39,6 +39,11 @@ window.__ModuleLoader__.load({
         stale: 'stale',
         refresh: 'Refresh',
         graphHint: 'Each box is a checkpoint; a box with several lines into it is a rollup of those checkpoints. A box with a solid left edge is still in the context window; a dimmed one was folded into the box on its left and takes no room any more.',
+        graphOverview: 'Structure overview',
+        graphDepthSwitch: 'Switch depth',
+        graphPrev: 'Previous page',
+        graphNext: 'Next page',
+        graphMobileHint: 'Every dot is a checkpoint, left to right by depth. Pick a depth to page through its nodes; tap one for its numbers.',
         depth: 'depth',
         inWindow: 'in window',
         absorbed: 'compacted away',
@@ -81,6 +86,12 @@ window.__ModuleLoader__.load({
         embedComplete: 'all recent sessions',
         embedOff: 'The vector layer is off for this profile, so there is nothing to measure.',
         embedCoverage: 'Coverage',
+        embedFirstNote: 'Measured against the vector cache for this session: "embedded" means a vector exists for that exact text and model, and a gap is work not done — not a failure rate.',
+        embedDetailTitle: 'Embedding details',
+        embedUnavailable: 'coverage not measured for this session yet',
+        embedWeakest: 'Lowest coverage',
+        embedRoute: 'Vector route',
+        embedDimensions: 'Dimensions',
         unreadable: 'unreadable',
         config: 'Config',
         configUnset: 'not set',
@@ -177,6 +188,11 @@ window.__ModuleLoader__.load({
         stale: '已断开',
         refresh: '刷新',
         graphHint: '每个方块是一个检查点；多条线汇入的方块是把它们合并的凝聚节点。带左侧竖条的是仍在上下文窗口里的节点，变暗的已被左侧节点吸收、不再占位置。',
+        graphOverview: '结构总览',
+        graphDepthSwitch: '切换深度',
+        graphPrev: '上一页',
+        graphNext: '下一页',
+        graphMobileHint: '每个点是一个检查点，从左到右按深度排列。选一个深度逐页翻它的节点，点节点看数字。',
         depth: '深度',
         inWindow: '窗口中',
         absorbed: '已压缩',
@@ -219,6 +235,12 @@ window.__ModuleLoader__.load({
         embedComplete: '近期会话已全部测完',
         embedOff: '本配置档未启用向量层，没有可测数据。',
         embedCoverage: '覆盖率',
+        embedFirstNote: '按本会话语料对向量缓存实测：「已嵌入」指该文本与模型确实存在向量文件；缺口是尚未做的活，不是失败率。',
+        embedDetailTitle: '嵌入明细',
+        embedUnavailable: '本会话覆盖率尚未测出',
+        embedWeakest: '覆盖率最低的会话',
+        embedRoute: '向量路由',
+        embedDimensions: '向量维度',
         unreadable: '个不可读',
         estimated: '正文 token 为估算，跨度为引擎记录。',
         noPressure: '本进程未加载任何会话，实时压力不可用。',
@@ -625,6 +647,16 @@ window.__ModuleLoader__.load({
       .lcmi-close:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); }
       .lcmi-close:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
       .lcmi-table td.num { text-align: right; }
+      /* A wide table scrolls INSIDE its card instead of being clipped by it: every
+         column stays reachable on a phone without the card itself moving sideways,
+         and no column is dropped to make it fit. */
+      .lcmi-table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+      .lcmi-table-scroll > .lcmi-table { min-width: 100%; }
+      @media (max-width: 559px) {
+        /* Below the breakpoint the columns need room to stay readable, so the table
+           keeps its natural width and the wrapper scrolls it. */
+        .lcmi-table-scroll > .lcmi-table { min-width: 480px; }
+      }
       .lcmi-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 
       /* ── high-density additions ───────────────────────────────────────── */
@@ -683,6 +715,156 @@ window.__ModuleLoader__.load({
       .lcmi-bullet-tick { position: absolute; top: 0; right: 0; width: 2px; height: 100%; background: var(--dsw-alias-label-secondary); opacity: .6; }
       .lcmi-comp { display: flex; height: 14px; border-radius: 3px; overflow: hidden; background: var(--dsw-alias-bg-layer-2); }
       .lcmi-comp > i { display: block; height: 100%; }
+
+      /* ── responsive structure view ─────────────────────────────────────── */
+      /* The node-link drawing is the DESKTOP read and is deliberately not reflowed:
+         at 118 px a node box stays legible, and a 59-checkpoint DAG is wider than any
+         panel. On a phone that same box costs the reader two-axis scrolling to see a
+         fragment of the picture, so below 560 px the panel renders a compact overview
+         plus a depth pager instead of a shrunken drawing. BOTH trees exist in the DOM
+         and a media query picks one, so no resize listener is involved and a viewport
+         change keeps the reader's depth, page and selected node. */
+      .lcmi-gdesktop { display: flex; flex-direction: column; gap: 8px; }
+      .lcmi-gmobile { display: none; }
+      @media (max-width: 559px) {
+        .lcmi-gdesktop { display: none; }
+        .lcmi-gmobile { display: flex; flex-direction: column; gap: 8px; }
+      }
+      .lcmi-gmini {
+        border: var(--lcmi-line); border-radius: var(--lcmi-radius-tile);
+        background: var(--dsw-alias-bg-base); padding: 4px 6px;
+      }
+      /* Capped hard: the overview is a map, not the reading surface. At 140 px it costs
+         a fifth of a 667 px phone screen instead of a third, which is what keeps the
+         first node card visible without scrolling. */
+      .lcmi-gmini svg { display: block; width: 100%; height: auto; max-height: 140px; }
+      .lcmi-gmini-band { fill: var(--dsw-alias-bg-layer-2); }
+      .lcmi-gmini-link {
+        fill: none;
+        stroke: color-mix(in srgb, var(--dsw-alias-label-secondary) 30%, transparent);
+        stroke-width: 0.5;
+      }
+      .lcmi-gmini-dot { fill: var(--dsw-alias-border-l4, var(--dsw-alias-label-secondary)); opacity: .75; }
+      .lcmi-gmini-dot[data-window='true'] { fill: var(--dsw-alias-brand-primary); opacity: 1; }
+      .lcmi-gmini-dot.is-selected { stroke: var(--dsw-alias-brand-primary); stroke-width: 0.9; opacity: 1; }
+      /* The mini-map's legend swatches copy the DOTS, not the desktop boxes: on this
+         surface a solid dot is in-window and a muted one was absorbed. */
+      .lcmi-glegend i.is-mob-window { background: var(--dsw-alias-brand-primary); opacity: 1; }
+      .lcmi-glegend i.is-mob-absorbed {
+        background: var(--dsw-alias-border-l4, var(--dsw-alias-label-secondary)); opacity: .75;
+      }
+      .lcmi-gdepths {
+        display: flex; gap: 6px; overflow-x: auto; padding: 1px 0 3px;
+        scrollbar-width: none;
+      }
+      .lcmi-gdepths::-webkit-scrollbar { display: none; }
+      .lcmi-gdepth {
+        appearance: none; font: inherit; cursor: pointer; flex: none;
+        display: inline-flex; align-items: center; gap: 5px;
+        padding: 4px 9px; min-height: 28px; font-size: 11px;
+        border: 1px solid var(--dsw-alias-border-l1); border-radius: 999px;
+        background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary);
+        font-variant-numeric: tabular-nums;
+      }
+      .lcmi-gdepth:hover { color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-border-l2); }
+      .lcmi-gdepth[aria-pressed='true'] {
+        color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-brand-primary);
+      }
+      .lcmi-gdepth b { font-weight: 600; }
+      .lcmi-gdepth:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+      .lcmi-gcards { display: flex; flex-direction: column; gap: 6px; }
+      .lcmi-gcard {
+        border: var(--lcmi-line); border-radius: var(--lcmi-radius-tile);
+        background: var(--dsw-alias-bg-layer-1); overflow: hidden;
+      }
+      .lcmi-gcard[data-selected='true'] { border-color: var(--dsw-alias-brand-primary); }
+      .lcmi-gcard-head {
+        appearance: none; width: 100%; font: inherit; cursor: pointer; text-align: left;
+        display: flex; align-items: center; gap: 8px; padding: 6px 9px; min-height: 34px;
+        background: none; border: 0; color: var(--dsw-alias-label-primary);
+      }
+      .lcmi-gcard-head:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+      .lcmi-gcard-seq { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+      .lcmi-gcard-meta {
+        margin-left: auto; font-size: 11px; color: var(--dsw-alias-label-secondary);
+        font-variant-numeric: tabular-nums;
+      }
+      .lcmi-gtag {
+        font-size: 10px; padding: 1px 5px; border-radius: 3px;
+        border: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary);
+      }
+      .lcmi-gtag[data-state='window'] {
+        border-color: transparent;
+        background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent);
+        color: var(--dsw-alias-label-primary);
+      }
+      .lcmi-gtag[data-state='fallback'] {
+        color: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary);
+      }
+      .lcmi-gcard-body { padding: 0 9px 7px; }
+      .lcmi-gcard-body[hidden] { display: none; }
+      .lcmi-gpage {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        font-size: 11px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums;
+      }
+      .lcmi-gpage-btn {
+        appearance: none; font: inherit; font-size: 11px; cursor: pointer;
+        padding: 3px 12px; min-height: 26px; border-radius: var(--lcmi-radius-tile);
+        border: var(--lcmi-line); background: var(--dsw-alias-bg-base);
+        color: var(--dsw-alias-label-primary);
+      }
+      .lcmi-gpage-btn:disabled { opacity: .4; cursor: default; }
+      .lcmi-gpage-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+      /* Placed after component base rules so their default 26–34 px heights do not
+         override the 44 px touch target inside the narrow viewport. */
+      @media (max-width: 559px) {
+        .lcmi-gmobile .lcmi-gdepth, .lcmi-gmobile .lcmi-gcard-head, .lcmi-gmobile .lcmi-gpage-btn { min-height: 44px; min-width: 44px; }
+      }
+
+      /* ── embedding summary: one headline figure, three facts, one bar ───── */
+      /* The session view's first screen answers "is this session embedded?" with the
+         coverage figure first and the three counts beside it: they are the same
+         measurement at two levels, so they must not compete for the eye. */
+      .lcmi-embed-strip { display: flex; flex-direction: column; gap: 8px; }
+      .lcmi-embed-lead {
+        display: flex; align-items: flex-end; gap: 14px; flex-wrap: wrap;
+        justify-content: space-between;
+      }
+      .lcmi-embed-lead .k { color: var(--dsw-alias-label-secondary); font-size: 11px; font-weight: 600; }
+      .lcmi-embed-lead .v {
+        font-size: 22px; font-weight: 600; line-height: 1.15;
+        font-variant-numeric: tabular-nums; letter-spacing: -0.01em;
+      }
+      .lcmi-embed-lead .v[data-unavailable='true'] { color: var(--dsw-alias-label-secondary); font-weight: 400; }
+      .lcmi-embed-kpis { display: flex; gap: 6px; flex-wrap: wrap; }
+      .lcmi-kpi {
+        display: inline-flex; flex-direction: column; gap: 1px; min-width: 64px;
+        border: var(--lcmi-line); border-radius: var(--lcmi-radius-tile);
+        background: var(--dsw-alias-bg-layer-2); padding: 3px 8px;
+      }
+      .lcmi-kpi .k { font-size: 10px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+      .lcmi-kpi .v { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+      /* An unmeasured bar is dashed and carries NO fill: a 0 px fill is a claim that
+         nothing is embedded, which is a different statement from "not measured". */
+      .lcmi-embedbar[data-unknown='true'] { border-style: dashed; }
+      .lcmi-metrics {
+        display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+        gap: 2px 14px; margin-top: 2px;
+      }
+      .lcmi-metric {
+        display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+        padding: 4px 0; border-bottom: 1px dashed var(--dsw-alias-border-l1);
+      }
+      .lcmi-metric .k { font-size: 11px; color: var(--dsw-alias-label-secondary); }
+      .lcmi-metric .v { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+      .lcmi-metric .v[data-unavailable='true'] { font-weight: 400; color: var(--dsw-alias-label-secondary); }
+      .lcmi-covcell { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
+      .lcmi-covcell .lcmi-bar { width: 46px; flex: none; }
+      .lcmi-covcell .lcmi-bar > i { background: var(--dsw-alias-state-success-primary, #3fa89b); }
+      .lcmi-section {
+        font-size: 11px; color: var(--dsw-alias-label-secondary);
+        margin: 10px 0 2px; letter-spacing: .02em;
+      }
     `;
 
     function Style() {
@@ -1088,17 +1270,41 @@ window.__ModuleLoader__.load({
     function EmbeddingPanel({ data, t }) {
       const embedding = data.embedding;
       const cache = data.vectors ?? [];
-      const bytes = cache.reduce((total, family) => total + family.bytes, 0);
-      const entries = cache.reduce((total, family) => total + family.entries, 0);
+      // The cache rows come from the vector directory listing, and a listing is not a
+      // contract: a family written by an older shape can arrive without `bytes` or
+      // `entries`. Summing those with a 0 initial value produced "NaN MB"; the total
+      // is UNKNOWN instead, and the tile says so rather than inventing a figure.
+      const sumField = (field) => {
+        if (cache.length === 0) return 0;
+        let total = 0;
+        for (const family of cache) {
+          const value = family[field];
+          if (!Number.isFinite(value)) return null;
+          total += value;
+        }
+        return total;
+      };
+      const bytes = sumField('bytes');
+      const entries = sumField('entries');
 
       if (embedding === undefined || embedding.enabled === false) {
         return h('div', { className: 'lcmi-note' }, t('embedOff'));
       }
 
       const share = embedding.candidates === 0 ? null : embedding.embedded / embedding.candidates;
+      // "measured / total" is only a ratio when both arrive; upstream can omit them.
+      const measured = Number.isFinite(embedding.measured) && Number.isFinite(embedding.total) ? true : null;
+      // `null · nulld` is a fabricated route string: print it only when both halves do.
+      const route = embedding.model === null || embedding.model === undefined
+        || embedding.dim === null || embedding.dim === undefined
+        ? null
+        : embedding.model + ' · ' + embedding.dim + 'd';
+      // Weakest measured coverage first: those sessions have the most work left. An
+      // UNMEASURED row is not 0 %, so it sorts to the bottom instead of posing as the
+      // weakest session — the column then prints an em dash for it, not a figure.
       const rows = data.perSession
         .filter((row) => row.embedCandidates !== null && row.embedCandidates > 0)
-        .sort((a, b) => (a.embedCoverage ?? 0) - (b.embedCoverage ?? 0))
+        .sort((a, b) => (a.embedCoverage ?? 2) - (b.embedCoverage ?? 2))
         .slice(0, 10);
 
       return h(React.Fragment, null,
@@ -1106,37 +1312,130 @@ window.__ModuleLoader__.load({
           h(Stat, { label: t('embedCandidates'), value: tok(embedding.candidates), note: t('embedCorpus') }),
           h(Stat, { label: t('embedEmbedded'), value: tok(embedding.embedded), note: share === null ? '—' : pct(share) }),
           h(Stat, { label: t('embedPending'), value: tok(embedding.pending), note: t('embedWork') }),
-          h(Stat, { label: t('embedCache'), value: tok(entries), note: (bytes / 1048576).toFixed(1) + ' MB' }),
+          h(Stat, {
+            label: t('embedCache'),
+            value: tok(entries),
+            // Both halves come from the same listing: if either is missing the pair is
+            // unknown, and a byte count derived from a missing field is not a byte count.
+            note: bytes === null || entries === null ? t('obsUnavailable') : (bytes / 1048576).toFixed(1) + ' MB'
+          }),
           h(Stat, {
             label: t('embedMeasured'),
-            value: embedding.measured + '/' + embedding.total,
-            note: embedding.measured < embedding.total ? t('embedMeasuring') : t('embedComplete')
+            value: measured === null ? '—' : embedding.measured + '/' + embedding.total,
+            note: measured === null
+              ? t('obsUnavailable')
+              : (embedding.measured < embedding.total ? t('embedMeasuring') : t('embedComplete'))
           })
         ),
-        h('div', { className: 'lcmi-embedbar', title: pct(share) },
-          h('div', { className: 'lcmi-embedbar-fill lcmi-anim-stacked', style: { width: (share ?? 0) * 100 + '%' } })
+        // A null share is an unmeasured corpus, not an empty one: the bar goes dashed
+        // and carries no fill at all, because a zero-width fill still reads as "0 %".
+        h('div', {
+          className: 'lcmi-embedbar',
+          'data-unknown': share === null ? 'true' : 'false',
+          role: 'img',
+          'aria-label': t('embedCoverage') + ' ' + (share === null ? t('obsUnavailable') : pct(share)),
+          title: share === null ? t('obsUnavailable') : pct(share)
+        },
+          share === null
+            ? null
+            : h('div', { className: 'lcmi-embedbar-fill lcmi-anim-stacked', style: { width: share * 100 + '%' } })
         ),
         h('div', { className: 'lcmi-legend' },
           h('span', null, h('i', { style: { background: SERIES[1] } }), t('embedEmbedded') + ' ' + tok(embedding.embedded)),
           h('span', null, h('i', { style: { background: 'var(--dsw-alias-bg-layer-2)' } }), t('embedPending') + ' ' + tok(embedding.pending)),
-          h('span', { className: 'lcmi-mono' }, embedding.model + ' · ' + embedding.dim + 'd')
+          h('span', { className: 'lcmi-mono' }, route === null ? t('obsUnavailable') : route)
         ),
         rows.length === 0
           ? null
-          : h('table', { className: 'lcmi-table', style: { marginTop: '8px' } },
-              h('thead', null, h('tr', null,
-                h('th', null, t('colSession')),
-                h('th', { className: 'num' }, t('embedCandidates')),
-                h('th', { className: 'num' }, t('embedEmbedded')),
-                h('th', { className: 'num' }, t('embedCoverage'))
-              )),
-              h('tbody', null, rows.map((row) => h('tr', { key: row.id },
-                h('td', { className: 'lcmi-session', title: row.title ?? row.id }, row.title ?? row.id.replace(/^session-/u, '').slice(0, 10)),
-                h('td', { className: 'num' }, tok(row.embedCandidates)),
-                h('td', { className: 'num' }, tok(row.embedEmbedded)),
-                h('td', { className: 'num' }, row.embedCoverage === null ? '—' : pct(row.embedCoverage))
-              )))
+          : h(React.Fragment, null,
+              // A labelled section, because the table answers a different question from
+              // the tiles above it: which sessions carry the remaining work.
+              h('div', { className: 'lcmi-section' }, t('embedWeakest')),
+              h('div', { className: 'lcmi-table-scroll' },
+                h('table', { className: 'lcmi-table', style: { marginTop: '2px' } },
+                  h('thead', null, h('tr', null,
+                    h('th', null, t('colSession')),
+                    h('th', { className: 'num' }, t('embedCandidates')),
+                    h('th', { className: 'num' }, t('embedEmbedded')),
+                    h('th', { className: 'num' }, t('embedCoverage'))
+                  )),
+                  h('tbody', null, rows.map((row) => h('tr', { key: row.id },
+                    h('td', { className: 'lcmi-session', title: row.title ?? row.id }, row.title ?? row.id.replace(/^session-/u, '').slice(0, 10)),
+                    h('td', { className: 'num' }, tok(row.embedCandidates)),
+                    h('td', { className: 'num' }, tok(row.embedEmbedded)),
+                    h('td', { className: 'num' },
+                      row.embedCoverage === null
+                        ? '—'
+                        : h('span', { className: 'lcmi-covcell' },
+                            // The bar is a second encoding of the same number, so a row's
+                            // gap is visible before the percentage is read.
+                            h('span', { className: 'lcmi-bar' },
+                              h('i', { style: { width: row.embedCoverage * 100 + '%' } })
+                            ),
+                            h('span', null, pct(row.embedCoverage))
+                          )
+                    )
+                  )))
+                )
+              )
             )
+      );
+    }
+
+    /**
+     * The session's embedding state, as the first thing the tab shows.
+     *
+     * One headline figure (coverage) with the three counts beside it, because those
+     * are the four facts a corpus's embedding state is made of and they are the same
+     * measurement at two levels — the ratio leads, the counts qualify it. An
+     * unmeasured corpus (no candidate text, so no ratio to compute) prints an em dash
+     * and a dashed, unfilled bar: "nothing to embed yet" must never read as 0 %.
+     * @param embedding - the session payload's `embedding` object.
+     * @param vectorModel - the route's model, or null when the vector layer is off.
+     * @param vectorDim - its dimension, or null.
+     * @returns the summary element tree.
+     */
+    function EmbeddingSummary({ embedding, vectorModel, vectorDim, t }) {
+      const share = embedding.coverage;
+      const unknown = share === null || share === undefined;
+      // The route is printed only when BOTH halves arrived: "null · nulld" is a
+      // fabricated string, and a missing dimension is not a dimension of zero.
+      const route = vectorModel === null || vectorModel === undefined
+        || vectorDim === null || vectorDim === undefined
+        ? null
+        : vectorModel + ' · ' + vectorDim + 'd';
+      const kpi = (label, value) => h('span', { className: 'lcmi-kpi' },
+        h('span', { className: 'k' }, label),
+        h('span', { className: 'v' }, value)
+      );
+      return h('div', { className: 'lcmi-embed-strip' },
+        h('div', { className: 'lcmi-embed-lead' },
+          h('div', null,
+            h('div', { className: 'k' }, t('embedCoverage')),
+            h('div', { className: 'v', 'data-unavailable': unknown ? 'true' : 'false' }, unknown ? '—' : pct(share))
+          ),
+          h('div', { className: 'lcmi-embed-kpis' },
+            kpi(t('embedCandidates'), tok(embedding.candidates)),
+            kpi(t('embedEmbedded'), tok(embedding.embedded)),
+            kpi(t('embedPending'), tok(embedding.pending))
+          )
+        ),
+        h('div', {
+          className: 'lcmi-embedbar',
+          'data-unknown': unknown ? 'true' : 'false',
+          role: 'img',
+          'aria-label': t('embedCoverage') + ' ' + (unknown ? t('obsUnavailable') : pct(share)),
+          title: unknown ? t('obsUnavailable') : pct(share)
+        },
+          unknown
+            ? null
+            : h('div', { className: 'lcmi-embedbar-fill lcmi-anim-stacked', style: { width: share * 100 + '%' } })
+        ),
+        h('div', { className: 'lcmi-legend' },
+          h('span', null, t('embedEmbedded') + ' ' + tok(embedding.embedded)),
+          h('span', null, t('embedPending') + ' ' + tok(embedding.pending)),
+          h('span', { className: 'lcmi-mono' }, route === null ? t('obsUnavailable') : route)
+        )
       );
     }
 
@@ -1191,6 +1490,36 @@ window.__ModuleLoader__.load({
       return { nodes, edges, width, height, rows: row };
     }
 
+    /** How many node cards one mobile page holds: enough to compare, few enough to page. */
+    const MOBILE_PAGE = 4;
+
+    /** Mini-map geometry, in viewBox units. The picture is width-normalised. */
+    const MINI = { w: 100, pad: 6, maxRowH: 5, maxHeight: 52, r: 1.7 };
+
+    /**
+     * Group laid-out nodes by depth, for the narrow-viewport pager.
+     *
+     * The order inside a depth is by seq — the order the engine wrote them, which is
+     * also what the desktop column shows top to bottom — so moving between the two
+     * trees never rearranges the subject the reader is looking at.
+     * @param nodes - laid-out nodes from {@link layoutGraph}.
+     * @returns `[{ depth, nodes }]`, shallowest first; every depth that has a node.
+     */
+    function depthGroups(nodes) {
+      const byDepth = new Map();
+      for (const node of nodes) {
+        const bucket = byDepth.get(node.depth);
+        if (bucket === undefined) byDepth.set(node.depth, [node]);
+        else bucket.push(node);
+      }
+      return [...byDepth.keys()]
+        .sort((a, b) => a - b)
+        .map((depth) => ({
+          depth,
+          nodes: byDepth.get(depth).slice().sort((a, b) => a.seq - b.seq)
+        }));
+    }
+
     /**
      * One checkpoint node.
      *
@@ -1238,79 +1567,147 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /** A node's numbers, shared by the desktop detail row and the mobile card body. */
+    function NodeFacts({ node, t }) {
+      return h('div', { className: 'lcmi-gdetail-row' },
+        h('span', null, t('depth') + ' ' + node.depth),
+        h('span', null, tok(node.span) + ' → ' + tok(node.kept)),
+        h('span', null, t('rawMessages') + ' ' + node.rawMessages),
+        h('span', null, String(node.children?.length ?? 0) + ' ' + t('children'))
+      );
+    }
+
     /**
-     * The context DAG.
+     * The whole DAG as one screen-width picture, for narrow viewports.
      *
-     * Scrolls in both axes rather than shrinking to fit: a 59-checkpoint session is
-     * wider than the panel, and scaling it down would make the labels unreadable — the
-     * one thing a node graph is for.
+     * A phone cannot show 118 px labelled boxes; what it CAN show is the shape — how
+     * many checkpoints sit at each depth, which are still in the window, and where
+     * the reader currently is. Node labels live in the cards below, so giving up the
+     * labels here costs no information. Row pitch is fitted to the tallest column and
+     * the dot radius to the pitch, so a 59-checkpoint session stays a picture instead
+     * of a poster, and the dots degrade into a dense tick row rather than overlapping
+     * into an unreadable blob.
      */
-    function ContextGraph({ data, t }) {
-      const report = data.report;
-      const roots = report.tree?.roots ?? [];
-      const [selected, setSelected] = useState(null);
-      const layout = useMemo(() => layoutGraph(roots), [roots]);
-
-      if (roots.length === 0) {
-        return h('div', { className: 'lcmi-note' }, t('emptySession'));
+    function GraphMiniMap({ groups, activeDepth, selected, t }) {
+      const tallest = groups.reduce((max, group) => Math.max(max, group.nodes.length), 1);
+      const rowH = Math.min(MINI.maxRowH, MINI.maxHeight / tallest);
+      const radius = Math.max(0.6, Math.min(MINI.r, rowH * 0.42));
+      const height = MINI.pad * 2 + tallest * rowH;
+      const span = MINI.w - MINI.pad * 2;
+      const step = groups.length <= 1 ? 0 : span / (groups.length - 1);
+      const xAt = (column) => (groups.length <= 1 ? MINI.w / 2 : MINI.pad + column * step);
+      const middle = MINI.pad + (height - MINI.pad * 2) / 2;
+      const position = new Map();
+      groups.forEach((group, column) => {
+        const count = group.nodes.length;
+        group.nodes.forEach((node, row) => {
+          position.set(node.seq, { x: xAt(column), y: middle + (row - (count - 1) / 2) * rowH });
+        });
+      });
+      // Edges are straight here: at this scale a curve is a pixel and the MERGE is the
+      // only thing worth seeing, which a line between the two dots already says.
+      const links = [];
+      for (const group of groups) {
+        for (const node of group.nodes) {
+          for (const child of node.children ?? []) {
+            const from = position.get(node.seq);
+            const to = position.get(child.seq);
+            if (from === undefined || to === undefined) continue;
+            links.push('M' + from.x + ',' + from.y + 'L' + to.x + ',' + to.y);
+          }
+        }
       }
-
-      const xOf = (depth) => NODE.padX + depth * (NODE.w + NODE.gapX);
-      const yOf = (row) => NODE.padY + row * (NODE.h + NODE.gapY);
-
-      return h('div', { className: 'lcmi-graph-wrap' },
-        // The legend sits outside the scroll container so it cannot scroll away: the
-        // two states are the whole point of the view.
-        h('div', { className: 'lcmi-glegend' },
-          h('span', null, h('i', { className: 'is-in-window', 'aria-hidden': 'true' }), t('inWindow')),
-          h('span', null, h('i', { className: 'is-absorbed', 'aria-hidden': 'true' }), t('absorbed'))
-        ),
-        // The scroll container is this DIV, not the `svg`: an SVG element with
-        // `overflow: auto` does not scroll its own content, it clips it.
-        h('div', { className: 'lcmi-graph-scroll' },
+      const activeColumn = groups.findIndex((group) => group.depth === activeDepth);
+      const total = groups.reduce((sum, group) => sum + group.nodes.length, 0);
+      return h('div', { className: 'lcmi-gmini' },
         h('svg', {
-          className: 'lcmi-graph',
-          viewBox: '0 0 ' + layout.width + ' ' + layout.height,
-          width: layout.width,
-          height: layout.height,
+          viewBox: '0 0 ' + MINI.w + ' ' + height,
+          preserveAspectRatio: 'xMidYMid meet',
           role: 'img',
-          'aria-label': t('context')
+          'aria-label': t('graphOverview') + ': ' + groups.length + ' ' + t('depths') + ', ' + total + ' ' + t('nodes')
         },
-          h('g', { className: 'lcmi-gedges' },
-            layout.edges.map((edge, index) => {
-              const x1 = xOf(edge.from.depth) + NODE.w;
-              const y1 = yOf(edge.from.row) + NODE.h / 2;
-              const x2 = xOf(edge.to.depth);
-              const y2 = yOf(edge.to.row) + NODE.h / 2;
-              const mid = (x1 + x2) / 2;
-              return h('path', {
-                key: 'e' + index,
-                className: 'lcmi-gedge',
-                'data-active': selected === edge.from.seq || selected === edge.to.seq ? 'true' : 'false',
-                d: 'M' + x1 + ',' + y1 + ' C' + mid + ',' + y1 + ' ' + mid + ',' + y2 + ' ' + x2 + ',' + y2
-              });
-            })
-          ),
-          h('g', { className: 'lcmi-gnodes' },
-            layout.nodes.map((node) => h(GraphNode, {
+          activeColumn < 0 ? null : h('rect', {
+            className: 'lcmi-gmini-band',
+            x: xAt(activeColumn) - 4, y: 0, width: 8, height, rx: 2
+          }),
+          links.map((d, index) => h('path', { key: 'l' + index, className: 'lcmi-gmini-link', d })),
+          groups.map((group) => group.nodes.map((node) => {
+            const at = position.get(node.seq);
+            return h('circle', {
               key: node.seq,
-              node,
-              x: xOf(node.depth),
-              y: yOf(node.row),
-              selected: selected === node.seq,
-              onSelect: (seq) => setSelected((prev) => (prev === seq ? null : seq)),
-              t
-            }))
-          )
+              className: 'lcmi-gmini-dot' + (selected === node.seq ? ' is-selected' : ''),
+              'data-window': node.inWindow ? 'true' : 'false',
+              cx: at.x, cy: at.y,
+              r: selected === node.seq ? radius * 1.7 : radius
+            });
+          }))
         )
+      );
+    }
+
+    /** One chip per depth: the narrow layout's whole navigation. */
+    function GraphDepthBar({ groups, active, onPick, t }) {
+      return h('div', { className: 'lcmi-gdepths', role: 'group', 'aria-label': t('graphDepthSwitch') },
+        groups.map((group) => h('button', {
+          key: group.depth,
+          type: 'button',
+          className: 'lcmi-gdepth',
+          'aria-pressed': group.depth === active ? 'true' : 'false',
+          onClick: () => onPick(group.depth)
+        },
+          h('span', null, 'd' + group.depth),
+          h('b', null, String(group.nodes.length))
+        ))
+      );
+    }
+
+    /**
+     * One checkpoint as a card, expanded in place.
+     *
+     * The head is a native button carrying aria-expanded/aria-controls, so the fold is
+     * operable from the keyboard the same way the desktop box is, and the body is the
+     * SAME {@link NodeFacts} the desktop detail row prints: one node, one set of
+     * numbers, two layouts.
+     */
+    function GraphMobileNode({ node, selected, onSelect, t }) {
+      const detailId = 'lcmi-gmob-detail-' + node.seq;
+      return h('div', { className: 'lcmi-gcard', 'data-selected': selected ? 'true' : 'false' },
+        h('button', {
+          type: 'button',
+          className: 'lcmi-gcard-head',
+          'aria-expanded': selected ? 'true' : 'false',
+          'aria-controls': detailId,
+          'aria-label': 'seq ' + node.seq + ', ' + t('depth') + ' ' + node.depth + ', ' + t(node.inWindow ? 'inWindow' : 'absorbed'),
+          onClick: () => onSelect(node.seq)
+        },
+          h('span', { className: 'lcmi-gcard-seq' }, 'seq ' + node.seq),
+          h('span', { className: 'lcmi-gtag', 'data-state': node.inWindow ? 'window' : 'absorbed' },
+            t(node.inWindow ? 'inWindow' : 'absorbed')),
+          node.fallback ? h('span', { className: 'lcmi-gtag', 'data-state': 'fallback' }, t('fallback')) : null,
+          h('span', { className: 'lcmi-gcard-meta' }, tok(node.span) + ' → ' + tok(node.kept))
         ),
-        selected === null
-          ? null
-          : h(GraphDetail, {
-              node: layout.nodes.find((candidate) => candidate.seq === selected),
-              t,
-              onClose: () => setSelected(null)
-            })
+        h('div', { id: detailId, className: 'lcmi-gcard-body', hidden: selected ? undefined : true },
+          h(NodeFacts, { node, t })
+        )
+      );
+    }
+
+    /** Previous/next over the current depth; the count is announced, not just drawn. */
+    function GraphPager({ page, pages, onPage, t }) {
+      return h('div', { className: 'lcmi-gpage' },
+        h('button', {
+          type: 'button', className: 'lcmi-gpage-btn',
+          disabled: page <= 0,
+          'aria-label': t('graphPrev'),
+          onClick: () => onPage(page - 1)
+        }, '‹'),
+        h('span', { role: 'status', 'aria-live': 'polite' }, (page + 1) + ' / ' + pages),
+        h('button', {
+          type: 'button', className: 'lcmi-gpage-btn',
+          disabled: page >= pages - 1,
+          'aria-label': t('graphNext'),
+          onClick: () => onPage(page + 1)
+        }, '›')
       );
     }
 
@@ -1320,14 +1717,140 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'lcmi-gdetail' },
         h('div', { className: 'lcmi-gdetail-row' },
           h('b', null, 'seq ' + node.seq),
-          h('span', null, t('depth') + ' ' + node.depth),
           h('span', null, t(node.inWindow ? 'inWindow' : 'absorbed')),
-          h('span', null, tok(node.span) + ' → ' + tok(node.kept)),
-          h('span', null, t('rawMessages') + ' ' + node.rawMessages),
-          h('span', null, node.children.length + ' ' + t('children')),
+          h(NodeFacts, { node, t }),
           node.fallback ? h('span', { className: 'lcmi-gdetail-warn' }, t('fallback')) : null
         ),
         h('button', { type: 'button', className: 'lcmi-close', onClick: onClose, 'aria-label': t('close') }, '×')
+      );
+    }
+
+    /**
+     * The context DAG.
+     *
+     * Desktop: scrolls in both axes rather than shrinking to fit — a 59-checkpoint
+     * session is wider than the panel, and scaling it down would make the labels
+     * unreadable, which is the one thing a node graph is for.
+     *
+     * Narrow viewports: the same DAG, read differently. A drawing that needs two-axis
+     * scrolling shows a fragment at a time, so the phone layout keeps a whole-DAG
+     * overview at the top, switches depth with one row of chips, and pages four node
+     * cards at a time with each card expanding to its own numbers. BOTH trees are
+     * rendered and the media query picks one; the depth, the page and the selected
+     * node live here, so a viewport change never loses the reader's place and a 5 s
+     * poll never reopens what was closed.
+     */
+    function ContextGraph({ data, t }) {
+      const report = data.report;
+      const roots = report.tree?.roots ?? [];
+      const [selected, setSelected] = useState(null);
+      const [mob, setMob] = useState({ depth: 0, page: 0 });
+      const layout = useMemo(() => layoutGraph(roots), [roots]);
+
+      if (roots.length === 0) {
+        return h('div', { className: 'lcmi-note' }, t('emptySession'));
+      }
+
+      const xOf = (depth) => NODE.padX + depth * (NODE.w + NODE.gapX);
+      const yOf = (row) => NODE.padY + row * (NODE.h + NODE.gapY);
+      const onSelect = (seq) => setSelected((prev) => (prev === seq ? null : seq));
+
+      // Clamped rather than trusted: the poll can add a depth under the reader's
+      // cursor, and a stale page index has to land on the last real page instead of
+      // an empty one.
+      const groups = depthGroups(layout.nodes);
+      const activeDepth = Math.min(Math.max(0, mob.depth), Math.max(0, groups.length - 1));
+      const group = groups[activeDepth];
+      const pages = group === undefined ? 1 : Math.max(1, Math.ceil(group.nodes.length / MOBILE_PAGE));
+      const page = Math.min(Math.max(0, mob.page), pages - 1);
+      const pageNodes = group === undefined
+        ? []
+        : group.nodes.slice(page * MOBILE_PAGE, page * MOBILE_PAGE + MOBILE_PAGE);
+
+      return h('div', { className: 'lcmi-graph-wrap' },
+        h('div', { className: 'lcmi-gdesktop' },
+          // The legend sits outside the scroll container so it cannot scroll away: the
+          // two states are the whole point of the view.
+          h('div', { className: 'lcmi-glegend' },
+            h('span', null, h('i', { className: 'is-in-window', 'aria-hidden': 'true' }), t('inWindow')),
+            h('span', null, h('i', { className: 'is-absorbed', 'aria-hidden': 'true' }), t('absorbed'))
+          ),
+          // The scroll container is this DIV, not the `svg`: an SVG element with
+          // `overflow: auto` does not scroll its own content, it clips it.
+          h('div', { className: 'lcmi-graph-scroll' },
+            h('svg', {
+              className: 'lcmi-graph',
+              viewBox: '0 0 ' + layout.width + ' ' + layout.height,
+              width: layout.width,
+              height: layout.height,
+              role: 'img',
+              'aria-label': t('context')
+            },
+              h('g', { className: 'lcmi-gedges' },
+                layout.edges.map((edge, index) => {
+                  const x1 = xOf(edge.from.depth) + NODE.w;
+                  const y1 = yOf(edge.from.row) + NODE.h / 2;
+                  const x2 = xOf(edge.to.depth);
+                  const y2 = yOf(edge.to.row) + NODE.h / 2;
+                  const mid = (x1 + x2) / 2;
+                  return h('path', {
+                    key: 'e' + index,
+                    className: 'lcmi-gedge',
+                    'data-active': selected === edge.from.seq || selected === edge.to.seq ? 'true' : 'false',
+                    d: 'M' + x1 + ',' + y1 + ' C' + mid + ',' + y1 + ' ' + mid + ',' + y2 + ' ' + x2 + ',' + y2
+                  });
+                })
+              ),
+              h('g', { className: 'lcmi-gnodes' },
+                layout.nodes.map((node) => h(GraphNode, {
+                  key: node.seq,
+                  node,
+                  x: xOf(node.depth),
+                  y: yOf(node.row),
+                  selected: selected === node.seq,
+                  onSelect,
+                  t
+                }))
+              )
+            )
+          ),
+          selected === null
+            ? null
+            : h(GraphDetail, {
+                node: layout.nodes.find((candidate) => candidate.seq === selected),
+                t,
+                onClose: () => setSelected(null)
+              })
+        ),
+        h('div', { className: 'lcmi-gmobile' },
+          h(GraphMiniMap, { groups, activeDepth, selected, t }),
+          // The overview is dots, so the two states have to be spelled out here: a
+          // filled dot is a checkpoint still in the window, a muted one was absorbed.
+          h('div', { className: 'lcmi-glegend' },
+            h('span', null, h('i', { className: 'is-mob-window', 'aria-hidden': 'true' }), t('inWindow')),
+            h('span', null, h('i', { className: 'is-mob-absorbed', 'aria-hidden': 'true' }), t('absorbed'))
+          ),
+          h(GraphDepthBar, {
+            groups,
+            active: activeDepth,
+            onPick: (depth) => setMob({ depth, page: 0 }),
+            t
+          }),
+          h('div', { className: 'lcmi-gcards' }, pageNodes.map((node) => h(GraphMobileNode, {
+            key: node.seq,
+            node,
+            selected: selected === node.seq,
+            onSelect,
+            t
+          }))),
+          h(GraphPager, {
+            page,
+            pages,
+            onPage: (next) => setMob((prev) => ({ depth: prev.depth, page: next })),
+            t
+          }),
+          h('div', { className: 'lcmi-note' }, t('graphMobileHint'))
+        )
       );
     }
 
@@ -1346,6 +1869,33 @@ window.__ModuleLoader__.load({
       const savedDays = report.days.slice(-14).map((d) => ({ label: dayLabel(d.day), value: Math.max(0, d.span - d.kept) }));
       // SESSION scope: the endpoint aggregates the WHOLE log into this payload.
       const usage = report.observability ?? null;
+
+      // Embedding coverage is a SESSION fact: its compact KPI belongs above the
+      // structure, while the full summary follows the graph so the phone opens on
+      // the tree rather than another stack of cards. All values come from the
+      // payload; unmeasured coverage is unknown, never "0 % done".
+      const embedding = data.embedding ?? null;
+      const embedRoute = data.vectorModel === null || data.vectorModel === undefined
+        || data.vectorDim === null || data.vectorDim === undefined
+        ? null
+        : data.vectorModel + ' · ' + data.vectorDim + 'd';
+      const embedUnknown = embedding === null
+        || embedding.coverage === null || embedding.coverage === undefined;
+      // The detail rows are the same measurements one level down: a labelled list, not
+      // a second set of tiles, because these are facts about one corpus rather than
+      // comparable magnitudes. A field the payload does not carry says so.
+      const embedMetrics = embedding === null ? [] : [
+        { k: t('embedCandidates'), v: tok(embedding.candidates), unknown: false },
+        { k: t('embedEmbedded'), v: tok(embedding.embedded), unknown: false },
+        { k: t('embedPending'), v: tok(embedding.pending), unknown: false },
+        { k: t('embedCoverage'), v: embedUnknown ? t('obsUnavailable') : pct(embedding.coverage), unknown: embedUnknown },
+        { k: t('embedRoute'), v: embedRoute === null ? t('obsUnavailable') : embedRoute, unknown: embedRoute === null },
+        {
+          k: t('embedDimensions'),
+          v: data.vectorDim === null || data.vectorDim === undefined ? t('obsUnavailable') : String(data.vectorDim),
+          unknown: data.vectorDim === null || data.vectorDim === undefined
+        }
+      ];
 
       // The recent-checkpoints table is the panel's densest read, so it carries its
       // own sort + filter state: a poll re-renders but never resets what the reader
@@ -1377,9 +1927,45 @@ window.__ModuleLoader__.load({
             label: t('fallback'),
             value: totals.fallbacks,
             note: totals.fallbackRate === null ? '—' : pct(totals.fallbackRate)
-          })
+          }),
+          // One compact embedding figure stays in the summary row, because "is this
+          // session embedded" has to be answerable without scrolling at all. The
+          // full picture (bar, counts, route) and the detail card live further down,
+          // AFTER the structure: on a phone the tree is the reason the tab is opened,
+          // and it must not be pushed under two embedding blocks.
+          embedding === null
+            ? null
+            : h(Stat, {
+                label: t('embedCoverage'),
+                value: embedUnknown ? '—' : pct(embedding.coverage),
+                note: t('embedCandidates') + ' ' + tok(embedding.candidates)
+                  + ' · ' + t('embedPending') + ' ' + tok(embedding.pending)
+              })
         ),
         h(Card, { title: t('context'), note: t('graphHint') }, h(ContextGraph, { data, t })),
+        h(Card, { title: t('embeddings'), note: t('embedFirstNote') },
+          embedding === null
+            ? h('div', { className: 'lcmi-note', 'data-unavailable': 'true' },
+                data.vectorEnabled === false ? t('embedOff') : t('embedUnavailable'))
+            : h(EmbeddingSummary, {
+                embedding,
+                vectorModel: data.vectorModel ?? null,
+                vectorDim: data.vectorDim ?? null,
+                t
+              })
+        ),
+        // The detail stays folded under the summary: it is the same measurement listed
+        // out, so it costs one thin row instead of a block.
+        embedding === null
+          ? null
+          : h(CollapseCard, { title: t('embedDetailTitle'), note: t('embedNote') },
+              h('div', { className: 'lcmi-metrics' },
+                embedMetrics.map((row) => h('div', { key: row.k, className: 'lcmi-metric' },
+                  h('span', { className: 'k' }, row.k),
+                  h('span', { className: 'v', 'data-unavailable': row.unknown ? 'true' : 'false' }, row.v)
+                ))
+              )
+            ),
         h(Card, { title: t('obsTitle') }, h(UsagePanel, { obs: usage, t, scopeNote: t('obsScopeFull') })),
         h(Card, { title: t('kept') + ' / ' + t('saved') },
           h(CompositionBar, {
@@ -1409,28 +1995,6 @@ window.__ModuleLoader__.load({
             )
           )
         ),
-        data.embedding === null || data.embedding === undefined
-          ? null
-          : h(CollapseCard, { title: t('embeddings'), note: t('embedNote') },
-              h('div', { className: 'lcmi-grid' },
-                h(Stat, { label: t('embedCandidates'), value: tok(data.embedding.candidates) }),
-                h(Stat, { label: t('embedEmbedded'), value: tok(data.embedding.embedded) }),
-                h(Stat, { label: t('embedPending'), value: tok(data.embedding.pending) }),
-                h(Stat, {
-                  label: t('embedCoverage'),
-                  value: data.embedding.coverage === null ? '—' : pct(data.embedding.coverage)
-                })
-              ),
-              h('div', { className: 'lcmi-embedbar', title: pct(data.embedding.coverage) },
-                h('div', {
-                  className: 'lcmi-embedbar-fill lcmi-anim-stacked',
-                  style: { width: (data.embedding.coverage ?? 0) * 100 + '%' }
-                })
-              ),
-              h('div', { className: 'lcmi-legend' },
-                h('span', { className: 'lcmi-mono' }, data.vectorModel + ' · ' + data.vectorDim + 'd')
-              )
-            ),
         h(Card, { title: t('recent') },
           h('div', { className: 'lcmi-card-head-actions', style: { margin: '0 0 6px' } },
             h('input', {
@@ -1440,27 +2004,29 @@ window.__ModuleLoader__.load({
               'aria-label': t('filter')
             })
           ),
-          h('table', { className: 'lcmi-table' },
-            h('thead', null, h('tr', null,
-              h(SortTh, { label: t('colSeq'), col: 'seq', sort, onSort }),
-              h(SortTh, { label: t('colAt'), col: 'at', sort, onSort }),
-              h(SortTh, { label: t('colSpan'), col: 'span', sort, onSort, numeric: true }),
-              h(SortTh, { label: t('kept'), col: 'kept', sort, onSort, numeric: true }),
-              h(SortTh, { label: t('ratio'), col: 'ratio', sort, onSort, numeric: true }),
-              h(SortTh, { label: t('colDepth'), col: 'depth', sort, onSort, numeric: true }),
-              h(SortTh, { label: t('anchors'), col: 'anchors', sort, onSort, numeric: true }),
-              h(SortTh, { label: t('colModel'), col: 'model', sort, onSort })
-            )),
-            h('tbody', null, tableRows.map((row) => h('tr', { key: row.seq },
-              h('td', { className: 'lcmi-mono' }, row.seq),
-              h('td', { className: 'lcmi-mono' }, row.at === null ? '—' : new Date(row.at).toISOString().slice(5, 16).replace('T', ' ')),
-              h('td', { className: 'num' }, tok(row.span)),
-              h('td', { className: 'num' }, tok(row.kept)),
-              h('td', { className: 'num' }, ratioText(row.span / Math.max(1, row.kept))),
-              h('td', { className: 'num' }, row.depth),
-              h('td', { className: 'num' }, row.fallback ? 'fallback' : row.anchors),
-              h('td', { className: 'lcmi-mono' }, row.model ?? '—')
-            )))
+          h('div', { className: 'lcmi-table-scroll' },
+            h('table', { className: 'lcmi-table' },
+              h('thead', null, h('tr', null,
+                h(SortTh, { label: t('colSeq'), col: 'seq', sort, onSort }),
+                h(SortTh, { label: t('colAt'), col: 'at', sort, onSort }),
+                h(SortTh, { label: t('colSpan'), col: 'span', sort, onSort, numeric: true }),
+                h(SortTh, { label: t('kept'), col: 'kept', sort, onSort, numeric: true }),
+                h(SortTh, { label: t('ratio'), col: 'ratio', sort, onSort, numeric: true }),
+                h(SortTh, { label: t('colDepth'), col: 'depth', sort, onSort, numeric: true }),
+                h(SortTh, { label: t('anchors'), col: 'anchors', sort, onSort, numeric: true }),
+                h(SortTh, { label: t('colModel'), col: 'model', sort, onSort })
+              )),
+              h('tbody', null, tableRows.map((row) => h('tr', { key: row.seq },
+                h('td', { className: 'lcmi-mono' }, row.seq),
+                h('td', { className: 'lcmi-mono' }, row.at === null ? '—' : new Date(row.at).toISOString().slice(5, 16).replace('T', ' ')),
+                h('td', { className: 'num' }, tok(row.span)),
+                h('td', { className: 'num' }, tok(row.kept)),
+                h('td', { className: 'num' }, ratioText(row.span / Math.max(1, row.kept))),
+                h('td', { className: 'num' }, row.depth),
+                h('td', { className: 'num' }, row.fallback ? 'fallback' : row.anchors),
+                h('td', { className: 'lcmi-mono' }, row.model ?? '—')
+              )))
+            )
           )
         ),
         h('div', { className: 'lcmi-note' }, t('estimated'))
@@ -1577,23 +2143,25 @@ window.__ModuleLoader__.load({
               'aria-label': t('filter')
             })
           ),
-          h('table', { className: 'lcmi-table' },
-            h('thead', null, h('tr', null,
-              h(SortTh, { label: t('colSession'), col: 'id', sort, onSort }),
-              h(SortTh, { label: t('colTokens'), col: 'tokens', sort, onSort, numeric: true }),
-              h(SortTh, { label: t('colCheckpointsFull'), col: 'checkpoints', sort, onSort, numeric: true }),
-              h(SortTh, { label: t('ratio'), col: 'ratio', sort, onSort, numeric: true }),
-              h(SortTh, { label: t('fallback'), col: 'fallbacks', sort, onSort, numeric: true }),
-              h(SortTh, { label: t('rollups'), col: 'rollups', sort, onSort, numeric: true })
-            )),
-            h('tbody', null, tableRows.map((row) => h('tr', { key: row.id },
-              h('td', { className: 'lcmi-session', title: row.title ?? row.id }, row.title ?? row.id.replace(/^session-/u, '').slice(0, 10)),
-              h('td', { className: 'num' }, tok(row.tokens)),
-              h('td', { className: 'num' }, row.checkpoints),
-              h('td', { className: 'num' }, ratioText(row.ratio)),
-              h('td', { className: 'num' }, row.fallbacks === null ? '—' : row.fallbacks),
-              h('td', { className: 'num' }, row.rollups)
-            )))
+          h('div', { className: 'lcmi-table-scroll' },
+            h('table', { className: 'lcmi-table' },
+              h('thead', null, h('tr', null,
+                h(SortTh, { label: t('colSession'), col: 'id', sort, onSort }),
+                h(SortTh, { label: t('colTokens'), col: 'tokens', sort, onSort, numeric: true }),
+                h(SortTh, { label: t('colCheckpointsFull'), col: 'checkpoints', sort, onSort, numeric: true }),
+                h(SortTh, { label: t('ratio'), col: 'ratio', sort, onSort, numeric: true }),
+                h(SortTh, { label: t('fallback'), col: 'fallbacks', sort, onSort, numeric: true }),
+                h(SortTh, { label: t('rollups'), col: 'rollups', sort, onSort, numeric: true })
+              )),
+              h('tbody', null, tableRows.map((row) => h('tr', { key: row.id },
+                h('td', { className: 'lcmi-session', title: row.title ?? row.id }, row.title ?? row.id.replace(/^session-/u, '').slice(0, 10)),
+                h('td', { className: 'num' }, tok(row.tokens)),
+                h('td', { className: 'num' }, row.checkpoints),
+                h('td', { className: 'num' }, ratioText(row.ratio)),
+                h('td', { className: 'num' }, row.fallbacks === null ? '—' : row.fallbacks),
+                h('td', { className: 'num' }, row.rollups)
+              )))
+            )
           )
         ),
         h('div', { className: 'lcmi-note' }, t('estimated'))

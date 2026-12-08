@@ -294,3 +294,424 @@ test("charts use distinct encodings: trend for saved/day, bullet for pressure, c
   const columnUses = (CLIENT.match(/h\(ColumnChart,/g) ?? []).length;
   assert.ok(columnUses <= 1, "at most one ColumnChart use remains, found " + columnUses);
 });
+
+// ── narrow viewport structure view: overview + depth pager (C1) ────────────
+// The mobile layout is a SECOND tree, not a shrunken drawing: below 560 px the
+// desktop SVG is hidden and a bounded overview plus a paged node list takes over, so
+// the reader never two-axis scrolls a fragment of a 59-checkpoint DAG.
+
+/** createElement that also exposes children to components (Card-style props). */
+function element2(type, props, ...children) {
+  const flat = [];
+  for (const child of children) {
+    if (Array.isArray(child)) flat.push(...child.flat(9));
+    else flat.push(child);
+  }
+  const merged = { ...(props ?? {}) };
+  if (flat.length > 0) merged.children = flat.length === 1 ? flat[0] : flat;
+  return { type, props: merged, children: flat };
+}
+
+const React2 = { createElement: element2, Fragment: "Fragment" };
+
+/** The panel's OWN formatters, so the tests pin the real rendering of a number. */
+function loadFormatters() {
+  const start = CLIENT.indexOf("    /** Compact token count");
+  const end = CLIENT.indexOf("    function ratioText(");
+  assert.notEqual(start, -1, "the formatters must exist");
+  assert.notEqual(end, -1);
+  return new Function(CLIENT.slice(start, end) + "\nreturn { tok, pct };")();
+}
+
+const { tok: tokReal, pct: pctReal } = loadFormatters();
+
+function loadGraph() {
+  const start = CLIENT.indexOf("    /** Node box geometry, in viewBox units. */");
+  const end = CLIENT.indexOf("    // ── session view ──");
+  assert.notEqual(start, -1, "the graph section must exist");
+  assert.notEqual(end, -1, "and end at the session view");
+  const source = CLIENT.slice(start, end);
+  return new Function("h", "React", "useState", "useMemo", "tok", "pct", "SERIES",
+    source + "\nreturn { layoutGraph, depthGroups, ContextGraph, GraphMiniMap, GraphDepthBar, GraphMobileNode, GraphPager, NODE, MINI, MOBILE_PAGE };");
+}
+
+function walk(el, visit) {
+  if (el === null || el === undefined || typeof el !== "object") return;
+  visit(el);
+  for (const child of el.children ?? []) walk(child, visit);
+}
+
+function all(root, pred) {
+  const out = [];
+  walk(root, (el) => { if (pred(el)) out.push(el); });
+  return out;
+}
+
+/** Elements whose class list contains `name`. */
+function classes(root, name) {
+  return all(root, (el) => typeof el.props?.className === "string"
+    && el.props.className.split(/\s+/u).includes(name));
+}
+
+/** Expand function components so the tree is plain host elements. */
+function expand(el) {
+  if (el === null || el === undefined || typeof el !== "object") return el;
+  const rendered = typeof el.type === "function" ? el.type(el.props) : el;
+  if (rendered === null || rendered === undefined) return rendered;
+  // props.children is what a component reads; the rendered tree keeps the kids in
+  // `children`, so dropping the prop keeps failure messages small.
+  const { children: read, ...props } = rendered.props ?? {};
+  return { type: rendered.type, props, children: (rendered.children ?? []).map(expand) };
+}
+
+/** One mounted ContextGraph: keeps its hook slots across renders, like React does. */
+function graphHarness() {
+  const slots = { v: [] };
+  let cursor = 0;
+  const useState = (init) => {
+    const i = cursor++;
+    if (!(i in slots.v)) slots.v[i] = init;
+    return [slots.v[i], (next) => { slots.v[i] = typeof next === "function" ? next(slots.v[i]) : next; }];
+  };
+  const api = loadGraph()(element2, React2, useState, (fn) => fn(), tokReal, pctReal, ["#0", "#1"]);
+  return {
+    ...api,
+    render(data) {
+      cursor = 0;
+      return expand(api.ContextGraph({ data, t: (k) => k }));
+    }
+  };
+}
+
+/** Two window roots and five absorbed leaves under the first: two depths, two pages. */
+function graphData() {
+  const leaf = (seq) => ({ seq, span: seq * 10, kept: 100, rawMessages: 2, children: [] });
+  const leaves = [11, 13, 15, 17, 19].map(leaf);
+  const root = { seq: 21, span: 9000, kept: 400, rawMessages: 0, children: leaves };
+  const lone = { seq: 23, span: 500, kept: 60, rawMessages: 1, fallback: true, children: [] };
+  return { report: { tree: { roots: [root, lone] } } };
+}
+
+test("the narrow layout renders a compact overview and a depth pager instead of the wide SVG", () => {
+  const graph = graphHarness();
+  const tree = graph.render(graphData());
+  const mob = classes(tree, "lcmi-gmobile")[0];
+  const desk = classes(tree, "lcmi-gdesktop")[0];
+  assert.ok(mob !== undefined, "the narrow tree exists");
+  assert.ok(desk !== undefined, "and so does the desktop tree");
+
+  // The desktop tree keeps the full drawing inside its own scroll box.
+  assert.equal(classes(desk, "lcmi-graph").length, 1, "desktop keeps the node SVG");
+  assert.equal(classes(desk, "lcmi-graph-scroll").length, 1, "desktop keeps the two-axis scroll box");
+  // The narrow tree is NOT a copy of it: no 1000 px-wide SVG, no scroll box.
+  assert.equal(classes(mob, "lcmi-graph").length, 0, "no wide SVG in the narrow tree");
+  assert.equal(classes(mob, "lcmi-graph-scroll").length, 0, "no two-axis scroll box either");
+
+  // Bounded overview: ONE small svg, one dot per checkpoint, described for AT.
+  const svgs = all(mob, (el) => el.type === "svg");
+  assert.equal(svgs.length, 1, "a single overview drawing");
+  assert.equal(svgs[0].props.role, "img");
+  assert.match(svgs[0].props["aria-label"], /graphOverview/u);
+  const dots = all(mob, (el) => typeof el.props?.className === "string" && el.props.className.split(/\s+/u)[0] === "lcmi-gmini-dot");
+  assert.equal(dots.length, 7, "every checkpoint is a dot");
+  assert.equal(dots.filter((el) => el.props["data-window"] === "true").length, 2, "window roots are encoded");
+  // The two states are spelled out, because the overview is only dots.
+  const legend = classes(mob, "lcmi-glegend")[0];
+  assert.match(JSON.stringify(legend), /is-mob-window/u);
+  assert.match(JSON.stringify(legend), /is-mob-absorbed/u);
+
+  // And the CSS does the switching, with one breakpoint and no resize listener.
+  assert.match(CLIENT, /@media \(max-width: 559px\) \{\n        \.lcmi-gdesktop \{ display: none; \}/u);
+  assert.match(CLIENT, /\.lcmi-gmobile \{ display: none; \}/u);
+});
+
+test("the depth pager shows a few cards at a time and keeps the selection across pages", () => {
+  const graph = graphHarness();
+  let tree = graph.render(graphData());
+  const mob = () => classes(tree, "lcmi-gmobile")[0];
+
+  let chips = classes(mob(), "lcmi-gdepth");
+  assert.equal(chips.length, 2, "one chip per depth");
+  assert.equal(chips[0].props["aria-pressed"], "true", "the window roots are the default depth");
+  assert.match(JSON.stringify(chips[0]), /d0/u);
+  assert.match(JSON.stringify(chips[0]), /"2"/u, "the chip carries the node count of that depth");
+
+  // Depth 0 = the window roots, both fit one page.
+  assert.equal(classes(mob(), "lcmi-gcard").length, 2);
+
+  // Switch to depth 1: one page holds MOBILE_PAGE cards, not all five nodes.
+  chips[1].props.onClick();
+  tree = graph.render(graphData());
+  chips = classes(mob(), "lcmi-gdepth");
+  assert.equal(chips[1].props["aria-pressed"], "true", "the chosen depth is pressed");
+  assert.equal(chips[0].props["aria-pressed"], "false");
+  let cards = classes(mob(), "lcmi-gcard");
+  assert.equal(cards.length, 4, "a page is a few cards");
+  assert.match(JSON.stringify(classes(mob(), "lcmi-gpage")[0]), /1 \/ 2/u, "the page count is shown");
+
+  // Next page holds the remainder.
+  classes(mob(), "lcmi-gpage-btn")[1].props.onClick();
+  tree = graph.render(graphData());
+  cards = classes(mob(), "lcmi-gcard");
+  assert.equal(cards.length, 1, "the last page holds what is left");
+  assert.match(JSON.stringify(classes(mob(), "lcmi-gpage")[0]), /2 \/ 2/u);
+
+  // Selecting a node expands its detail IN PLACE (no scrolling to a footer).
+  classes(mob(), "lcmi-gcard-head")[0].props.onClick();
+  tree = graph.render(graphData());
+  const head = classes(mob(), "lcmi-gcard-head").find((el) => el.props["aria-expanded"] === "true");
+  assert.ok(head !== undefined, "the selected card is expanded");
+  const body = all(mob(), (el) => el.props?.id === head.props["aria-controls"])[0];
+  assert.equal(body.props.hidden, undefined, "the detail is open, inline");
+  assert.match(JSON.stringify(body), /rawMessages/u, "and it carries the node's own numbers");
+  assert.equal(classes(mob(), "lcmi-gcard").filter((el) => el.props["data-selected"] === "true").length, 1);
+
+  // Page away and back: the selection is state above the pager, so it survives.
+  classes(mob(), "lcmi-gpage-btn")[0].props.onClick();
+  tree = graph.render(graphData());
+  assert.equal(classes(mob(), "lcmi-gcard").filter((el) => el.props["data-selected"] === "true").length, 0,
+    "that node is not on this page");
+  classes(mob(), "lcmi-gpage-btn")[1].props.onClick();
+  tree = graph.render(graphData());
+  assert.equal(classes(mob(), "lcmi-gcard").filter((el) => el.props["data-selected"] === "true").length, 1,
+    "and it is still selected when the page comes back");
+});
+
+test("a 5 s poll does not jump the depth back, and a shrinking tree clamps instead of blanking", () => {
+  const graph = graphHarness();
+  graph.render(graphData());
+  classes(classes(graph.render(graphData()), "lcmi-gmobile")[0], "lcmi-gdepth")[1].props.onClick();
+  // A poll hands in a brand-new payload object; the state must survive it.
+  let tree = graph.render(graphData());
+  assert.equal(classes(classes(tree, "lcmi-gmobile")[0], "lcmi-gdepth")[1].props["aria-pressed"], "true",
+    "the depth the reader chose is still chosen");
+
+  // The tree can also lose a depth between polls: the page index is clamped, not reset.
+  const only = { seq: 31, span: 100, kept: 10, rawMessages: 1, children: [] };
+  tree = graph.render({ report: { tree: { roots: [only] } } });
+  const mob = classes(tree, "lcmi-gmobile")[0];
+  assert.equal(classes(mob, "lcmi-gdepth").length, 1, "one depth remains");
+  assert.equal(classes(mob, "lcmi-gdepth")[0].props["aria-pressed"], "true", "clamped onto the only depth");
+  assert.equal(classes(mob, "lcmi-gcard").length, 1, "and it renders that node instead of an empty page");
+});
+
+test("the desktop drawing keeps its curves, its two states, its ARIA and its detail row", () => {
+  const graph = graphHarness();
+  const tree = graph.render(graphData());
+  const desk = classes(tree, "lcmi-gdesktop")[0];
+  const svg = classes(desk, "lcmi-graph")[0];
+  assert.match(svg.props.viewBox, /^0 0 \d+ \d+$/u, "the viewBox is the layout's own size");
+
+  const curves = classes(desk, "lcmi-gedge");
+  assert.equal(curves.length, 5, "one curve per absorbed leaf");
+  for (const edge of curves) assert.match(edge.props.d, /^M[\d.]+,[\d.]+ C/u, "edges stay cubic curves");
+
+  const nodes = classes(desk, "lcmi-gnode");
+  assert.equal(nodes.length, 7, "every checkpoint is a node");
+  const inWindow = nodes.filter((el) => /is-in-window/u.test(el.props.className));
+  const absorbed = nodes.filter((el) => /is-absorbed/u.test(el.props.className));
+  assert.equal(inWindow.length, 2, "the roots are in the window");
+  assert.equal(absorbed.length, 5);
+  assert.equal(all(inWindow[0], (el) => el.props?.className === "lcmi-gnode-mark").length, 1,
+    "an in-window node keeps its left mark");
+  assert.equal(all(absorbed[0], (el) => el.props?.className === "lcmi-gnode-mark").length, 0,
+    "an absorbed node does not carry it");
+  assert.equal(all(desk, (el) => el.props?.["data-fallback"] === "true").length, 1,
+    "a degraded node keeps its dashed fallback box");
+
+  const root = nodes.find((el) => /seq 21,/u.test(el.props["aria-label"]));
+  assert.equal(root.props.role, "button");
+  assert.equal(root.props.tabIndex, 0);
+  assert.match(root.props["aria-label"], /^seq 21, depth 0, inWindow$/u);
+
+  // Selecting on the desktop still opens the shared detail row with a real button.
+  root.props.onClick();
+  const after = graph.render(graphData());
+  const detail = classes(after, "lcmi-gdetail")[0];
+  assert.ok(detail !== undefined, "the detail row appears");
+  assert.match(JSON.stringify(detail), /seq 21/u);
+  assert.match(JSON.stringify(detail), /rawMessages/u);
+  const close = all(detail, (el) => el.props?.className === "lcmi-close")[0];
+  assert.equal(close.type, "button");
+  assert.equal(close.props["aria-label"], "close");
+});
+
+test("the overview stays bounded: a 300-node, five-depth DAG is still one small picture", () => {
+  // The failure mode this pins: "compact" turning into a 550 px poster, which is the
+  // same problem as the drawer it replaced. The overview's viewBox height is capped
+  // and its pages hold MOBILE_PAGE cards, so neither axis grows with the tree.
+  let level = [];
+  for (let i = 0; i < 240; i += 1) level.push({ seq: 1000 + i, span: 1000, kept: 100, rawMessages: 2, children: [] });
+  let seq = 500;
+  for (const fanin of [5, 5, 5]) {
+    const next = [];
+    for (let i = 0; i < level.length; i += fanin) {
+      next.push({ seq: seq--, span: 9000, kept: 400, rawMessages: 0, children: level.slice(i, i + fanin) });
+    }
+    level = next;
+  }
+  const total = 240 + 48 + 10 + 2;
+  const data = { report: { tree: { roots: level } } };
+  const graph = graphHarness();
+  const tree = graph.render(data);
+  const mob = classes(tree, "lcmi-gmobile")[0];
+  const svg = all(mob, (el) => el.type === "svg")[0];
+  const [, , width, height] = svg.props.viewBox.split(" ").map(Number);
+  assert.ok(height <= 64, "the overview height is capped, got " + height);
+  assert.ok(height / width <= 0.7, "so it stays a landscape picture, got " + (height / width).toFixed(2));
+  assert.equal(all(mob, (el) => typeof el.props?.className === "string"
+    && el.props.className.split(/\s+/u)[0] === "lcmi-gmini-dot").length, total, "every node is a dot");
+  const chips = classes(mob, "lcmi-gdepth");
+  assert.equal(chips.length, 4, "one chip per depth");
+  assert.ok(classes(mob, "lcmi-gcard").length <= graph.MOBILE_PAGE, "a page never exceeds the page size");
+  assert.ok(graph.MOBILE_PAGE <= 6, "a page is a handful of cards, got " + graph.MOBILE_PAGE);
+  // The deepest depth holds 240 checkpoints: still one page of cards plus a pager,
+  // which is the whole point of not drawing them.
+  chips[chips.length - 1].props.onClick();
+  const deep = classes(graph.render(data), "lcmi-gmobile")[0];
+  assert.equal(classes(deep, "lcmi-gcard").length, graph.MOBILE_PAGE, "240 nodes page four at a time");
+  assert.match(JSON.stringify(classes(deep, "lcmi-gpage")[0]), /1 \/ 60/u, "and the reader is told how many pages there are");
+});
+
+// ── session first screen: embedding figures before the structure (C2) ─────────
+
+function loadEmbeddingSummary() {
+  const start = CLIENT.indexOf("    /**\n     * The session's embedding state, as the first thing the tab shows.");
+  const end = CLIENT.indexOf("    // ── the node graph ──", start);
+  assert.notEqual(start, -1, "the summary component must exist");
+  assert.notEqual(end, -1);
+  const source = CLIENT.slice(start, end);
+  return new Function("h", "React", "tok", "pct", source + "\nreturn { EmbeddingSummary };");
+}
+
+function loadEmbeddingPanel() {
+  const start = CLIENT.indexOf("    function EmbeddingPanel({ data, t }) {");
+  const end = CLIENT.indexOf("    /**\n     * The session's embedding state", start);
+  assert.notEqual(start, -1);
+  assert.notEqual(end, -1);
+  const source = CLIENT.slice(start, end);
+  return new Function("h", "React", "Stat", "SERIES", "tok", "pct", source + "\nreturn { EmbeddingPanel };");
+}
+
+const StatStub = (props) => ({ type: "Stat", props: { ...props }, children: [] });
+
+test("the session's embedding summary leads with the real coverage and its three counts", () => {
+  const { EmbeddingSummary } = loadEmbeddingSummary()(element2, React2, tokReal, pctReal);
+  const real = EmbeddingSummary({
+    embedding: { candidates: 1200, embedded: 900, pending: 300, coverage: 0.75 },
+    vectorModel: "bge-m3", vectorDim: 1024, t: (k) => k
+  });
+  const text = JSON.stringify(real);
+  assert.match(text, /"75%"/u, "coverage is the headline figure");
+  assert.match(text, /1\.2k/u, "the corpus count is the payload's own");
+  assert.equal(classes(real, "lcmi-mono")[0].children[0], "bge-m3 · 1024d",
+    "the route is printed when both halves arrived");
+  const fill = classes(real, "lcmi-embedbar-fill")[0];
+  assert.equal(fill.props.style.width, "75%", "the bar is the same number, not a second one");
+  assert.equal(classes(real, "lcmi-embedbar")[0].props["data-unknown"], "false");
+
+  // A corpus with no candidate text has NO ratio: em dash, dashed bar, no fill.
+  const none = EmbeddingSummary({
+    embedding: { candidates: 0, embedded: 0, pending: 0, coverage: null },
+    vectorModel: null, vectorDim: null, t: (k) => k
+  });
+  const ntext = JSON.stringify(none);
+  assert.match(ntext, /—/u, "an unmeasured corpus prints an em dash");
+  assert.doesNotMatch(ntext, /"0%"/u, "and never 0 %");
+  assert.equal(classes(none, "lcmi-embedbar-fill").length, 0, "no fill is drawn for an unknown share");
+  assert.equal(classes(none, "lcmi-embedbar")[0].props["data-unknown"], "true");
+  assert.doesNotMatch(ntext, /nulld/u, "a missing dimension is never rendered as a number");
+  assert.equal(classes(none, "lcmi-mono")[0].children[0], "obsUnavailable", "the route says unavailable");
+
+  // A REAL zero is still a zero, and still draws its (empty) bar.
+  const zero = EmbeddingSummary({
+    embedding: { candidates: 4, embedded: 0, pending: 4, coverage: 0 },
+    vectorModel: "m", vectorDim: 8, t: (k) => k
+  });
+  assert.match(JSON.stringify(zero), /"0%"/u, "a measured zero prints 0 %");
+  assert.equal(classes(zero, "lcmi-embedbar-fill")[0].props.style.width, "0%");
+});
+
+test("one compact coverage figure leads the summary row, and the full embedding card follows the tree", () => {
+  const session = CLIENT.slice(CLIENT.indexOf("    function SessionView({ data, t }) {"), CLIENT.indexOf("    // ── application view ──"));
+  const grid = session.indexOf("h('div', { className: 'lcmi-grid' }");
+  const kpi = session.indexOf("label: t('embedCoverage')");
+  const graph = session.indexOf("h(Card, { title: t('context')");
+  const summary = session.indexOf("h(Card, { title: t('embeddings')");
+  const detail = session.indexOf("h(CollapseCard, { title: t('embedDetailTitle')");
+  assert.ok(grid > 0 && kpi > grid && kpi < graph,
+    "the coverage figure rides the summary grid, so the answer costs no scroll");
+  assert.ok(graph < summary, "the tree comes FIRST: on a phone it is why the tab is opened");
+  assert.ok(summary < detail, "the full picture sits under the tree, the detail folds under it");
+  // The compact tile carries the ratio as its value and corpus/pending as its note.
+  assert.match(session, /value: embedUnknown \? '—' : pct\(embedding\.coverage\)/u);
+  assert.match(session, /note: t\('embedCandidates'\) \+ ' ' \+ tok\(embedding\.candidates\)\n\s+\+ ' · ' \+ t\('embedPending'\) \+ ' ' \+ tok\(embedding\.pending\)/u);
+  assert.match(session, /h\(CollapseCard, \{ title: t\('embedDetailTitle'\)/u, "the detail is a separate, folded card");
+  assert.match(session, /data\.vectorEnabled === false \? t\('embedOff'\) : t\('embedUnavailable'\)/u,
+    "a session with no measured coverage says which of the two reasons applies");
+  // The route string is built behind a null guard, so a missing dimension can never
+  // print as "null · nulld".
+  assert.match(session, /data\.vectorModel === null \|\| data\.vectorModel === undefined/u);
+  assert.match(session, /data\.vectorDim === null \|\| data\.vectorDim === undefined/u);
+});
+
+test("the profile embedding table totals what the listing actually carries, never NaN", () => {
+  const { EmbeddingPanel } = loadEmbeddingPanel()(element2, React2, StatStub, ["#0", "#1"], tokReal, pctReal);
+  const base = {
+    enabled: true, model: "m", dim: 8, measured: 1, total: 2,
+    candidates: 10, embedded: 5, pending: 5
+  };
+  // A family row written by an older shape has neither bytes nor entries.
+  const legacy = JSON.stringify(EmbeddingPanel({ data: { embedding: base, vectors: [{ family: "x" }], perSession: [] }, t: (k) => k }));
+  assert.doesNotMatch(legacy, /NaN/u, "no NaN reaches the panel");
+  assert.match(legacy, /"label":"embedCache","value":"—"/u, "the cache total is unavailable, not zero");
+  assert.match(legacy, /"note":"obsUnavailable"/u, "and the size note says so");
+
+  const full = JSON.stringify(EmbeddingPanel({
+    data: { embedding: base, vectors: [{ bytes: 1048576, entries: 3 }, { bytes: 1048576, entries: 4 }], perSession: [] },
+    t: (k) => k
+  }));
+  assert.doesNotMatch(full, /NaN/u);
+  assert.match(full, /"label":"embedCache","value":"7"/u, "complete rows do total");
+  assert.match(full, /"note":"2\.0 MB"/u);
+
+  // Zero candidates is an unmeasured share: dashed bar, no fill, no 0 %.
+  const unknown = JSON.stringify(EmbeddingPanel({
+    data: { embedding: { ...base, candidates: 0, embedded: 0, pending: 0 }, vectors: [], perSession: [] },
+    t: (k) => k
+  }));
+  assert.doesNotMatch(unknown, /lcmi-embedbar-fill/u, "no fill for an unmeasured share");
+  assert.doesNotMatch(unknown, /"0%"/u);
+  assert.match(unknown, /"data-unknown":"true"/u);
+});
+
+test("the narrow-viewport controls are thumb-sized and the overview is height-capped", () => {
+  // Measured on a 500 px viewport: the chips were 28 px, the card heads 34 px and the
+  // pager 26 px — all under the 44 px touch floor, and the 220 px overview plus padding
+  // ate a third of a 667 px screen. Both are CSS contracts now, not opinions.
+  const css = CLIENT.slice(CLIENT.indexOf("const CSS = `"), CLIENT.indexOf("    function Style()"));
+  assert.match(css, /\.lcmi-gmini svg \{[^}]*max-height: 140px;/u,
+    "the overview is capped at 140 px, so it cannot own the first fold");
+  assert.doesNotMatch(css, /max-height: 220px/u, "the old 220 px cap is gone");
+  const narrow = css.slice(css.indexOf("@media (max-width: 559px) {"));
+  assert.match(narrow, /\.lcmi-gmobile \.lcmi-gdepth, \.lcmi-gmobile \.lcmi-gcard-head, \.lcmi-gmobile \.lcmi-gpage-btn \{ min-height: 44px; min-width: 44px; \}/u,
+    "every narrow-viewport control meets the 44 px touch floor");
+  assert.ok(css.indexOf(".lcmi-gmobile .lcmi-gdepth") > css.indexOf(".lcmi-gpage-btn:focus-visible"),
+    "the mobile override follows base button heights in cascade order");
+  // The rule lives INSIDE the breakpoint: a desktop pointer does not need the height.
+  const offBreakpoint = css.slice(0, css.indexOf("@media (max-width: 559px) {"));
+  assert.doesNotMatch(offBreakpoint, /min-height: 44px/u, "and it does not leak onto the desktop tree");
+  // The card head still spans the card, so only its height changed.
+  assert.match(css, /\.lcmi-gcard-head \{[^}]*width: 100%;/u);
+});
+
+test("every dense table scrolls inside its card and keeps every column and aria-sort", () => {
+  assert.match(CLIENT, /\.lcmi-table-scroll \{ overflow-x: auto;/u, "the wrapper scrolls");
+  assert.ok((CLIENT.match(/lcmi-table-scroll/g) ?? []).length >= 3, "all three tables are wrapped");
+  const session = CLIENT.slice(CLIENT.indexOf("    function SessionView({ data, t }) {"), CLIENT.indexOf("    // ── application view ──"));
+  assert.equal((session.match(/h\(SortTh/g) ?? []).length, 8, "the recent table keeps all eight sortable columns");
+  const appView = CLIENT.slice(CLIENT.indexOf("    function AppView({ data, t, config }) {"), CLIENT.indexOf("    // ── the panel ──"));
+  assert.equal((appView.match(/h\(SortTh/g) ?? []).length, 6, "the profile table keeps all six");
+  // aria-sort lives on the th (WAI-ARIA table pattern) and was not moved by the wrapper.
+  assert.match(CLIENT, /'aria-sort': ariaSort/u);
+});

@@ -264,6 +264,29 @@ test("the context is drawn as a node-link graph, not an indented list", () => {
   assert.doesNotMatch(source, /lcmi-tree-row/u, "and so is their CSS");
 });
 
+test("the narrow viewport gets a compact, depth-paged graph instead of a shrunken SVG", () => {
+  // A reader on a phone cannot two-axis scroll a 1000 px drawing to see a fragment of
+  // it. Below 560 px the panel keeps a whole-DAG overview, switches depth with one row
+  // of chips, and pages a few node cards whose detail opens in place — while the
+  // desktop drawing above stays exactly what it was: same layout, same curves, same
+  // in-window/absorbed states.
+  const source = fs.readFileSync(path.join(ROOT, "client.js"), "utf8");
+  assert.match(source, /const MOBILE_PAGE = \d+;/u, "a small page size is declared");
+  assert.match(source, /function depthGroups\(nodes\)/u, "nodes are grouped by depth");
+  assert.match(source, /@media \(max-width: 559px\)/u, "one breakpoint governs the switch");
+  assert.match(source, /\.lcmi-gdesktop \{ display: none; \}/u, "the wide drawing is hidden there");
+  assert.match(source, /\.lcmi-gmobile \{ display: none; \}/u, "and the narrow tree is hidden above it");
+  assert.match(source, /className: 'lcmi-gdesktop'/u, "the desktop tree is still rendered");
+  assert.match(source, /className: 'lcmi-gmobile'/u, "and so is the narrow one");
+  assert.match(source, /function GraphMiniMap\(/u, "the bounded overview is its own component");
+  assert.match(source, /function GraphPager\(/u, "paging is its own component");
+  assert.match(source, /'aria-expanded': selected \? 'true' : 'false'/u, "a card expands in place, not at the foot of the panel");
+  assert.match(source, /const pages = /u, "the page count is computed from the depth, not assumed");
+  // The overview is a picture of the DAG, not a second bar chart: the span/depth
+  // distributions already own that encoding, and a second one would read as a third fact.
+  assert.equal((source.match(/h\(ColumnChart,/gu) ?? []).length, 1, "still exactly one column chart");
+});
+
 test("the surface language follows the host: tokens, one ease, reduced motion", () => {
   // The panel sits inside the host's own chrome, so its colours must come from the
   // host's tokens rather than literals: a hardcoded grey is invisible on one theme
