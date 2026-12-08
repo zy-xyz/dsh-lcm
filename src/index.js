@@ -175,6 +175,75 @@ function resolveSummarizationTarget(config, agent) {
     : conversation;
 }
 
+// ── failure layering ───────────────────────────────────────────────────────
+
+/**
+ * Which LAYER of the compaction pipeline a failure belongs to.
+ *
+ * The operator log used to answer "compaction failed" for every one of these, and
+ * that single answer is why the three in-flight timeout reports could not be told
+ * apart: a summary call cut by the transport, a leaf that exhausted its retries, a
+ * sweep that spent its clock, and a commit the host refused are four different
+ * states, with four different next actions. Naming the layer is the whole fix —
+ * none of the layers changes behaviour here.
+ *
+ * The layers, in pipeline order:
+ *   - `stream`    the model call itself (idle/watchdog, upstream 5xx, transport).
+ *                 One attempt failed; the retry ladder owns the decision.
+ *   - `leaf`      the summary this leaf produced (empty response, token cap,
+ *                 shrink refusal). The current leaf failed; the ladder may fall
+ *                 through to the deterministic rung or end this pass.
+ *   - `batch`     a foreground sweep's own budget (hard clock, soft target, pass
+ *                 count). One `compaction/partial`, floor kept.
+ *   - `commit`    the durable transaction (stability, shrink gate, persistence
+ *                 flush). Nothing landed; the surface is unchanged or uncertain.
+ *   - `lifecycle` the host gate around a background commit (a turn opened, the
+ *                 agent is not idle). A yield, not a failure.
+ *   - `cancel`    a signal the engine did not choose (user abort, engine dispose).
+ *                 The work stops; it is not evidence about the span.
+ *   - `config`    a route this engine cannot price. A configuration fault.
+ *
+ * Deliberately a pure function of the error, so it can be unit-tested without an
+ * engine and every call site reports the same name for the same failure.
+ * @param error - whatever a compaction step threw.
+ * @returns `{ layer, code }`; both are strings, `unknown` when nothing matches.
+ */
+export function classifyCompactionFailure(error) {
+  const code = typeof error?.code === "string" && error.code.length > 0 ? error.code : undefined;
+  const name = typeof error?.name === "string" && error.name.length > 0 ? error.name : undefined;
+  const message = String(error?.message ?? "");
+  // Cancellation first: an abort can arrive wrapped in any of the shapes below, and
+  // calling it a stream or commit failure would blame the span for the operator's
+  // decision.
+  if (code === "ABORT_ERR" || name === "AbortError" || /\baborted\b|cancelled|canceled/iu.test(message)) {
+    return { layer: "cancel", code: code ?? "aborted" };
+  }
+  if (error instanceof TargetPressureConfigError) return { layer: "config", code: code ?? "config" };
+  if (name === "ManualCompactionError") {
+    // The manual path labels its own exit: busy/changed are lifecycle+commit, a
+    // summary/cancelled exit is the leaf layer, persistence is the commit layer.
+    if (code === "persistence") return { layer: "commit", code };
+    if (code === "changed") return { layer: "commit", code };
+    if (code === "busy") return { layer: "lifecycle", code };
+    if (code === "cancelled") return { layer: "cancel", code };
+    return { layer: "leaf", code: code ?? "manual" };
+  }
+  if (code === "busy") return { layer: "lifecycle", code };
+  if (code === "persistence") return { layer: "commit", code };
+  if (code === "changed" || name === "SurfaceChangedError") return { layer: "commit", code: code ?? "changed" };
+  if (code === "SUMMARY_EMPTY" || code === "MAX_TOKENS" || code === "LEAF_EXHAUSTED" || code === "SUMMARY_NOT_SHRINKING") {
+    return { layer: "leaf", code };
+  }
+  if (error instanceof LlmError) return { layer: "stream", code: code ?? "llm" };
+  if (/idle timeout|stream idle|upstream|transport|ETIMEDOUT|ECONNRESET|socket hang up|timed out/iu.test(message)) {
+    return { layer: "stream", code: code ?? "stream" };
+  }
+  if (/not smaller than|shrink|produced no text|truncated at the token cap/iu.test(message)) {
+    return { layer: "leaf", code: code ?? "leaf" };
+  }
+  return { layer: "unknown", code: code ?? "unknown" };
+}
+
 // ── shrink-retry wording ───────────────────────────────────────────────────
 
 /**
@@ -815,11 +884,16 @@ export class LcmCompactionEngine extends CompactionEngine {
           return next();
         }
         const message = describeError(error);
-        ctx.logger.warn(`step compaction failed: ${message}; continuing the turn`);
+        // LAYERED on purpose: a step that failed because the transport went quiet and a
+        // step that failed because the model wrote nothing usable read identically
+        // before this, and they call for different actions (wait/retry vs inspect the
+        // span). The layer name is the whole report — behaviour is unchanged.
+        const failure = classifyCompactionFailure(error);
+        ctx.logger.warn(`step compaction failed [${failure.layer}/${failure.code}]: ${message}; continuing the turn`);
         // Also to the debug log: ctx.logger.warn is invisible from a headless
         // run's stderr, and "compaction silently never fires" looked exactly
         // like "compaction fired and failed" until this line existed.
-        engineDebug(this.config, `step compaction failed: ${message}`);
+        engineDebug(this.config, `step compaction failed [${failure.layer}/${failure.code}]: ${message}`);
       }
       return next();
     }));
@@ -1387,9 +1461,13 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param options - `{ keepFloor }`; true only for a YIELD (the user is speaking).
    */
   _cancelBackgroundJobs(reason) {
-    for (const job of this.backgroundJobs?.values() ?? []) {
-      job.epoch += 1;
-      job.abort?.abort(new Error(reason));
+    for (const id of [...(this.backgroundJobs?.keys() ?? [])]) {
+      // A disposal is a CANCELLATION, not a completion: the floor was never reached,
+      // and nothing durable is claimed about the job. Writing the terminal HERE is what
+      // makes a reload with an open job answerable afterwards — measured 2026-12-08,
+      // the one production job simply vanished from the record at engine dispose, and a
+      // reader could not tell "finished" from "cancelled" from "never started".
+      this._settleBackground({ id }, reason, { phase: "cancelled", details: { layer: "lifecycle" } });
     }
     this.backgroundJobs?.clear();
     this.pendingFloors?.clear();
@@ -1403,6 +1481,47 @@ export class LcmCompactionEngine extends CompactionEngine {
       job.epoch += 1;
       job.abort?.abort(new Error(reason));
       this.backgroundJobs?.delete(id);
+      // ONE terminal per job, whichever exit reaches it first. The job is the unit a
+      // reader pairs against its `start` line, so a second settle (a stale tick running
+      // after the job already settled) must not append a second close: two terminals
+      // would read as two jobs and understate the floor that is still owed.
+      if (job.terminal !== true) {
+        job.terminal = true;
+        // The phase vocabulary answers "why did it stop", and every reason this method
+        // is called with maps to exactly one of them:
+        //   done        the floor was reached (or the foreground reached it for us)
+        //   stalled     the retry budget ran out
+        //   no-range    nothing compactable could reach the floor
+        //   yielded     the user spoke; the job stops, the floor stays owed
+        //   invalidated the route or the configuration moved under the body
+        //   cancelled   the engine is being disposed / automatic compaction switched off
+        //   error       the commit or its durability flush failed
+        // `reached` is the target question, deliberately separate from the phase: a
+        // phase says why work stopped, and only `done` claims the floor was met.
+        const phase = options.phase ?? (options.keepFloor === true ? "yielded" : "settled");
+        const reached = options.reached ?? phase === "done";
+        this.logCompaction(
+          session,
+          "compaction/background",
+          options.level ?? (phase === "done" ? "info" : phase === "error" ? "error" : "warn"),
+          options.message ?? `background job ${phase}: ${reason}`,
+          {
+            mode: "background",
+            phase,
+            reason,
+            terminal: true,
+            reached,
+            floorKept: options.keepFloor === true,
+            floor: job.floorTokens,
+            target: job.targetTokens,
+            reclaimed: job.reclaimed,
+            failures: job.failures,
+            route: job.routeKey,
+            stamp: job.stamp,
+            ...(typeof options.details === "object" && options.details !== null ? options.details : {})
+          }
+        );
+      }
     }
     if (options.keepFloor !== true) this.pendingFloors?.delete(id);
     engineDebug(this.config, `background settled (${reason})${options.keepFloor === true ? " floor kept" : ""}`);
@@ -1415,7 +1534,12 @@ export class LcmCompactionEngine extends CompactionEngine {
     if (job === undefined) return;
     // A YIELD: the job goes, the floor stays. The user is back, and the sweep that runs
     // for them must aim at the same floor rather than pricing a fresh share on top.
-    this._settleBackground(agent?.session, "inbox has new work", { keepFloor: true });
+    this._settleBackground(agent?.session, "inbox has new work", {
+      keepFloor: true,
+      phase: "yielded",
+      message: "background job yielded: the user has new work",
+      details: { layer: "lifecycle" }
+    });
   }
 
   _backgroundCompact(agent) {
@@ -1533,7 +1657,22 @@ export class LcmCompactionEngine extends CompactionEngine {
     // Dropping them is the only honest answer — committing one would fold a span with
     // a summary written for a different model or a different leaf width.
     if (job !== undefined && (job.requestRouteKey !== requestRouteKey || job.routeKey !== routeKey || job.stamp !== stamp)) {
-      this._settleBackground(session, job.requestRouteKey !== requestRouteKey || job.routeKey !== routeKey ? "route changed" : "configuration changed");
+      this._settleBackground(
+        session,
+        job.requestRouteKey !== requestRouteKey || job.routeKey !== routeKey ? "route changed" : "configuration changed",
+        {
+          // Not a failure and not a completion: the bodies were priced for a world that
+          // no longer exists, so the job is dropped with the reason stated. The floor is
+          // discarded too — it was priced against the same old route/stamp.
+          phase: "invalidated",
+          message: job.requestRouteKey !== requestRouteKey || job.routeKey !== routeKey
+            ? "background job invalidated: its route changed"
+            : "background job invalidated: its configuration changed",
+          // Only the layer: the job's own `route` and `stamp` are already on the record,
+          // and the CURRENT ones would overwrite them with the world that replaced it.
+          details: { layer: "lifecycle" }
+        }
+      );
       job = undefined;
     }
     let owed = this.pendingFloors?.get(session.id);
@@ -1642,14 +1781,10 @@ export class LcmCompactionEngine extends CompactionEngine {
     }
     // ── the target, which is what ends a job ──────────────────────────────
     if (job.done) {
-      this._settleBackground(session, "floor reached");
-      this.logCompaction(session, "compaction/background", "info", `background job finished: reclaimed ${job.reclaimed}/${job.targetTokens} tokens`, {
-        mode: "background",
+      this._settleBackground(session, "floor reached", {
         phase: "done",
-        target: job.targetTokens,
-        floor: job.floorTokens,
-        reclaimed: job.reclaimed,
-        tokens: measurement.totalTokens
+        message: `background job finished: reclaimed ${job.reclaimed}/${job.targetTokens} tokens`,
+        details: { tokens: measurement.totalTokens }
       });
       return false;
     }
@@ -1657,13 +1792,9 @@ export class LcmCompactionEngine extends CompactionEngine {
       // Exhausted: job AND floor go. A kept floor would build a NEW job on the next
       // idle tick with a reset retry budget, so the same unworkable leaf would be paid
       // for forever — the unbounded retry this budget exists to stop.
-      this._settleBackground(session, "exhausted after " + job.failures + " attempt(s)");
-      this.logCompaction(session, "compaction/background", "warn", `background job stopped after ${job.failures} fruitless attempt(s)`, {
-        mode: "background",
+      this._settleBackground(session, "exhausted after " + job.failures + " attempt(s)", {
         phase: "stalled",
-        target: job.targetTokens,
-        reclaimed: job.reclaimed,
-        failures: job.failures
+        message: `background job stopped after ${job.failures} fruitless attempt(s)`
       });
       return false;
     }
@@ -1701,9 +1832,10 @@ export class LcmCompactionEngine extends CompactionEngine {
       // This floor cannot be reached from the current surface under its retention and
       // leaf rules. End the attempt once instead of rebuilding its retry budget on every
       // idle notification.
-      this._settleBackground(session, "no compactable range for the owed floor");
-      this.logCompaction(session, "compaction/background", "warn", "background job stopped: no compactable range for the owed floor", {
-        mode: "background", phase: "no-range", floor: job.floorTokens, tokens: measurement.totalTokens
+      this._settleBackground(session, "no compactable range for the owed floor", {
+        phase: "no-range",
+        message: "background job stopped: no compactable range for the owed floor",
+        details: { tokens: measurement.totalTokens, layer: "plan" }
       });
       return false;
     }
@@ -1855,11 +1987,22 @@ export class LcmCompactionEngine extends CompactionEngine {
         // re-attempt this body or credit it as durable reclaim; the next engine/session pass
         // must remeasure from its recovered surface.
         job.drop(entry.key);
-        this._settleBackground(session, "durability flush failed");
-        trace.settle("compaction/error", "error", `background commit was not durable: ${describeError(error)}`, { mode: "background", phase: "persistence", durable: false });
+        this._settleBackground(session, "durability flush failed", {
+          phase: "error",
+          level: "error",
+          message: "background job ended: its commit was not durable",
+          details: { layer: classifyCompactionFailure(error).layer, durable: false }
+        });
+        trace.settle("compaction/error", "error", `background commit was not durable: ${describeError(error)}`, { mode: "background", phase: "persistence", durable: false, layer: "commit" });
         return undefined;
       }
-      trace.settle("compaction/error", "error", `background commit failed: ${describeError(error)}`, { mode: "background", phase: "error" });
+      const failure = classifyCompactionFailure(error);
+      trace.settle(
+        "compaction/error",
+        "error",
+        `background commit failed [${failure.layer}/${failure.code}]: ${describeError(error)}`,
+        { mode: "background", phase: "error", layer: failure.layer, code: failure.code }
+      );
       job.fail();
       return undefined;
     }
@@ -2499,10 +2642,33 @@ export class LcmCompactionEngine extends CompactionEngine {
             `pressure exhausted: ${measurement.totalTokens} >= ${spec.thresholdTokens} but nothing is compactable (baseline is above the threshold; lower it or accept this size)`
           );
           // A pass that already wrote a checkpoint and then found nothing left is a
-          // FINISH, not a failure: the backlog it was admitted for is gone.
-          trace.finish(
+          // FINISH only when it actually reached its floor. The floor is the ONE
+          // definition of done (the token target this pass was admitted for), so a
+          // drained prefix that is still above it is reported as a PARTIAL with its stop
+          // reason: "the backlog is gone" and "the target was met" are two different
+          // facts, and only the second may end a sweep as a finish.
+          //
+          // The floor is not retained in this exit: nothing compactable means the number
+          // is unreachable from this surface, and keeping it would make every idle tick
+          // start a job that can only report `no-range`. The stall hold armed above is
+          // what stops the same question being re-decided immediately.
+          const met = measurement.totalTokens <= sweepFloorTokens;
+          trace.settle(
+            met ? "compaction/finish" : "compaction/partial",
+            met ? "info" : "warn",
             "sweep drained after " + passes + " leaf/leaves: " + measurement.totalTokens + " tokens, nothing compactable left",
-            { mode: "sweep", stop: "backlog_drained", passes, tokens: measurement.totalTokens, threshold: spec.thresholdTokens, floor: sweepFloorTokens }
+            {
+              mode: "sweep",
+              stop: "backlog_drained",
+              passes,
+              tokens: measurement.totalTokens,
+              threshold: spec.thresholdTokens,
+              floor: sweepFloorTokens,
+              targetMet: met,
+              floorKept: false,
+              unreachable: !met,
+              layer: "plan"
+            }
           );
           return { value: result };
         }
@@ -2542,12 +2708,26 @@ export class LcmCompactionEngine extends CompactionEngine {
         const remaining = selectCompactableRange(agent.session, measurement, spec.retainTokens, this.config.summaryFloorTokens, this.config.leafSpanTokens, this.config.condensationFanin);
         if (remaining === null) {
           // "Nothing left" is a real answer, not a silent return: a pass that wrote
-          // leaves finished, one that wrote none stopped short.
+          // leaves and reached the floor finished; anything else stopped short. Same
+          // rule as the drained exit above — only the floor may end a sweep as a
+          // finish, and an unreachable floor is reported rather than retained.
+          const met = measurement.totalTokens <= sweepFloorTokens;
           trace.settle(
-            result === null ? "compaction/partial" : "compaction/finish",
-            "info",
+            met ? "compaction/finish" : "compaction/partial",
+            met ? "info" : "warn",
             "sweep ended with nothing compactable after " + passes + " leaf/leaves",
-            { mode: "sweep", stop: "exhausted", passes, tokens: measurement.totalTokens, threshold: spec.thresholdTokens, floor: sweepFloorTokens }
+            {
+              mode: "sweep",
+              stop: met ? "exhausted" : "exhausted_above_floor",
+              passes,
+              tokens: measurement.totalTokens,
+              threshold: spec.thresholdTokens,
+              floor: sweepFloorTokens,
+              targetMet: met,
+              floorKept: false,
+              unreachable: !met,
+              layer: "plan"
+            }
           );
           engineDebug(
             this.config,
@@ -2568,7 +2748,11 @@ export class LcmCompactionEngine extends CompactionEngine {
             // The floor is met, so nothing of the background attempt survives it: the
             // residual prepared bodies were priced for spans that are now folded, and a
             // kept job would be read by the next sweep as work still owed.
-            this._settleBackground(agent.session, "foreground reached the floor");
+            this._settleBackground(agent.session, "foreground reached the floor", {
+              phase: "done",
+              message: "background job finished: the foreground sweep reached its floor",
+              details: { layer: "lifecycle", supersededBy: "foreground" }
+            });
           } else {
             this.pendingFloors?.set(agent.session.id, {
               floorTokens: sweepFloorTokens,
@@ -2597,14 +2781,36 @@ export class LcmCompactionEngine extends CompactionEngine {
               target: sweepTargetTokens,
               floor: sweepFloorTokens,
               targetMet: met,
+              // A short stop keeps the floor it owes; the job that continues it aims at
+              // THIS number rather than pricing a fresh share on top (see the handoff
+              // above). Stated in the record because it is the difference between "the
+              // next pass continues" and "the backlog is gone".
+              floorKept: !met,
+              // A sweep's own budget is the batch layer: the hard clock, the soft
+              // target, the pass cap. Never the stream layer, and never the commit layer.
+              layer: "batch",
               elapsedMs: Date.now() - sweepStart
             }
           );
           return result;
         }
+        // Exhausting the retry budget is the LEAF layer: the same span failed its
+        // allowed attempts (or the plan refused to admit one), which is a verdict about
+        // this leaf rather than about the transport.
+        const exhaustedFailure = { layer: "leaf", code: "LEAF_EXHAUSTED" };
         trace.error(
           `still above threshold after ${spec.compactionRetries + 1} attempt(s): ${measurement.totalTokens} tokens >= ${spec.thresholdTokens}`,
-          { mode: sweep ? "sweep" : "single-pass", passes, tokens: measurement.totalTokens, threshold: spec.thresholdTokens, stop: stopReason }
+          {
+            mode: sweep ? "sweep" : "single-pass",
+            passes,
+            tokens: measurement.totalTokens,
+            threshold: spec.thresholdTokens,
+            stop: stopReason,
+            floor: sweepFloorTokens,
+            targetMet: false,
+            floorKept: false,
+            layer: exhaustedFailure.layer
+          }
         );
         throw new Error(`compaction still above threshold after ${spec.compactionRetries + 1} compaction attempts (${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`);
       }
