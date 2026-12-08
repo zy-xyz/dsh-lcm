@@ -19,7 +19,7 @@ import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from "@deepseek-ai/dsh-llm";
 import { assertNever } from "@deepseek-ai/dsh-util-values";
 import { COMPILER_REV, estimateEntryTokens, isCheckpointSource, renderEventBody } from "./compiler.js";
 import { resolveEventAt, sessionEvents } from "./events.js";
-import { describeError, engineDebug } from "./debug.js";
+import { describeError, engineDebug, engineLog } from "./debug.js";
 import {
   TargetPressureConfigError,
   resolveCompactSpec,
@@ -442,6 +442,36 @@ export function mergeCompactionConfig(declared, overlay, patch = {}) {
   return merged;
 }
 
+/**
+ * Record that this process loaded the engine, and with which budget.
+ *
+ * A module function rather than a statement buried in the constructor: the
+ * constructor needs a live cordis context (`super(ctx)` publishes the service), and a
+ * test that cannot construct the row would otherwise have no way to check that the
+ * startup line is written at all. Called once per row, before any listener is armed,
+ * so a profile whose engine never fires still has a timestamped record that it loaded.
+ * @param config - the resolved engine config.
+ * @returns the written record, or null when the store could not write.
+ */
+export function logStartup(config) {
+  return engineLog({
+    scope: "plugin",
+    level: "info",
+    event: "engine/start",
+    message: `dsh-lcm engine loaded (rev ${COMPILER_REV})`,
+    details: {
+      rev: COMPILER_REV,
+      auto: config?.auto === true,
+      debug: config?.debug === true,
+      thresholdFullSweep: config?.thresholdFullSweep === true,
+      sweepSeconds: config?.fullSweepMaxSeconds,
+      sweepTargetShare: config?.fullSweepTargetShare,
+      sweepReserveSeconds: config?.fullSweepReserveSeconds,
+      leafSpanTokens: config?.leafSpanTokens
+    }
+  });
+}
+
 export class LcmCompactionEngine extends CompactionEngine {
   static inject = [
     "llm",
@@ -572,6 +602,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     this.declared = config;
     this.config = resolveConfig(mergeCompactionConfig(config, overlayFor("compaction")));
     engineDebug(this.config, `constructed rev=${COMPILER_REV} debugLog=${this.config.debugLogPath} summaryRatio=${this.config.summaryRatio} cap=${this.config.checkpointCap}`);
+    logStartup(this.config);
     this._autoDisposer = null;
     this._autoActive = false;
     // Per-session stall hold: { tokens, until }. See compactPressure for why a hold
@@ -597,6 +628,54 @@ export class LcmCompactionEngine extends CompactionEngine {
         () => this.describeLive()
       ));
     }
+  }
+  /**
+   * One session-scoped lifecycle entry.
+   *
+   * Metadata only, by construction: token counts, stop reasons, pass counts, the
+   * configured clocks. The store redacts by key as a second line of defence, but the
+   * reason this helper takes a fixed shape is that a compaction log is read months
+   * later by someone asking "why did it stop", not "what did the user say".
+   * @param session - the session the pass belongs to.
+   * @param event - `compaction/start|finish|partial|error`.
+   * @param level - `info` | `warn` | `error`.
+   * @param message - one human line; the store truncates it.
+   * @param details - structured numbers and names.
+   */
+  logCompaction(session, event, level, message, details) {
+    engineLog({ scope: "session", sessionId: session?.id ?? "unknown", level, event, message, details });
+  }
+  /**
+   * Open a compaction's start entry and return its one-shot settler.
+   *
+   * A start with no terminal is worse than no start at all: a reader tailing the log
+   * cannot tell "the pass is still running" from "the pass died", and every consumer
+   * that pairs events must guess. So the pair is enforced by construction — the
+   * settler writes at most ONE terminal, whichever exit gets there first, and
+   * `runCompactionPasses` calls it from a finally for the exits no hook describes.
+   *
+   * The terminal vocabulary is fixed: finish (work done), partial (stopped short),
+   * error (threw), aborted (cancelled).
+   * @param session - the session the pass belongs to.
+   * @param message - the start line.
+   * @param details - structured start metadata.
+   * @returns `{ settle, finish, partial, error, settled }`.
+   */
+  beginCompactionLog(session, message, details) {
+    this.logCompaction(session, "compaction/start", "info", message, details);
+    const state = {
+      settled: false,
+      settle: (event, level, text, extra) => {
+        if (state.settled) return false;
+        state.settled = true;
+        this.logCompaction(session, event, level, text, extra);
+        return true;
+      }
+    };
+    state.finish = (text, extra) => state.settle("compaction/finish", "info", text, extra);
+    state.partial = (text, extra) => state.settle("compaction/partial", "warn", text, extra);
+    state.error = (text, extra) => state.settle("compaction/error", "error", text, extra);
+    return state;
   }
   /** Register or dispose the automatic-compaction listeners with the `auto` flag. */
   _syncAuto() {
@@ -1664,8 +1743,31 @@ export class LcmCompactionEngine extends CompactionEngine {
         + (prepared.shadowedTokenCount - replacement);
       return `自动压缩进度：已压 ${done}/约${Math.max(done, sweepEstimate)} 片；累计用时 ${Math.round((Date.now() - sweepStart) / 1000)}s；累计回收 ~${Math.max(0, reclaimed)} tokens；剩余原文保留。`;
     };
+    // Opened BEFORE the loop: an entry describing a pass that is about to rewrite the
+    // surface must be durable even if the process dies mid-pass, or the log's last word
+    // about that session would be an older pass. The settler it returns is what makes
+    // this entry PAIRED — see `runCompactionPasses`.
+    const trace = this.beginCompactionLog(
+      agent.session,
+      `${sweep ? "sweep" : "single-pass"} start: ${measurement.totalTokens} tokens, threshold ${spec.thresholdTokens}`,
+      {
+        mode: sweep ? "sweep" : "single-pass",
+        force,
+        batch: wantsBatch,
+        tokens: measurement.totalTokens,
+        threshold: spec.thresholdTokens,
+        target: sweepTargetTokens,
+        floor: sweepFloorTokens,
+        passBudget,
+        hardSeconds: this.config.fullSweepMaxSeconds,
+        reserveSeconds: this.config.fullSweepReserveSeconds,
+        softSeconds: this.config.fullSweepSoftSeconds
+      }
+    );
     return await this.runCompactionPasses(agent, signal, {
       mode: "sweep",
+      // The one-shot terminal writer for this pass.
+      trace,
       baseline: measurement,
       header,
       // The route whose transport pays for these leaves. Keyed here rather than
@@ -1773,7 +1875,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         Math.max(recentWallP90(walls), this.config.leafEstimateFloorSeconds * 1000),
         this.config.fullSweepMaxSeconds * 1000
       ),
-      onEmptyPlan: ({ measurement, result }) => {
+      onEmptyPlan: ({ measurement, result, passes }) => {
         // Silence here was misleading: "over threshold but nothing to compact" and
         // "compaction is broken" looked identical in the log. Measured case - a
         // 14 372-token session with retainTokens 4 472 leaves ONE 233-token node
@@ -1801,10 +1903,28 @@ export class LcmCompactionEngine extends CompactionEngine {
             this.config,
             `pressure exhausted: ${measurement.totalTokens} >= ${spec.thresholdTokens} but nothing is compactable (baseline is above the threshold; lower it or accept this size)`
           );
+          // A pass that already wrote a checkpoint and then found nothing left is a
+          // FINISH, not a failure: the backlog it was admitted for is gone.
+          trace.finish(
+            "sweep drained after " + passes + " leaf/leaves: " + measurement.totalTokens + " tokens, nothing compactable left",
+            { mode: "sweep", stop: "backlog_drained", passes, tokens: measurement.totalTokens, threshold: spec.thresholdTokens, floor: sweepFloorTokens }
+          );
           return { value: result };
         }
         hold();
-        if (!requireBelowThreshold) return { value: null };
+        if (!requireBelowThreshold) {
+          // A sweep that found nothing to compact: the pass opened and the loop is
+          // about to return with no work. This is the exit that used to leave a start
+          // with no terminal at all.
+          trace.partial("sweep found no compactable range", {
+            mode: "sweep",
+            stop: "no_range",
+            tokens: measurement.totalTokens,
+            threshold: spec.thresholdTokens,
+            passes
+          });
+          return { value: null };
+        }
         // A model switch that cannot make progress is a refusal, because admitting
         // the new model would send an over-threshold request.
         throw new Error(`no safe compaction range can reduce ${targetKey} context below its threshold (${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`);
@@ -1826,6 +1946,14 @@ export class LcmCompactionEngine extends CompactionEngine {
         // range the loop just refused as "still compactable" and the error survives.
         const remaining = selectCompactableRange(agent.session, measurement, spec.retainTokens, this.config.summaryFloorTokens, this.config.leafSpanTokens, this.config.condensationFanin);
         if (remaining === null) {
+          // "Nothing left" is a real answer, not a silent return: a pass that wrote
+          // leaves finished, one that wrote none stopped short.
+          trace.settle(
+            result === null ? "compaction/partial" : "compaction/finish",
+            "info",
+            "sweep ended with nothing compactable after " + passes + " leaf/leaves",
+            { mode: "sweep", stop: "exhausted", passes, tokens: measurement.totalTokens, threshold: spec.thresholdTokens, floor: sweepFloorTokens }
+          );
           engineDebug(
             this.config,
             `pressure exhausted: ${measurement.totalTokens} >= ${spec.thresholdTokens} but nothing is compactable (baseline is above the threshold; lower it or accept this size)`
@@ -1837,12 +1965,36 @@ export class LcmCompactionEngine extends CompactionEngine {
         // only a failure when nothing was written at all, which the loop above already
         // turned into a return/throw.
         if (sweep && result !== null) {
+          const met = measurement.totalTokens <= sweepFloorTokens;
           engineDebug(
             this.config,
-            `sweep stopped (${stopReason.length > 0 ? stopReason : "pass_budget_exhausted"}) after ${passes} leaf pass(es): ${measurement.totalTokens} tokens, target ${sweepFloorTokens}, threshold ${spec.thresholdTokens}; ${measurement.totalTokens <= sweepFloorTokens ? "target met" : "the next pass continues"}`
+            `sweep stopped (${stopReason.length > 0 ? stopReason : "pass_budget_exhausted"}) after ${passes} leaf pass(es): ${measurement.totalTokens} tokens, target ${sweepFloorTokens}, threshold ${spec.thresholdTokens}; ${met ? "target met" : "the next pass continues"}`
+          );
+          // finish vs partial is the distinction an operator actually needs: "the
+          // backlog is gone" and "the clock ran out, ask again next turn" are both
+          // successful returns and must not look alike in the log.
+          trace.settle(
+            met ? "compaction/finish" : "compaction/partial",
+            met ? "info" : "warn",
+            `sweep ${met ? "finished" : "stopped short"} (${stopReason.length > 0 ? stopReason : "pass_budget_exhausted"}) after ${passes} leaf/leaves: ${measurement.totalTokens} tokens`,
+            {
+              mode: "sweep",
+              stop: stopReason.length > 0 ? stopReason : "pass_budget_exhausted",
+              passes,
+              tokens: measurement.totalTokens,
+              threshold: spec.thresholdTokens,
+              target: sweepTargetTokens,
+              floor: sweepFloorTokens,
+              targetMet: met,
+              elapsedMs: Date.now() - sweepStart
+            }
           );
           return result;
         }
+        trace.error(
+          `still above threshold after ${spec.compactionRetries + 1} attempt(s): ${measurement.totalTokens} tokens >= ${spec.thresholdTokens}`,
+          { mode: sweep ? "sweep" : "single-pass", passes, tokens: measurement.totalTokens, threshold: spec.thresholdTokens, stop: stopReason }
+        );
         throw new Error(`compaction still above threshold after ${spec.compactionRetries + 1} compaction attempts (${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`);
       }
     });
@@ -2062,6 +2214,29 @@ export class LcmCompactionEngine extends CompactionEngine {
    *   short circuit decides.
    */
   async runCompactionPasses(agent, signal, policy) {
+    // The PAIRING boundary. Every return, throw and cancellation of the loop passes
+    // through here, so "each start has exactly one terminal" is a property of this
+    // method rather than of every hook remembering to report.
+    try {
+      return await this.passLoop(agent, signal, policy);
+    } catch (error) {
+      const aborted = signal?.aborted === true || (error instanceof Error && error.name === "AbortError");
+      policy.trace?.settle(
+        aborted ? "compaction/aborted" : "compaction/error",
+        aborted ? "warn" : "error",
+        aborted ? "pass aborted" : describeError(error),
+        { stop: aborted ? "aborted" : "error" }
+      );
+      throw error;
+    } finally {
+      // Idempotent: a hook that already settled keeps its numbers, and a silent exit
+      // (an empty plan that wrote nothing) still gets a terminal instead of a dangling
+      // start. `partial` is the honest default — the pass did not report a finish.
+      policy.trace?.partial("pass ended without a reported stop", { stop: "unreported" });
+    }
+  }
+  /** The pass loop itself; the pairing wrapper above owns its exits. */
+  async passLoop(agent, signal, policy) {
     const meter = this.ctx.tokenMeter;
     let measurement = policy.baseline;
     let leafWallMs = this.config.leafEstimateFloorSeconds * 1000;
@@ -2168,6 +2343,10 @@ export class LcmCompactionEngine extends CompactionEngine {
     try {
       return agent.runMaintenance(async (agentSignal) => {
         const operationSignal = agentSignal;
+        // Declared OUTSIDE the try: the catch has to settle it. Null until the pass is
+        // actually opened — a /compact that refuses before pricing never logged a start,
+        // so there is nothing to close.
+        let trace = null;
         try {
           operationSignal.throwIfAborted();
           const measurement = this.ctx.tokenMeter.measure(agent.session);
@@ -2282,8 +2461,14 @@ export class LcmCompactionEngine extends CompactionEngine {
           // log line and the progress text, never an admission gate: a finite backlog
           // that gets slower still owes its remaining leaves. Cancellation and the
           // bounded per-request retries are what terminate a failing pass.
+          trace = this.beginCompactionLog(
+            agent.session,
+            "manual start: " + measurement.totalTokens + " tokens, retain " + retainTokens,
+            { mode: "manual", tokens: measurement.totalTokens, retain: retainTokens, planned: plannedLeaves, leafSpanTokens: this.config.leafSpanTokens }
+          );
           return await this.runCompactionPasses(agent, operationSignal, {
             mode: "manual",
+            trace,
             baseline: measurement,
             // No routed envelope of its own: the fresh tail was priced above, and the
             // surface is measured exactly the way the old manual loop measured it.
@@ -2355,7 +2540,18 @@ export class LcmCompactionEngine extends CompactionEngine {
               Math.round(measuredMs / Math.max(1, committed)),
               this.config.leafEstimateFloorSeconds * 1000
             ),
-            onEmptyPlan: ({ result }) => ({ value: result }),
+            onEmptyPlan: ({ result }) => {
+              // For a manual request "nothing to compact" IS the answer (the command
+              // reports null), so it settles as a finish rather than a partial: the
+              // work the operator asked for is done.
+              trace.settle("compaction/finish", "info", result === null ? "manual: nothing to compact" : "manual: backlog drained", {
+                mode: "manual",
+                stop: "empty",
+                planned: plannedLeaves,
+                elapsedMs: Date.now() - startedAt
+              });
+              return { value: result };
+            },
             // No threshold to re-clear: a manual pass is over when the planner has
             // nothing left, which `onEmptyPlan` answers. A model switch's budget is
             // NOT manual semantics — it is a fixed pass count with its own refusal.
@@ -2364,6 +2560,10 @@ export class LcmCompactionEngine extends CompactionEngine {
               engineDebug(
                 this.config,
                 `manual batch stopped (${stopReason}) after ${committed} leaf/leaves of ${plan.length} planned, ${passes}/${plannedLeaves} done`
+              );
+              trace.partial(
+                "manual stopped (" + stopReason + ") after " + committed + " of " + plan.length + " planned leaf/leaves",
+                { mode: "manual", stop: stopReason, passes, committed, planned: plan.length, elapsedMs: Date.now() - startedAt }
               );
               return { value: result };
             },
@@ -2386,7 +2586,16 @@ export class LcmCompactionEngine extends CompactionEngine {
             )
           });
         } catch (error) {
-          if (agentSignal.aborted && operationSignal.reason === agentSignal.reason) throw new ManualCompactionError("cancelled", "manual compaction was cancelled", { cause: error });
+          // One terminal for this start, whatever the exit: cancellation is ABORTED, a
+          // real failure is ERROR, and a pass that never opened has nothing to close.
+          const cancelled = agentSignal.aborted && operationSignal.reason === agentSignal.reason;
+          trace?.settle(
+            cancelled ? "compaction/aborted" : "compaction/error",
+            cancelled ? "warn" : "error",
+            cancelled ? "manual cancelled" : "manual failed: " + describeError(error),
+            { mode: "manual", stop: cancelled ? "cancelled" : "error" }
+          );
+          if (cancelled) throw new ManualCompactionError("cancelled", "manual compaction was cancelled", { cause: error });
           operationSignal.throwIfAborted();
           throw error;
         }

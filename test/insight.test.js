@@ -140,7 +140,8 @@ test("the routes are built from config and refuse a non-GET", async () => {
   const routes = insightRoutes({ get: () => undefined }, resolveConfig({}));
   // Two read-only views plus the live-config endpoint. The config route accepts a
   // POST on purpose — it is the only writable surface this plugin exposes.
-  assert.equal(routes.length, 3, "one route per view, plus the config endpoint");
+  // One route per view, plus the live-config endpoint, plus the log view.
+  assert.equal(routes.length, 4, "one route per view, plus config and logs");
   const config = routes.find((route) => route.path === "/lcm-insight/config");
   assert.notEqual(config, undefined, "the live-config route is registered");
   const app = routes.find((route) => route.path === "/lcm-insight/app");

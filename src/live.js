@@ -23,6 +23,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { appendLog } from "./log-store.js";
+
 /** Where the panel's edits are persisted. */
 function overlayPath() {
   const home = process.env.DSH_HOME ?? path.join(os.homedir(), ".dsh");
@@ -801,5 +803,17 @@ export function applyLive(patch) {
     writeOverlay(surface, { ...overlayFor(surface), ...slice });
   }
   for (const { commit } of prepared) commit();
+  // Key NAMES only. The values are configuration, not secrets, but "which knob moved"
+  // is the question this answers, and a value log would be the one place a future
+  // credential-shaped key could quietly land.
+  // `accepted` is keyed by SURFACE, with the key names one level down.
+  const changedKeys = Object.values(accepted).flatMap((slice) => Object.keys(slice)).sort();
+  appendLog({
+    scope: "plugin",
+    level: "info",
+    event: "config/update",
+    message: "live config updated: " + changedKeys.join(", "),
+    details: { keys: changedKeys, surfaces: Object.keys(accepted).sort() }
+  });
   return { values: describeLive() };
 }

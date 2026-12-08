@@ -247,6 +247,14 @@ therefore the prefix re-sends, at the cost of each leaf carrying more detail and
 being likelier to drop some. 24 000 is the default because it is the size at which
 the measured response stopped being truncated.
 
+## Operational logs
+
+The existing LCM panel includes a **Logs** tab with two scopes: plugin-wide events (startup, live-config key changes, and insight-route failures) and the current session’s compaction lifecycle. Entries are structured JSONL under `$DSH_HOME/lcm-logs/`, paged newest-first, and rotated at 2 MiB per file with one previous generation retained. A cursor that aged out during rotation is reported explicitly.
+
+Compaction records contain route-independent metadata such as trigger mode, pass count, token estimates, stop reason and duration. Message bodies and prompts are not logged; structured secret-bearing keys and common credential-shaped strings are scrubbed before persistence. Each `compaction/start` has exactly one `finish`, `partial`, `error`, or `aborted` terminal entry.
+
+The Logs tab polls only while open, shows local time with the original ISO timestamp on hover, and separates plugin scope from the active session.
+
 ## Tools
 
 | tool | purpose |

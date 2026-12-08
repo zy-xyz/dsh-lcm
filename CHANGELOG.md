@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.42.0 — 2026-12-08 — operational logs in the LCM panel
+
+The existing LCM panel adds a Logs tab with separate plugin-wide and current-session feeds. Structured JSONL records live under `$DSH_HOME/lcm-logs/`, rotate at a bounded size, and expose newest-first cursor paging; the reader reports when a cursor aged out during rotation. Compaction starts now have exactly one terminal event (finish, partial, error, or aborted), so a stalled start is distinguishable from work still in progress.
+
+Credential-shaped text is scrubbed before persistence, structured secret-bearing keys are dropped, and tests run with per-process temporary DSH homes rather than the operator profile.
+
+### Added
+
+- Plugin startup, live-config key changes, insight-route failures, and compaction lifecycle events in the structured log feed.
+- A fourth LCM panel tab with plugin/session scope, paging, polling while open, local-time display, readable session labels, and explicit rotation/error states.
+- Bounded JSONL rotation, scope-separated stores, cursor-expiry signaling, and secret scrubbing.
+
+### Fixed
+
+- Pair every compaction start with one terminal event, including empty-plan, abort, and thrown exits.
+- Isolate the test suite from the real `$DSH_HOME` and bound log reads/writes.
+
 ## 0.41.0 — 2026-12-08 — shared compaction passes and usage you can verify
 
 Manual `/compact` and automatic sweeps now share one plan → summarize → ordered-commit loop; each entry keeps its own stop policy, and manual batches finish the work they have already admitted. The insight view adds provider-reported usage coverage, a clearly labelled observed-field subtotal, and event-clock percentiles in seconds. Missing cache-write and price metadata remain explicitly unknown; nothing is presented as a complete bill without all required fields.

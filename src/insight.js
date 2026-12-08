@@ -24,6 +24,7 @@ import { VECTOR_TEXT_LIMIT, resolveVectorConfig, vectorCacheStats } from "./vect
 import { collectVectorItems } from "./search.js";
 import { deriveEventMessage } from "./events.js";
 import { applyLive, describeKeys, describeLive } from "./live.js";
+import { appendLog, readLogs } from "./log-store.js";
 
 /** Chars per token, measured against `dsh-token-meter` on real checkpoint bodies. */
 const CHARS_PER_TOKEN = 3.9;
@@ -871,6 +872,9 @@ const ROUTE_SESSION = "/lcm-insight/session";
 /** Read and write the live-tunable configuration. */
 const ROUTE_CONFIG = "/lcm-insight/config";
 
+/** Read the structured log store: plugin scope, or one session's scope. */
+const ROUTE_LOGS = "/lcm-insight/logs";
+
 /** Skip a log bigger than this; inflating a huge log would block the event loop. */
 const MAX_LOG_BYTES = 96 * 1024 * 1024;
 
@@ -1368,13 +1372,29 @@ function readJsonBody(req, limitBytes = 1 << 20) {
  * @param route - which route failed.
  * @param error - the thrown value.
  */
-function reportRouteFailure(ctx, route, error) {
+function reportRouteFailure(ctx, route, error, session) {
   const detail = error instanceof Error ? (error.stack ?? error.message) : String(error);
   try {
     fs.appendFileSync("/tmp/lcm-insight-route-errors.log", new Date().toISOString() + " [" + route + "] " + detail + "\n\n");
   } catch {
     // The file is a diagnostic; losing it must not lose the error.
   }
+  // The same failure in the STRUCTURED store: the panel's log view is where an
+  // operator looks after a restart, and the /tmp file above does not survive one.
+  appendLog({
+    // PLUGIN scope even when the failure names a session: a route failure is a
+    // process-level event. The session it happened on rides along so the plugin feed
+    // can show which conversation was being read when it broke.
+    scope: "plugin",
+    level: "error",
+    event: "route/error",
+    // The first line only: a stack in `message` is truncated by the store anyway,
+    // and the useful part of a route failure is which route and why.
+    message: detail.split("\n")[0],
+    ...session?.id === undefined ? {} : { sessionId: session.id },
+    ...session?.title === undefined ? {} : { sessionTitle: session.title },
+    details: { route }
+  });
   try {
     const logger = ctx === undefined || ctx === null ? undefined : ctx.logger;
     if (typeof logger?.warn === "function") logger.warn(`lcm-insight ${route} route failed: ${detail}`);
@@ -1705,6 +1725,9 @@ const vectorReadyForStats = resolved.enabled === true;
         const liveSession = ctx.get("sessions")?.get?.(id) ?? null;
         const report = cachedReport(entry.file, entry.mtimeMs, liveSession?.log ?? null);
         if (report === null) {
+          // The session handler's own failure path: an unreadable log is not a 400, and
+          // the plugin feed must name WHICH session could not be read.
+          reportRouteFailure(ctx, "session", new Error("the log for " + id + " could not be read"), { id, title: sessionTitle(titleDir, id) });
           sendJson(res, 500, { error: "the log for " + id + " could not be read" });
           return;
         }
@@ -1747,6 +1770,72 @@ const vectorReadyForStats = resolved.enabled === true;
         }
         sessionSnapshots.set(id, { at: Date.now(), body });
         sendJson(res, 200, body);
+      }
+    },
+    // ── the structured log ────────────────────────────────────────────────
+    // A VIEW over `<DSH_HOME>/lcm-logs`: the browser half cannot read host files, and
+    // "the sweep stopped after one leaf" is answered by these entries rather than by a
+    // debug tail an operator had to enable in advance. Read-only by construction — the
+    // store is written by the engine, never by this route.
+    //
+    // The envelope is fixed: `{ scope, sessionId, entries, nextCursor }`. `sessionId` is
+    // null for the plugin scope, `entries` is newest-first, and `nextCursor` is the id
+    // to pass back as `before` when the page did not reach the end of the file.
+    //
+    // OPTIONAL `stale: true` on a page: the `before` cursor is older than what rotation
+    // kept, so the answer is an EMPTY page with no cursor (the client should say "older
+    // entries were rotated away"), never the newest page again — that is what made a
+    // "load older" button loop.
+    {
+      kind: "exact",
+      path: ROUTE_LOGS,
+      async handler(req, res) {
+        if (refused(req, res, allowLan)) return;
+        if (req.method !== "GET") {
+          sendJson(res, 405, { error: "GET only" });
+          return;
+        }
+        let params;
+        try {
+          params = new URL(req.url ?? "/", "http://localhost").searchParams;
+        } catch {
+          sendJson(res, 400, { error: "unreadable query" });
+          return;
+        }
+        const scope = params.get("scope") ?? "plugin";
+        if (scope !== "plugin" && scope !== "session") {
+          sendJson(res, 400, { error: "scope must be plugin or session" });
+          return;
+        }
+        // The id is validated HERE as well as sanitized in the store: a route that
+        // accepted a path-shaped id and quietly wrote it under a mangled name would
+        // answer 200 for a log that can never exist.
+        const id = params.get("id") ?? "";
+        if (scope === "session" && !/^session-[\w-]+$/u.test(id)) {
+          sendJson(res, 400, { error: "id must be a session id" });
+          return;
+        }
+        const before = params.get("before") ?? "";
+        if (before.length > 200) {
+          sendJson(res, 400, { error: "before must be an entry id" });
+          return;
+        }
+        const rawLimit = params.get("limit");
+        try {
+          const page = readLogs({
+            scope,
+            sessionId: scope === "session" ? id : undefined,
+            // A missing, empty or non-numeric limit is not an error: the store applies
+            // its default, and the route never turns a sloppy caller into a 400. `""` is
+            // passed through as "unspecified" — `Number("")` is 0, which the store would
+            // clamp to one entry and the panel would render as a broken page.
+            limit: rawLimit === null || rawLimit.trim() === "" ? undefined : Number(rawLimit),
+            before: before === "" ? undefined : before
+          });
+          sendJson(res, 200, page);
+        } catch (error) {
+          sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
+        }
       }
     },
     // ── live configuration ────────────────────────────────────────────────

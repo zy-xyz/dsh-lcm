@@ -6,7 +6,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const h = React.createElement;
-    const { useState, useEffect, useMemo, useCallback } = React;
+    const { useState, useEffect, useMemo, useCallback, useRef } = React;
 
     // Slot keys are this plugin's own namespace; they are NOT the module id.
     const PLUGIN = 'lcm-insight';
@@ -92,6 +92,19 @@ window.__ModuleLoader__.load({
         embedWeakest: 'Lowest coverage',
         embedRoute: 'Vector route',
         embedDimensions: 'Dimensions',
+        logs: 'Logs',
+        logsScope: 'Log scope',
+        logsPlugin: 'Profile',
+        logsSession: 'This session',
+        logsEmpty: 'No log entries in this scope.',
+        logsEnd: 'Oldest entry loaded.',
+        logsMore: 'Load older',
+        logsLoadingMore: 'Loading…',
+        logsDetails: 'details',
+        logsCount: 'entries',
+        logsCapped: 'only the newest entries are kept:',
+        logsNoSession: 'no session is open',
+        logsStale: 'Those older entries were rotated out of the log. Refresh to see the newest records.',
         unreadable: 'unreadable',
         config: 'Config',
         configUnset: 'not set',
@@ -242,6 +255,19 @@ window.__ModuleLoader__.load({
         embedWeakest: '覆盖率最低的会话',
         embedRoute: '向量路由',
         embedDimensions: '向量维度',
+        logs: '日志',
+        logsScope: '日志范围',
+        logsPlugin: '本配置档',
+        logsSession: '本会话',
+        logsEmpty: '该范围内没有日志条目。',
+        logsEnd: '已到最早一条。',
+        logsMore: '加载更早',
+        logsLoadingMore: '加载中…',
+        logsDetails: '详情',
+        logsCount: '条',
+        logsCapped: '只保留最近',
+        logsNoSession: '当前没有打开的会话',
+        logsStale: '较早日志已轮转，请刷新查看最新记录。',
         unreadable: '个不可读',
         estimated: '正文 token 为估算，跨度为引擎记录。',
         noPressure: '本进程未加载任何会话，实时压力不可用。',
@@ -866,6 +892,81 @@ window.__ModuleLoader__.load({
       .lcmi-section {
         font-size: 11px; color: var(--dsw-alias-label-secondary);
         margin: 10px 0 2px; letter-spacing: .02em;
+      }
+
+      /* ── logs ───────────────────────────────────────────────────────────── */
+      /* A log line is read, not compared: time and level are the only aligned columns,
+         the message takes the row, and the level tone comes from the host's state
+         tokens so the same row reads correctly in both themes. */
+      .lcmi-logs { display: flex; flex-direction: column; gap: 8px; }
+      .lcmi-logs-bar {
+        display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+        justify-content: space-between;
+      }
+      .lcmi-seg {
+        display: inline-flex; border: var(--lcmi-line); border-radius: 999px;
+        overflow: hidden; background: var(--dsw-alias-bg-layer-1);
+      }
+      .lcmi-seg > button {
+        appearance: none; font: inherit; font-size: 11px; cursor: pointer;
+        padding: 0 12px; min-height: 30px; border: 0;
+        background: none; color: var(--dsw-alias-label-secondary);
+      }
+      .lcmi-seg > button[aria-pressed='true'] {
+        background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary);
+      }
+      .lcmi-seg > button:disabled { opacity: .45; cursor: default; }
+      .lcmi-seg > button:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+      .lcmi-logs-list { display: flex; flex-direction: column; border-top: var(--lcmi-line); }
+      .lcmi-log {
+        display: flex; flex-direction: column; gap: 2px; padding: 6px 2px;
+        border-bottom: var(--lcmi-line); min-width: 0;
+      }
+      .lcmi-log-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
+      .lcmi-log-time {
+        font-size: 11px; color: var(--dsw-alias-label-secondary);
+        font-variant-numeric: tabular-nums; white-space: nowrap;
+      }
+      .lcmi-log-level {
+        font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em;
+        padding: 0 5px; border-radius: 3px; border: 1px solid var(--dsw-alias-border-l2);
+        color: var(--dsw-alias-label-secondary);
+      }
+      .lcmi-log-level[data-level='error'] { color: var(--dsw-alias-state-error-primary); border-color: currentColor; }
+      .lcmi-log-level[data-level='warn'] { color: var(--dsw-alias-state-warn-primary, var(--dsw-alias-label-primary)); border-color: currentColor; }
+      .lcmi-log-level[data-level='info'] { color: var(--dsw-alias-brand-primary); border-color: currentColor; }
+      .lcmi-log-level[data-level='debug'] { color: var(--dsw-alias-label-secondary); }
+      .lcmi-log-event {
+        font-size: 11px; color: var(--dsw-alias-label-secondary);
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
+      }
+      .lcmi-log-session {
+        font-size: 10px; color: var(--dsw-alias-label-secondary);
+        border: 1px dashed var(--dsw-alias-border-l2); border-radius: 3px; padding: 0 4px;
+        max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      .lcmi-log-msg { font-size: 12px; overflow-wrap: anywhere; }
+      /* A native disclosure: no JS, no focus trap, and it announces its own state. */
+      .lcmi-log-details > summary {
+        font-size: 11px; color: var(--dsw-alias-label-secondary); cursor: pointer;
+        list-style: none;
+      }
+      .lcmi-log-details > summary::-webkit-details-marker { display: none; }
+      .lcmi-log-details > summary::before { content: '▸ '; }
+      .lcmi-log-details[open] > summary::before { content: '▾ '; }
+      .lcmi-log-details > summary:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+      .lcmi-log-details > pre {
+        margin: 4px 0 0; padding: 6px 8px; border-radius: var(--lcmi-radius-tile);
+        background: var(--dsw-alias-bg-layer-2);
+        white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: auto;
+      }
+      .lcmi-logs-more { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+      .lcmi-logs-more .lcmi-note[data-tone='error'] { color: var(--dsw-alias-state-error-primary); }
+      @media (max-width: 559px) {
+        /* Same 44 px floor as the graph controls: a scope switch and a pager are
+           thumb targets on a phone. */
+        .lcmi-seg > button { min-height: 44px; padding: 0 16px; }
+        .lcmi-logs-more .lcmi-btn { min-height: 44px; }
       }
     `;
 
@@ -2865,11 +2966,559 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // ── logs view ──────────────────────────────────────────────────────────
+    //
+    // The host log, read through ONE endpoint:
+    //   GET /lcm-insight/logs?scope=plugin|session&id=<id>&limit=100&before=<cursor>
+    //   → { scope, sessionId, entries: [{ id, at, level, event, message,
+    //        sessionId?, sessionTitle?, details? }], nextCursor }
+    // This module owns the URL it asks for, the merge rules that keep a 5 s poll from
+    // dropping or duplicating rows, and the four states a log feed can be in (empty,
+    // loading, error, paged). The feed is MOUNTED ONLY from the logs tab, so the other
+    // tabs never ask the host for a log page.
+
+    /** The log endpoint. One route, so a typo cannot fork the contract. */
+    const LOGS_ROUTE = '/lcm-insight/logs';
+
+    /** Rows asked for per request — the endpoint's own page size. */
+    const LOG_PAGE_LIMIT = 100;
+
+    /** Rows kept in the DOM at once. "Load older" converges instead of growing forever. */
+    const LOG_ROW_CAP = 500;
+
+    /**
+     * Build the request URL.
+     * @param scope - `'plugin'` (the whole profile) or `'session'` (one session).
+     * @param sessionId - the open session's id; omitted unless the scope needs it.
+     * @param before - the cursor for the OLDER page, or null for the head.
+     * @param limit - page size, defaulting to {@link LOG_PAGE_LIMIT}.
+     * @returns the URL, with the id encoded.
+     */
+    function logsUrl(scope, sessionId, before, limit = LOG_PAGE_LIMIT) {
+      const query = ['scope=' + scope];
+      // `id` is the session being read. A missing id is left out rather than sent as
+      // the string "null": the endpoint must decide, not accidentally parse a name.
+      if (typeof sessionId === 'string' && sessionId !== '') query.push('id=' + encodeURIComponent(sessionId));
+      query.push('limit=' + limit);
+      if (typeof before === 'string' && before !== '') query.push('before=' + encodeURIComponent(before));
+      return LOGS_ROUTE + '?' + query.join('&');
+    }
+
+    /**
+     * A log timestamp, for the row's first column.
+     *
+     * Rendered in the READER's zone: the endpoint stamps UTC, and a log is read while
+     * correlating it with what happened on this machine — pressing that stamp verbatim
+     * reads eight hours off in Asia/Shanghai. An unparseable one prints an em dash
+     * instead of "Invalid Date", and the exact instant stays on the row's title.
+     * @param at - ISO string or epoch milliseconds.
+     * @returns `MM-DD HH:MM:SS` in local time, or `'—'`.
+     */
+    function logTime(at) {
+      const stamp = typeof at === 'string' || typeof at === 'number' ? new Date(at) : null;
+      if (stamp === null || Number.isNaN(stamp.getTime())) return '—';
+      // The reader's OWN clock. A log is read while correlating it with what happened on
+      // this machine, and the endpoint stamps UTC: printing that verbatim is eight hours
+      // off in the zone this deployment runs in. The exact instant stays on the row's
+      // title (see {@link logIso}) so nothing is lost by localizing the face.
+      const pad = (value) => String(value).padStart(2, '0');
+      return pad(stamp.getMonth() + 1) + '-' + pad(stamp.getDate())
+        + ' ' + pad(stamp.getHours()) + ':' + pad(stamp.getMinutes()) + ':' + pad(stamp.getSeconds());
+    }
+
+    /**
+     * The canonical instant for the row's title.
+     * @param at - ISO string or epoch milliseconds.
+     * @returns the source string unchanged (it IS the instant), else the parsed ISO,
+     *   else undefined so the attribute is dropped rather than printed as "Invalid Date".
+     */
+    function logIso(at) {
+      if (typeof at === 'string' && at !== '') return at;
+      const stamp = typeof at === 'number' ? new Date(at) : null;
+      return stamp !== null && !Number.isNaN(stamp.getTime()) ? stamp.toISOString() : undefined;
+    }
+
+    /**
+     * The level's tone, for the badge.
+     * @param level - the host's level string.
+     * @returns one of `'error' | 'warn' | 'info' | 'debug' | 'unknown'`. An unfamiliar
+     *   level is UNKNOWN, never error: painting a host's custom level red would be a
+     *   claim about severity nobody made.
+     */
+    function logLevelTone(level) {
+      const value = typeof level === 'string' ? level.trim().toLowerCase() : '';
+      if (value === 'error' || value === 'fatal') return 'error';
+      if (value === 'warn' || value === 'warning') return 'warn';
+      if (value === 'debug' || value === 'trace') return 'debug';
+      if (value === 'info') return 'info';
+      return 'unknown';
+    }
+
+    /**
+     * Fold a fresh HEAD page into what the reader already has.
+     *
+     * The poll refreshes the newest rows only. Rows the reader loaded beyond the head
+     * are kept (deduped by id, since the head overlaps them), and the cursor is the
+     * READER's boundary: it moves only when they ask for an older page, so a poll can
+     * neither rewind it nor skip past entries they have not seen.
+     * @param prev - the feed state.
+     * @param page - the response body.
+     * @param cap - rows kept in the DOM.
+     * @returns the next feed state.
+     */
+    /**
+     * The identity of the log being read.
+     *
+     * A scope plus the session it names. Two logs with different keys are different
+     * FILES: a row, a cursor or a response may only cross between them by being thrown
+     * away. The key is what makes an in-flight answer checkable — "is this still the log
+     * the reader is looking at?" — so arrival order cannot decide it.
+     * @param scope - `'plugin'` or `'session'`.
+     * @param sessionId - the session, when the scope is session.
+     * @returns a stable string.
+     */
+    function logsKey(scope, sessionId) {
+      return scope === 'session' ? 'session:' + (sessionId ?? '') : 'plugin:';
+    }
+
+    /**
+     * The key a RESPONSE belongs to, read from its own envelope.
+     * @param page - the endpoint's body.
+     * @returns the key, or null when the body does not say (an older or broken answer).
+     */
+    function logPageKey(page) {
+      const scope = page?.scope;
+      if (scope !== 'plugin' && scope !== 'session') return null;
+      return logsKey(scope, typeof page.sessionId === 'string' ? page.sessionId : null);
+    }
+
+    /** The feed's initial state: nothing read yet, so it starts by loading. */
+    function logFeedState(key = null) {
+      return {
+        key, entries: [], nextCursor: null, deep: false, capped: false, stale: false, error: null, loading: true
+      };
+    }
+
+    /** The pager's state, tied to the same key so a stale click cannot clear a fresh one. */
+    function logMoreState(key = null) {
+      return { key, loading: false, error: null };
+    }
+
+    /**
+     * Move the feed to the other scope.
+     *
+     * The two scopes are different FILES, so nothing survives the switch: the rows, the
+     * cursor and the `deep` flag all describe the log that was being read. Carrying any
+     * of them over would mix two logs and page the wrong one — a cursor from the profile
+     * log means nothing in a session log.
+     * @param state - `{ scope, feed, more }`, as the view holds it.
+     * @param nextScope - the scope asked for.
+     * @param sessionId - the open session, required by the session scope.
+     * @returns the next `{ scope, feed, more }`, or null when the switch is refused.
+     */
+    function switchLogScope(state, nextScope, sessionId) {
+      if (nextScope !== 'plugin' && nextScope !== 'session') return null;
+      if (nextScope === state.scope) return null;
+      // Without the id the session scope cannot name a file, so the switch is refused
+      // rather than silently reading the profile log under the wrong label.
+      if (nextScope === 'session' && (sessionId === null || sessionId === undefined)) return null;
+      const key = logsKey(nextScope, nextScope === 'session' ? sessionId : null);
+      return { scope: nextScope, feed: logFeedState(key), more: logMoreState(key) };
+    }
+
+    function mergeLogPage(prev, page, cap = LOG_ROW_CAP) {
+      const entries = Array.isArray(page?.entries) ? page.entries : null;
+      // A response without an entries array is not "no logs": it is a broken answer,
+      // and wiping the rows would dress that up as an empty log.
+      if (entries === null) return { ...prev };
+      const key = logPageKey(page);
+      // The state's key is authoritative. A response that names a DIFFERENT log is a
+      // late answer from the log the reader already left, and merging it would show one
+      // file under another's name. Nothing it carries may cross over.
+      if (key !== null && prev.key !== null && prev.key !== undefined && key !== prev.key) return { ...prev };
+      // "stale" says the ROWS ASKED FOR no longer exist — the log rotated under the
+      // cursor. The contract sends it with an empty page and no cursor. The rows on
+      // screen stay (they are what the reader is holding), paging stops, and the flag
+      // moves so the feed can say "rotated" rather than "this is the oldest entry".
+      //
+      // The test is strict (`=== true`) because the field is OPTIONAL: a normal page
+      // carries `undefined`, which must never be read as a truthy rotation signal.
+      // Any rows a contradictory answer also carries are kept — a flag is not a licence
+      // to drop data.
+      if (page.stale === true) {
+        const seen = new Set(entries.map((entry) => entry.id));
+        const kept = prev.entries.filter((entry) => !seen.has(entry.id));
+        return {
+          entries: entries.concat(kept).slice(0, cap),
+          nextCursor: null,
+          deep: prev.deep === true,
+          capped: prev.capped === true,
+          stale: true,
+          key: prev.key ?? key,
+          error: null,
+          loading: false
+        };
+      }
+      const seen = new Set(entries.map((entry) => entry.id));
+      const kept = prev.entries.filter((entry) => !seen.has(entry.id));
+      // A good head answer is the way OUT of a rotation: the reader did what the note
+      // asked, so the fresh page's cursor becomes the boundary again and the flag drops.
+      // Without this the note would outlive its own advice and paging would stay dead.
+      const recovered = prev.stale === true;
+      return {
+        // Newest first, so the cap drops the OLDEST tail — a head that grew must never
+        // evict the rows that just arrived.
+        entries: entries.concat(kept).slice(0, cap),
+        nextCursor: recovered
+          ? (page.nextCursor ?? null)
+          : (prev.deep === true ? prev.nextCursor : (page.nextCursor ?? null)),
+        deep: recovered ? false : prev.deep === true,
+        capped: prev.capped === true,
+        stale: false,
+        key: prev.key ?? key,
+        error: null,
+        loading: false
+      };
+    }
+
+    /**
+     * Fold an OLDER page in, the "load older" path.
+     * @param prev - the feed state.
+     * @param page - the response body.
+     * @param cap - rows kept in the DOM.
+     * @returns the next feed state, with `deep` set so polls stop moving the cursor.
+     */
+    function appendLogPage(prev, page, cap = LOG_ROW_CAP) {
+      const entries = Array.isArray(page?.entries) ? page.entries : null;
+      if (entries === null) return { ...prev };
+      const key = logPageKey(page);
+      // "Load older" is the same rule as the poll: the page must belong to the log on
+      // screen. A click that raced a scope switch is dropped, not appended.
+      if (key !== null && prev.key !== null && prev.key !== undefined && key !== prev.key) return { ...prev };
+      // The cursor this click carried no longer points at anything: the file rotated.
+      // Paging STOPS here — the old contract answered a lost cursor with the newest page,
+      // which turned "load older" into an endless loop. The reason is recorded so the
+      // feed can say "rotated", never "this is the oldest entry", and any rows the answer
+      // still carries are appended rather than thrown away.
+      if (page.stale === true) {
+        const seen = new Set(prev.entries.map((entry) => entry.id));
+        const fresh = entries.filter((entry) => !seen.has(entry.id));
+        return {
+          entries: prev.entries.concat(fresh).slice(0, cap),
+          nextCursor: null,
+          deep: true,
+          capped: false,
+          stale: true,
+          key: prev.key ?? key,
+          error: null,
+          loading: false
+        };
+      }
+      const seen = new Set(prev.entries.map((entry) => entry.id));
+      const fresh = entries.filter((entry) => !seen.has(entry.id));
+      const room = Math.max(0, cap - prev.entries.length);
+      const took = fresh.slice(0, room);
+      const filled = prev.entries.length + took.length >= cap;
+      return {
+        entries: prev.entries.concat(took),
+        // When the DOM is full the feed ENDS: advancing the cursor to a page that will
+        // never be rendered would silently skip those rows on the next click.
+        nextCursor: filled ? null : (page.nextCursor ?? null),
+        deep: true,
+        capped: filled,
+        stale: prev.stale === true,
+        key: prev.key ?? key,
+        error: null,
+        loading: false
+      };
+    }
+
+    /**
+     * One log line.
+     *
+     * Time and level are the only aligned columns; the message takes the row and wraps.
+     * `details` is a native disclosure, so it is keyboard operable and needs no state.
+     * @param entry - one entry from the endpoint.
+     * @param showSession - true for the profile scope, where a row may name its session.
+     * @returns the row element.
+     */
+    /**
+     * A session id, shortened for a badge.
+     *
+     * A full id is a forty-character wall that pushes the event name off the row. The
+     * badge keeps the id's own prefix (which is the part a reader recognizes) plus the
+     * first eight payload characters; the full value never leaves the title attribute.
+     * @param id - a session id such as `session-1a2b3c4d…`.
+     * @returns `session-1a2b3c4d` for that id, the whole id when it is already short.
+     */
+    function shortSessionId(id) {
+      const match = /^([a-z]+-)([\s\S]*)$/u.exec(id);
+      const prefix = match === null ? '' : match[1];
+      const rest = match === null ? id : match[2];
+      return prefix + rest.slice(0, 8);
+    }
+
+    /**
+     * What the session badge shows, and what it keeps for hover.
+     *
+     * A readable title wins, because it is the thing a human can scan. Without one the
+     * badge falls back to a SHORT code rather than the raw id. Either way the title
+     * attribute carries the full id, so nothing is lost — it is one hover away.
+     * @param entry - one log entry.
+     * @returns `{ text, title }`, or null when the entry names no session at all.
+     */
+    function sessionLabel(entry) {
+      const id = typeof entry.sessionId === 'string' && entry.sessionId !== '' ? entry.sessionId : null;
+      const title = typeof entry.sessionTitle === 'string' && entry.sessionTitle !== '' ? entry.sessionTitle : null;
+      if (title === null && id === null) return null;
+      if (title !== null) return { text: title, title: id === null ? title : title + ' · ' + id };
+      return { text: shortSessionId(id), title: id };
+    }
+
+    function LogRow({ entry, t, showSession }) {
+      const details = entry.details === null || entry.details === undefined
+        ? null
+        : (typeof entry.details === 'string' ? entry.details : JSON.stringify(entry.details, null, 2));
+      // The profile scope is the only one where a row needs to say WHICH session it came
+      // from; under the session scope the answer is the tab itself.
+      const label = showSession === true ? sessionLabel(entry) : null;
+      const tone = logLevelTone(entry.level);
+      return h('div', { className: 'lcmi-log', 'data-level': tone },
+        h('div', { className: 'lcmi-log-head' },
+          // The face is local, the title keeps the instant: a reader who needs to match a
+          // host-side timestamp can still read the UTC value it came from.
+          h('span', { className: 'lcmi-log-time', title: logIso(entry.at) }, logTime(entry.at)),
+          h('span', { className: 'lcmi-log-level', 'data-level': tone }, entry.level ?? '—'),
+          h('span', { className: 'lcmi-log-event lcmi-mono', title: entry.event ?? undefined }, entry.event ?? '—'),
+          label === null
+            ? null
+            : h('span', { className: 'lcmi-log-session', title: label.title }, label.text)
+        ),
+        h('div', { className: 'lcmi-log-msg' }, entry.message ?? ''),
+        details === null
+          ? null
+          : h('details', { className: 'lcmi-log-details' },
+              h('summary', null, t('logsDetails')),
+              h('pre', { className: 'lcmi-mono' }, details)
+            )
+      );
+    }
+
+    /**
+     * The feed's body: scope switch, rows, and the four states, with no fetching.
+     *
+     * Split from {@link LogsView} on purpose — this half is a pure function of the
+     * feed state, which is what makes the empty/error/paged rendering testable without
+     * a network.
+     * @returns the feed element tree.
+     */
+    function LogsFeed({ t, scope, sessionId, entries, nextCursor, error, loading, more, capped, stale, cap, onScope, onMore, onRetry }) {
+      const scopeButton = (value, label, disabled, title) => h('button', {
+        type: 'button',
+        'aria-pressed': scope === value ? 'true' : 'false',
+        disabled: disabled === true ? true : undefined,
+        title,
+        onClick: () => onScope(value)
+      }, label);
+      return h('div', { className: 'lcmi-logs' },
+        h('div', { className: 'lcmi-logs-bar' },
+          h('div', { className: 'lcmi-seg', role: 'group', 'aria-label': t('logsScope') },
+            scopeButton('plugin', t('logsPlugin'), false, t('logsPlugin')),
+            scopeButton('session', t('logsSession'), sessionId === null, sessionId === null ? t('logsNoSession') : t('logsSession'))
+          ),
+          h('span', { className: 'lcmi-note' },
+            // The cap is stated, so "load older" never looks broken when it stops.
+            entries.length + ' ' + t('logsCount')
+            + (entries.length >= cap ? ' · ' + t('logsCapped') + ' ' + cap + ' ' + t('logsCount') : '')
+          )
+        ),
+        error !== null && error !== undefined
+          ? h('div', { className: 'lcmi-msg', 'data-tone': 'error', role: 'alert' },
+              error,
+              h('button', {
+                type: 'button', className: 'lcmi-btn', style: { marginLeft: '10px' },
+                onClick: onRetry
+              }, t('refresh'))
+            )
+          : loading && entries.length === 0
+            ? h('div', { className: 'lcmi-msg' }, t('loading'))
+            : entries.length === 0
+              ? h('div', { className: 'lcmi-note' }, t('logsEmpty'))
+              : h('div', { className: 'lcmi-logs-list' },
+                  entries.map((entry) => h(LogRow, {
+                    key: entry.id, entry, t, showSession: scope === 'plugin'
+                  }))
+                ),
+        entries.length === 0
+          ? null
+          : h('div', { className: 'lcmi-logs-more' },
+              nextCursor === null || nextCursor === undefined
+                // Three different reasons for "no page button", and they must not be
+                // worded alike: rotated away (the rows are GONE, refresh helps), the row
+                // cap (the rows exist, the DOM is full), or the actual oldest entry.
+                ? h('span', { className: 'lcmi-note' },
+                    stale === true
+                      ? t('logsStale')
+                      : capped === true
+                        ? t('logsCapped') + ' ' + cap + ' ' + t('logsCount')
+                        : t('logsEnd'))
+                : h('button', {
+                    type: 'button', className: 'lcmi-btn', disabled: more.loading === true,
+                    onClick: onMore
+                  }, more.loading === true ? t('logsLoadingMore') : t('logsMore')),
+              // Rotation is the one dead end with a way out, so it carries the action.
+              stale === true
+                ? h('button', { type: 'button', className: 'lcmi-btn', onClick: onRetry }, t('refresh'))
+                : null,
+              more.error !== null && more.error !== undefined
+                ? h('span', { className: 'lcmi-note', 'data-tone': 'error', role: 'alert' }, more.error)
+                : null
+            )
+      );
+    }
+
+    /**
+     * The logs tab: the only place that asks the host for a log page.
+     *
+     * Owns the scope, the head page, the poll and the cursor. The poll runs while this
+     * component is MOUNTED — PanelBody mounts it only for `tab === 'logs'` — and the
+     * effect aborts the in-flight read and clears its timer on unmount, so leaving the
+     * tab stops the traffic instead of leaving a timer behind.
+     * @returns the feed element tree.
+     */
+    function LogsView({ t, sessionId }) {
+      const [scope, setScope] = useState('plugin');
+      // The key names the log on screen: scope plus the session it reads. It is the one
+      // piece of identity every async answer is checked against, so a late response for
+      // a log the reader left can never be merged into the one they are reading.
+      const key = logsKey(scope, scope === 'session' ? sessionId : null);
+      const [feed, setFeed] = useState(() => logFeedState(key));
+      const [more, setMore] = useState(() => logMoreState(key));
+      const [nonce, setNonce] = useState(0);
+      // The head effect holds its own controller; the pager needs a shared box so the
+      // effect's cleanup can abort a pending "older page" when the key changes.
+      const moreController = useRef(null);
+      const keyRef = useRef(key);
+      // One builder for both reads, so the head and an older page cannot drift apart.
+      const urlFor = (before) => logsUrl(scope, scope === 'session' ? sessionId : null, before);
+      const head = urlFor(null);
+
+      // A different key is a different log, so the feed is cleared.
+      //
+      // This is a SAFETY NET for a key change that did not come with a remount: a scope
+      // switch is already applied synchronously in changeScope (the click handler's
+      // setState is flushed before paint), and a SESSION switch unmounts this component
+      // through its React key — so its state is rebuilt from logFeedState with no stale
+      // frame. Keeping the effect covers any path that leaves rows and key out of step.
+      useEffect(() => {
+        keyRef.current = key;
+        setFeed((prev) => (prev.key === key ? prev : logFeedState(key)));
+        setMore((prev) => (prev.key === key ? prev : logMoreState(key)));
+      }, [key]);
+
+      useEffect(() => {
+        let live = true;
+        const controller = new AbortController();
+        const load = async () => {
+          try {
+            const response = await fetch(head, { credentials: 'same-origin', signal: controller.signal });
+            const body = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(body.error ?? 'HTTP ' + response.status);
+            if (!live) return;
+            // mergeLogPage refuses a page whose envelope names another log, so an
+            // answer that arrives out of order is dropped even here.
+            setFeed((prev) => mergeLogPage(prev, body, LOG_ROW_CAP));
+          } catch (error) {
+            if (!live || controller.signal.aborted) return;
+            setFeed((prev) => ({ ...prev, error: String(error.message ?? error), loading: false }));
+          }
+        };
+        load();
+        // The tab's own poll: nothing outside this component asks for a log page.
+        const timer = setInterval(load, REFRESH_MS);
+        return () => {
+          live = false;
+          controller.abort();
+          clearInterval(timer);
+          // The log is leaving the screen: a pending older page belongs to it too.
+          if (moreController.current !== null) {
+            moreController.current.abort();
+            moreController.current = null;
+          }
+        };
+      }, [head, nonce]);
+
+      const changeScope = (next) => {
+        // One transition function decides everything: which switches are legal, and
+        // that a legal one starts from an EMPTY feed with no cursor from the old scope.
+        const moved = switchLogScope({ scope, feed, more }, next, sessionId);
+        if (moved === null) return;
+        if (moreController.current !== null) {
+          moreController.current.abort();
+          moreController.current = null;
+        }
+        keyRef.current = moved.feed.key;
+        setScope(moved.scope);
+        setFeed(moved.feed);
+        setMore(moved.more);
+      };
+
+      const loadMore = async () => {
+        if (feed.nextCursor === null || more.loading) return;
+        // The key at CLICK time. Everything this request produces is applied only if
+        // that is still the key on screen when it lands.
+        const requested = keyRef.current;
+        const controller = new AbortController();
+        if (moreController.current !== null) moreController.current.abort();
+        moreController.current = controller;
+        setMore((prev) => (prev.key === requested ? { ...prev, loading: true, error: null } : prev));
+        try {
+          const response = await fetch(urlFor(feed.nextCursor), { credentials: 'same-origin', signal: controller.signal });
+          const body = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(body.error ?? 'HTTP ' + response.status);
+          if (keyRef.current !== requested) return;
+          setFeed((prev) => appendLogPage(prev, body, LOG_ROW_CAP));
+          setMore((prev) => (prev.key === requested ? logMoreState(requested) : prev));
+        } catch (error) {
+          if (controller.signal.aborted || keyRef.current !== requested) return;
+          setMore((prev) => (prev.key === requested
+            ? { ...prev, loading: false, error: String(error.message ?? error) }
+            : prev));
+        }
+      };
+
+      return h(LogsFeed, {
+        t,
+        scope,
+        sessionId,
+        entries: feed.entries,
+        nextCursor: feed.nextCursor,
+        error: feed.error,
+        loading: feed.loading,
+        more,
+        capped: feed.capped === true,
+        stale: feed.stale === true,
+        cap: LOG_ROW_CAP,
+        onScope: changeScope,
+        onMore: loadMore,
+        onRetry: () => setNonce((n) => n + 1)
+      });
+    }
+
     function PanelBody({ t, sessionId, session, config, app }) {
       const [tab, setTab] = useState('app');
       const active = tab === 'config' ? config : tab === 'app' ? app : session;
 
       const body = (() => {
+        // The logs feed owns its own read AND its own poll, so it is mounted before the
+        // generic endpoint states below: those describe app/session/config, and a logs
+        // request must never be made on their behalf.
+        // `key` is the SESSION identity, not the scope. A passive effect reset lands
+        // after paint, so one frame would still carry the previous session's rows; a
+        // React key unmounts the feed instead, and its state is rebuilt from
+        // logFeedState before the first paint. A scope switch is different: it happens
+        // inside a click handler, where setState is already applied before paint.
+        if (tab === 'logs') return h(LogsView, { key: sessionId ?? 'no-session', t, sessionId });
         if (active.error !== null && active.data === null) {
           return h('div', { className: 'lcmi-msg', 'data-tone': 'error', role: 'alert' }, t('offline') + ' (' + active.error + ')');
         }
@@ -2908,11 +3557,16 @@ window.__ModuleLoader__.load({
             'aria-selected': tab === 'config' ? 'true' : 'false',
             onClick: () => setTab('config')
           }, t('config')),
+          h('button', {
+            className: 'lcmi-tab', role: 'tab', type: 'button',
+            'aria-selected': tab === 'logs' ? 'true' : 'false',
+            onClick: () => setTab('logs')
+          }, t('logs')),
           // A manual retry, because the panel is read-only and there is no other
           // way to recover from a failed read: the poll is every 5 s but a failure
           // that repeats is indistinguishable from a panel that stopped trying.
           // The button is only live-looking when it can do something.
-          h('button', {
+          tab === 'logs' ? null : h('button', {
             type: 'button',
             className: 'lcmi-retry',
             'data-failed': failed ? 'true' : 'false',

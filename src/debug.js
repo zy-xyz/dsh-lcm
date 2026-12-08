@@ -12,6 +12,8 @@
  */
 import { appendFileSync } from "node:fs";
 
+import { appendLog } from "./log-store.js";
+
 /**
  * Render any thrown value as text.
  *
@@ -49,6 +51,23 @@ export function describeError(error) {
  * @param config - resolved configuration.
  * @param line - the diagnostic text.
  */
+/**
+ * Emit one STRUCTURED event through the store.
+ *
+ * `engineDebug` is the human line: one flat file, no scope, no level, gated on
+ * `debug`. This is the machine line: scoped (plugin or one session), levelled,
+ * redacted by the store, and always on — because "why did compaction stop after one
+ * leaf" has to be answerable from the panel without an operator having turned debug
+ * on beforehand.
+ *
+ * The store swallows its own failures, so this can never fail a caller's path.
+ * @param entry - `{ scope, sessionId, sessionTitle, level, event, message, details }`.
+ * @returns the written record, or null.
+ */
+export function engineLog(entry) {
+  return appendLog(entry);
+}
+
 export function engineDebug(config, line) {
   if (config.debug !== true) return;
   const text = `[dsh-lcm] engine: ${line}`;
