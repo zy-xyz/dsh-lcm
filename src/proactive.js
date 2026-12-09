@@ -40,6 +40,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { buildCheckpointMessage, prepareCompaction, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
+import { validateEmphasis } from "./emphasis.js";
 import { resolveSummaryBudget } from "./config.js";
 
 /**
@@ -84,6 +85,25 @@ export class ProactiveError extends Error {
 
 
 /**
+ * A caller emphasis reduced to what the ledger may keep.
+ *
+ * Prose the caller wrote is not ledger material (T7-02): the store holds metadata, and a
+ * preference is not metadata. A length and a short digest still answer the operational
+ * question - "was there an emphasis, and was it the same one" - without copying it.
+ * @param emphasis - the cleaned emphasis, or undefined.
+ * @returns `{ present, chars, sha256 }` or undefined when nothing was given.
+ */
+function emphasisPrint(emphasis) {
+  if (emphasis === undefined) return undefined;
+  const canonical = JSON.stringify({ focus: emphasis.focus ?? [], drop: emphasis.drop ?? [], verbatim: emphasis.verbatim ?? [] });
+  return {
+    present: true,
+    chars: canonical.length,
+    sha256: createHash("sha256").update(canonical).digest("hex").slice(0, 8)
+  };
+}
+
+/**
  * The ONLY job fields the ledger may persist.
  *
  * An allow-list, not a filter: the job object carries runtime handles (`controller`,
@@ -123,6 +143,7 @@ function ledgerJob(job) {
     promise: job.promise,
     net: job.net,
     targetMet: job.targetMet,
+    emphasisPrint: job.emphasisPrint,
     error: job.error
   };
   for (const key of Object.keys(out)) if (out[key] === undefined) delete out[key];
@@ -441,7 +462,7 @@ export class ProactiveCompaction {
    * @param request - session, agent, request id, candidate id, optional budget, signal.
    * @returns the preparing payload.
    */
-  apply({ session, agent, requestId, candidateId, targetTokens, signal, routeKey, stamp }) {
+  apply({ session, agent, requestId, candidateId, targetTokens, signal, routeKey, stamp, emphasis }) {
     this.ensureLoaded(session.id);
     if (typeof requestId !== "string" || requestId.length === 0) {
       throw new ProactiveError("REQUEST_ID_REQUIRED", "apply needs a request_id you generate once; reuse it when retrying so one intent cannot start two jobs.");
@@ -479,6 +500,9 @@ export class ProactiveCompaction {
       );
     }
     const budget = this.validateBudget(targetTokens, candidate.budget);
+    // VALIDATED BEFORE ANY CALL: an emphasis that would rewrite an engine rule is refused
+    // here, so the refusal costs nothing and the caller knows it happened.
+    const cleanedEmphasis = validateEmphasis(emphasis);
     // The route and the configuration are part of what was offered: a different
     // summarizer or a different budget policy is a different promise about the same
     // bytes, and the model chose against the old one.
@@ -504,6 +528,11 @@ export class ProactiveCompaction {
       spanTokens: candidate.spanTokens,
       routeTokens: candidate.routeTokens,
       budget,
+      // The emphasis lives in MEMORY for the length of this job and is never written to
+      // the ledger: it is caller prose, and the ledger is metadata. Only its fingerprint
+      // is persisted, which is enough to audit "why was this checkpoint like that".
+      emphasis: cleanedEmphasis,
+      emphasisPrint: emphasisPrint(cleanedEmphasis),
       state: "preparing",
       // GENERATION. Every state write from the detached preparation checks this: a
       // cancel (or a fresh apply) bumps it, so a summary that lands afterwards cannot
@@ -614,7 +643,12 @@ export class ProactiveCompaction {
     const current = () => job.attempt === attempt && job.state === "preparing";
     try {
       const prepared = prepareCompaction({ meter: this.meter }, session, validateSurfaceRegion(session, job.start, job.end));
-      const compiled = await this.compile(prepared, agent, controller.signal, { targetTokens: job.budget, trigger: "model-requested" });
+      const compiled = await this.compile(prepared, agent, controller.signal, {
+        targetTokens: job.budget,
+        trigger: "model-requested",
+        // Per REQUEST, exactly like the identity: this body was written to this emphasis.
+        emphasis: job.emphasis
+      });
       // Price the REPLACEMENT that would land, not the body: framing adds the
       // preamble, the recall guide, the header and the retention footer, and the
       // commit's shrink gate compares the framed message.
@@ -1024,6 +1058,8 @@ export class ProactiveCompaction {
     if (typeof job.promise === "number") base.estimated_reclaim = job.promise;
     if (job.net !== null && job.net !== undefined) base.reclaimed_tokens = job.net;
     if (job.targetMet !== null && job.targetMet !== undefined) base.target_met = job.targetMet;
+    // The fingerprint, never the text: the model already knows what it asked for.
+    if (job.emphasisPrint !== undefined) base.emphasis = job.emphasisPrint;
     if (job.error !== null && job.error !== undefined) base.error = job.error;
     return base;
   }

@@ -34,6 +34,7 @@ import { appendAssertions, buildAssertionInstruction, markMined, parseAssertions
 import { appendRollup, buildRollupInstruction, buildRollupRecord, isChronology, pendingRollups, planDayRollups, readRollups } from "./rollup.js";
 import { assertNoActiveCompaction, compactSurfaceRegion, compileRegionLeaf, prepareCompaction, selectCompactableRange, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
 import { ProactiveCompaction, ProactiveError, proactiveRoot } from "./proactive.js";
+import { EmphasisError } from "./emphasis.js";
 import { defineCompactTool, renderJob, renderOffer } from "./proactive-tool.js";
 import { SUMMARY_SKELETON, summarizeLeaf } from "./summarize.js";
 import { HOT_KEYS, hotKeysFor, overlayFor, registerLiveConsumer } from "./live.js";
@@ -1181,7 +1182,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       : undefined;
     const preparedResult = prepKey === undefined ? undefined : this.leafPrep.take(prepKey);
     try {
-      result = preparedResult ?? await summarizeLeaf(this.ctx, this.config, prepared, agent, budget, signal);
+      result = preparedResult ?? await summarizeLeaf(this.ctx, this.config, prepared, agent, budget, signal, undefined, undefined, options?.emphasis);
       if (preparedResult !== undefined) engineDebug(this.config, `summarize used a prepared leaf span=${prepared.shadowedSeqs.length} (${this.leafPrep.describe()})`);
       // The cap the call actually SENT. It is no longer always the base ceiling:
       // an empty response escalates it (see `ceilingFor`), and the record has to
@@ -1195,7 +1196,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         // is not, so the pointer requirement only binds where it matters.
         if ((prepared.shadowedTokenCount ?? 0) >= 4096 && !hasAnchorPointer(summaryTextOf(result))) {
           engineDebug(this.config, 'summarize produced no (seq N) pointer; retrying with anchor-only instruction span=' + prepared.shadowedSeqs.length);
-          result = await summarizeLeaf(this.ctx, this.config, prepared, agent, budget, signal, ANCHOR_ONLY_SUFFIX);
+          result = await summarizeLeaf(this.ctx, this.config, prepared, agent, budget, signal, ANCHOR_ONLY_SUFFIX, undefined, options?.emphasis);
           sentCeiling = result.maxTokens ?? sentCeiling;
           if (!hasAnchorPointer(summaryTextOf(result))) {
             // Keep the prose AND guarantee a route back. Measured on disk, a
@@ -1262,7 +1263,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       // (escalation.py: "Level 2 (Aggressive): LLM bullet-point summary at half
       // the token budget").
       const aggressiveBudget = Math.max(128, Math.floor(budget / 2));
-      result = await summarizeLeaf(this.ctx, this.config, prepared, agent, aggressiveBudget, signal, hardShrinkConstraint(tokens, limit));
+      result = await summarizeLeaf(this.ctx, this.config, prepared, agent, aggressiveBudget, signal, hardShrinkConstraint(tokens, limit), undefined, options?.emphasis);
       sentCeiling = requestCeilingTokens(aggressiveBudget);
       signal?.throwIfAborted();
       text = summaryBodyOf(result);
@@ -1913,6 +1914,7 @@ export class LcmCompactionEngine extends CompactionEngine {
             requestId: args?.request_id,
             candidateId: args?.candidate_id,
             targetTokens: Number.isSafeInteger(args?.target_summary_tokens) ? args.target_summary_tokens : undefined,
+            emphasis: args?.emphasis,
             signal: exec?.signal,
             ...this.proactiveIdentity(agent)
           }));
@@ -1927,6 +1929,9 @@ export class LcmCompactionEngine extends CompactionEngine {
       }
     } catch (error) {
       if (error instanceof ProactiveError) throw new HarnessError(error.message, error.code, { cause: error });
+      // An emphasis that would rewrite an engine rule is the same kind of answer: a
+      // refusal about the REQUEST, with nothing spent and nothing written.
+      if (error instanceof EmphasisError) throw new HarnessError(error.message, error.code, { cause: error });
       throw error;
     }
   }

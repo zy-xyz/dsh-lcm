@@ -80,6 +80,29 @@ export function defineCompactTool(engine) {
         type: "integer",
         description: "apply only. Desired summary length in tokens. Must lie inside the budget window offer reports for that candidate; a value outside it is refused, never silently clamped. Omitted means the engine default (also reported by offer)."
       },
+      emphasis: {
+        type: "object",
+        additionalProperties: false,
+        description:
+          "apply only, optional. What this checkpoint should emphasise. Every item is a short phrase (<=120 chars); the whole object is <=400 chars. A phrase that tries to override an engine rule (drop the verbatim-anchor section, call a tool, change the checkpoint language, invent facts) is REFUSED, not ignored.",
+        properties: {
+          focus: {
+            type: "array",
+            items: { type: "string" },
+            description: "At most 3 phrases this checkpoint must keep or expand (decisions, open questions, numbers)."
+          },
+          drop: {
+            type: "array",
+            items: { type: "string" },
+            description: "At most 3 phrases that may be summarised away once their conclusion is kept."
+          },
+          verbatim: {
+            type: "array",
+            items: { type: "string" },
+            description: "At most 5 literals that must survive exactly as written (paths, commands, ids, error strings)."
+          }
+        }
+      },
       job_id: {
         type: "string",
         description: "status, commit and cancel only. The job_id apply returned."
@@ -147,10 +170,15 @@ export function renderJob(payload) {
   if (payload.framed_tokens !== undefined) parts.push("framed " + payload.framed_tokens);
   if (payload.reclaimed_tokens !== undefined) parts.push("reclaimed " + payload.reclaimed_tokens);
   if (payload.target_met !== undefined) parts.push("target_met=" + String(payload.target_met));
+  if (payload.emphasis !== undefined && payload.emphasis.present === true) {
+    parts.push("emphasis=" + payload.emphasis.chars + "ch/" + payload.emphasis.sha256);
+  }
   if (payload.error !== undefined) parts.push("error=" + payload.error.code + ": " + payload.error.message);
   const text = parts.join(" · ") + "\n" + payload.guidance;
   const out = { state: payload.state, text };
-  for (const key of ["job_id", "request_id", "candidate_id", "span", "span_tokens", "target_summary_tokens", "summary_tokens", "framed_tokens", "estimated_reclaim", "reclaimed_tokens", "target_met", "error"]) {
+  // `emphasis` is the FINGERPRINT (`{ present, chars, sha256 }`), never the prose: the
+  // tool echoes back what it accepted, and the model already knows what it asked for.
+  for (const key of ["job_id", "request_id", "candidate_id", "span", "span_tokens", "target_summary_tokens", "summary_tokens", "framed_tokens", "estimated_reclaim", "reclaimed_tokens", "target_met", "emphasis", "error"]) {
     if (payload[key] !== undefined) out[key] = payload[key];
   }
   return out;

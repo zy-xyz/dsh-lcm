@@ -27,6 +27,7 @@ import { resolveTargetPolicy } from "./config.js";
 import { resolveEventAt, sessionEvents } from "./events.js";
 import { renderEventBody } from "./compiler.js";
 import { engineDebug } from "./debug.js";
+import { renderEmphasis } from "./emphasis.js";
 
 /**
  * Section skeleton the summary must follow.
@@ -121,8 +122,9 @@ const ANCHOR_RULE = [
  * @param priorDepth - depth of the highest absorbed checkpoint (0 = none).
  * @returns the instruction text.
  */
-export function buildInstruction(budgetTokens, shadowedTokens, priorDepth) {
+export function buildInstruction(budgetTokens, shadowedTokens, priorDepth, emphasis) {
   const ratio = shadowedTokens > 0 ? (shadowedTokens / Math.max(1, budgetTokens)).toFixed(1) : "?";
+  const emphasisBlock = renderEmphasis(emphasis);
   return [
     "You are condensing an earlier span of THIS conversation so the agent can keep working.",
     "",
@@ -156,6 +158,10 @@ export function buildInstruction(budgetTokens, shadowedTokens, priorDepth) {
     priorDepth > 0
       ? `- This span already absorbed a depth-${priorDepth} checkpoint. Fold its content into your sections; do not add a section for it.`
       : "- This span contains no prior checkpoint.",
+    // EMPHASIS goes here: after every rule the engine enforces, before the format
+    // contract. A caller's preference must not read as one more rule, and the model's
+    // last instruction is still the engine's own ("plain Markdown, no fence").
+    ...emphasisBlock === undefined ? [] : ["", emphasisBlock],
     "",
     "Format the result as plain Markdown. Do not wrap it in a code fence."
   ].join("\n");
@@ -239,7 +245,7 @@ function maxTokensTruncation() {
  *   therefore byte-identical to the historical prompt) on every other attempt.
  * @returns summary blocks plus provenance and usage.
  */
-export async function summarizeLeaf(ctx, config, prepared, agent, budgetTokens, signal, instructionSuffix, instructionOverride) {
+export async function summarizeLeaf(ctx, config, prepared, agent, budgetTokens, signal, instructionSuffix, instructionOverride, emphasis) {
   signal?.throwIfAborted();
   const { session } = prepared;
 
@@ -345,7 +351,10 @@ export async function summarizeLeaf(ctx, config, prepared, agent, budgetTokens, 
   // DIFFERENT job (indexing a day, not freeing context) should move off it.
   const instructionText = typeof instructionOverride === "string" && instructionOverride.length > 0
     ? instructionOverride
-    : buildInstruction(budgetTokens, prepared.shadowedTokenCount, priorDepth);
+    // The override (rollup/assertion) is a DIFFERENT contract with its own body shape, so
+    // an emphasis meant for a checkpoint would be noise there: applied only when the
+    // engine's own instruction is in use.
+    : buildInstruction(budgetTokens, prepared.shadowedTokenCount, priorDepth, emphasis);
   const instruction = createUserMessage({
     content: [
       {
