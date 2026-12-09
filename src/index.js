@@ -1663,6 +1663,14 @@ export class LcmCompactionEngine extends CompactionEngine {
       if (outcome?.ok !== true || outcome.ahead?.compiled === undefined) continue;
       const range = plan[index];
       const ahead = outcome.ahead;
+      // THIS body's identity: the route and configuration captured when ITS call was
+      // issued. The batch-level identity is the fallback for a prepared body that came
+      // out of the store (it was priced by whatever pass stored it, and `takePrepared`
+      // already verified it against the live identity).
+      const owner = outcome.identity ?? identity;
+      const entryRouteKey = owner?.routeKey;
+      const entryStamp = owner?.stamp;
+      const entryRoute = owner?.route ?? route;
       let spanTokens = 0;
       for (const node of measurement.nodes ?? []) {
         if (node.seq >= range.start && node.seq <= range.end) spanTokens += node.tokens ?? node.heuristicTokens ?? 0;
@@ -1671,11 +1679,11 @@ export class LcmCompactionEngine extends CompactionEngine {
       // seqs and their CURRENT message bodies, so comparing the arrival's key with the
       // one the surface yields now is the same check every restore and take applies -
       // done here so a body that can never be used is not written at all.
-      const thenKey = preparedLeafKey({ shadowedSeqs: ahead.shadowedSeqs ?? [range.start], session }, route);
+      const thenKey = preparedLeafKey({ shadowedSeqs: ahead.shadowedSeqs ?? [range.start], session }, entryRoute);
       let nowKey;
       try {
         const current = validateSurfaceRegion(session, range.start, range.end);
-        nowKey = preparedLeafKey({ shadowedSeqs: current.shadowedSeqs, session }, route);
+        nowKey = preparedLeafKey({ shadowedSeqs: current.shadowedSeqs, session }, entryRoute);
       } catch {
         engineDebug(this.config, `salvage dropped: seqs ${range.start}-${range.end} is no longer a legal region`);
         continue;
@@ -1684,7 +1692,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         engineDebug(this.config, `salvage dropped: the content of seqs ${range.start}-${range.end} changed while its summary was being written`);
         continue;
       }
-      const record = { key: nowKey, start: range.start, end: range.end, shadowedTokens: spanTokens, compiled: ahead.compiled, routeKey, stamp, shadowedSeqs: ahead.shadowedSeqs };
+      const record = { key: nowKey, start: range.start, end: range.end, shadowedTokens: spanTokens, compiled: ahead.compiled, routeKey: entryRouteKey, stamp: entryStamp, shadowedSeqs: ahead.shadowedSeqs };
       if (store.save(session.id, record) === false) continue;
       salvaged.push(record);
     }
@@ -3561,10 +3569,21 @@ export class LcmCompactionEngine extends CompactionEngine {
       // model call. This is the whole point of the job, and it must not depend on the
       // batch noticing.
       const ready = limits.takePrepared?.(range);
+      // IDENTITY PER REQUEST, not per batch. A sliding window keeps starting new calls
+      // after it began, and the route can move underneath it (a panel switch mid-pass).
+      // Capturing here means a body is always labelled with the model that was actually
+      // asked to write it — the batch-start identity would mislabel every refill, and a
+      // mislabelled body is adoptable under a route that never wrote it.
+      const requestTarget = resolveSummarizationTarget(this.config, agent);
+      const requestIdentity = {
+        routeKey: requestTarget === undefined ? undefined : requestTarget.provider + "/" + requestTarget.model,
+        route: requestTarget ?? { provider: "", model: "" },
+        stamp: this.backgroundStamp()
+      };
       const task = ready !== undefined
-        ? Promise.resolve({ ok: true, ahead: { start: range.start, end: range.end, shadowedSeqs: ready.shadowedSeqs ?? [range.start], compiled: ready } })
+        ? Promise.resolve({ ok: true, ahead: { start: range.start, end: range.end, shadowedSeqs: ready.shadowedSeqs ?? [range.start], compiled: ready }, identity: requestIdentity })
         : this.summarizeLeafAhead(agent, range.start, range.end, controller.signal)
-          .then((ahead) => ({ ok: true, ahead }), (error) => ({ ok: false, error }));
+          .then((ahead) => ({ ok: true, ahead, identity: requestIdentity }), (error) => ({ ok: false, error, identity: requestIdentity }));
       // Refill the slot AFTER this one settles; a rejection is already an outcome.
       pending[index] = task.then((value) => {
         if (value?.ok === true) arrived.set(index, value);
