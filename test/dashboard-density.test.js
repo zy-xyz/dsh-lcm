@@ -381,7 +381,7 @@ function loadGraph() {
   assert.notEqual(end, -1, "and end at the session view");
   const source = CLIENT.slice(start, end);
   return new Function("h", "React", "useState", "useMemo", "tok", "pct", "localStamp", "SERIES",
-    source + "\nreturn { layoutGraph, depthGroups, ContextGraph, GraphSubtreeNode, GraphParentPath, GraphMobileSubtree, GraphPager, GraphFlatCards, GraphNode, layerText, nodeFacts, NODE, MINI, MOBILE_PAGE };");
+    source + "\nreturn { layoutGraph, depthGroups, ContextGraph, GraphSubtreeNode, GraphParentPath, GraphMobileSubtree, GraphRootBar, GraphPager, GraphFlatCards, GraphNode, layerText, nodeFacts, NODE, MINI, MOBILE_PAGE };");
 }
 
 function walk(el, visit) {
@@ -837,6 +837,99 @@ test("the parent chain walks up by real seqs, one tap per level", () => {
   assert.equal(focusedOn, 2, "and tapping the parent card refocuses");
 });
 
+test("the forest bar makes every real root reachable, isolated checkpoints included", () => {
+  // A FOREST: root A (seq 5, with children 3<-2 chain… keep simple: children [3]),
+  // an ISOLATED checkpoint (seq 9, no children, no parent), and root B (seq 7, newest).
+  // The default focus is the newest node (9 here): without the bar, roots 5 and 7 and
+  // their descents were unreachable — the t13 counter-example.
+  const childOf5 = { seq: 3, span: 100, kept: 10, rawMessages: 1, depth: 1, children: [] };
+  const rootA = { seq: 5, span: 9000, kept: 400, rawMessages: 0, depth: 2, at: 1, children: [childOf5] };
+  const isolated = { seq: 9, span: 500, kept: 60, rawMessages: 2, depth: 1, fallback: true, at: 2, children: [] };
+  const rootB = { seq: 7, span: 8000, kept: 300, rawMessages: 0, depth: 1, at: 3, children: [] };
+  const graph = graphHarness();
+  let tree = graph.render({ report: { tree: { roots: [rootA, rootB, isolated] } } });
+  const mob = () => classes(tree, "lcmi-gmobile")[0];
+
+  // The bar lists ALL THREE roots oldest first, each with its descent size.
+  let rootChips = classes(mob(), "lcmi-groot");
+  assert.equal(rootChips.length, 3, "one chip per real root");
+  assert.match(JSON.stringify(rootChips[0]), /seq 5/u, "oldest root first");
+  assert.match(JSON.stringify(rootChips[0]), /"2"/u, "root A's descent = itself + 1 child");
+  assert.match(JSON.stringify(rootChips[1]), /seq 7/u);
+  assert.match(JSON.stringify(rootChips[2]), /seq 9/u, "the isolated checkpoint is a root too");
+  assert.match(JSON.stringify(rootChips[2]), /"1"/u, "an isolated checkpoint's descent is itself alone");
+  // Default focus = newest (9) — and its root chip is marked active.
+  assert.equal(rootChips[2].props["aria-pressed"], "true", "the focus's own root is active");
+
+  // Tapping root A's chip focuses seq 5; its descent is then walkable.
+  rootChips[0].props.onClick();
+  tree = graph.render({ report: { tree: { roots: [rootA, rootB, isolated] } } });
+  const focusHead = classes(mob(), "lcmi-gcard-head").find((el) => el.props["aria-expanded"] === "true");
+  assert.match(JSON.stringify(focusHead), /seq 5/u, "the picked root becomes the focus");
+  // The root chips moved WITH the focus: root A is now the active one.
+  rootChips = classes(mob(), "lcmi-groot");
+  assert.equal(rootChips[0].props["aria-pressed"], "true", "the active chip follows the focus's own root");
+  // And its child (seq 3) is on the first screen as a real kid card.
+  const kidHeads = classes(mob(), "lcmi-gcard-head").filter((el) => el !== focusHead);
+  assert.equal(kidHeads.length, 1, "root A's descent renders below");
+  assert.match(JSON.stringify(kidHeads[0]), /seq 3/u, "the real child of root A");
+  // The parent card/crumbs are EMPTY: seq 5 is a root, no fabricated cross-root parent.
+  assert.equal(classes(mob(), "lcmi-subtree-parent").length, 0, "no parent card for a root");
+  assert.equal(classes(mob(), "lcmi-gpath-crumb").length, 0, "and no crumbs: the chain cannot cross roots");
+});
+
+test("switching roots clears the stale sibling window and never fabricates cross-root edges", () => {
+  // Root A with 5 children (2 pages), root B with none. Focus deep in A's descent on
+  // page 2, then switch to B: the child page resets, and B's subtree shows no child
+  // cards from A.
+  const kids = [11, 13, 15, 17, 19].map((seq) => ({ seq, span: seq * 10, kept: 100, rawMessages: 2, depth: 1, children: [] }));
+  const rootA = { seq: 21, span: 9000, kept: 400, rawMessages: 0, depth: 2, children: kids };
+  const rootB = { seq: 30, span: 8000, kept: 300, rawMessages: 0, depth: 1, children: [] };
+  const graph = graphHarness();
+  const data = { report: { tree: { roots: [rootA, rootB] } } };
+  let tree = graph.render(data);
+  // Focus root A via the bar, then page its children to page 2 (1 / 2 -> next).
+  let rootsBar = classes(classes(tree, "lcmi-gmobile")[0], "lcmi-groot");
+  rootsBar[0].props.onClick();
+  tree = graph.render(data);
+  classes(classes(tree, "lcmi-gmobile")[0], "lcmi-gpage-btn")[1].props.onClick();
+  tree = graph.render(data);
+  let heads = classes(classes(tree, "lcmi-gmobile")[0], "lcmi-gcard-head");
+  assert.match(JSON.stringify(heads[heads.length - 1]), /seq 19/u, "page 2 holds the last child");
+  // Switch to root B.
+  rootsBar = classes(classes(tree, "lcmi-gmobile")[0], "lcmi-groot");
+  rootsBar[1].props.onClick();
+  tree = graph.render(data);
+  heads = classes(classes(tree, "lcmi-gmobile")[0], "lcmi-gcard-head");
+  assert.equal(heads.length, 1, "root B alone: no stale child cards from root A");
+  assert.match(JSON.stringify(heads[0]), /seq 30/u, "the focus is root B");
+  // Focus state is per-root, so going back to A starts at ITS root again (not page 2).
+  rootsBar = classes(classes(tree, "lcmi-gmobile")[0], "lcmi-groot");
+  rootsBar[0].props.onClick();
+  tree = graph.render(data);
+  const pager = classes(classes(tree, "lcmi-gmobile")[0], "lcmi-gpage")[0];
+  assert.match(JSON.stringify(pager), /1 \/ 2/u, "the child pager reset with the root switch");
+  // Real-edge invariant: root B's subtree never shows a parent card.
+  const parentCard = classes(classes(tree, "lcmi-gmobile")[0], "lcmi-subtree-parent").length;
+  assert.equal(parentCard, 0, "a root has no parent — no cross-root edge is drawn");
+});
+
+test("the forest bar pages when roots exceed the page size and keeps 44px targets", () => {
+  // Seven roots: page size 4 -> two pages of chips.
+  const roots = [];
+  let seq = 100;
+  for (let i = 0; i < 7; i += 1) roots.push({ seq: seq++, span: 100, kept: 10, rawMessages: 1, depth: 1, children: [] });
+  const graph = graphHarness();
+  const bar = expand(graph.GraphRootBar({ roots: roots.map((r) => ({ seq: r.seq, descendants: 1 })), activeRootSeq: roots[0].seq, onPick: () => {}, t: (k) => k }));
+  assert.equal(classes(bar, "lcmi-groot").length, 4, "page one holds MOBILE_PAGE chips");
+  assert.match(JSON.stringify(classes(bar, "lcmi-gpage")[0]), /1 \/ 2/u, "and the pager is shown");
+  // 44px floor covers the root chips inside the narrow viewport.
+  assert.match(CLIENT, /\.lcmi-gmobile \.lcmi-groot \{ min-height: 44px; min-width: 44px; \}/u,
+    "root chips meet the touch floor");
+  assert.match(CLIENT, /function GraphRootBar\(/u, "the forest bar is its own component");
+  assert.match(CLIENT, /rootSwitch/u, "the group is labelled for AT");
+});
+
 test("the subtree stays bounded on a 300-node DAG: the 240-child column pages, never shrinks", () => {
   let level = [];
   for (let i = 0; i < 240; i += 1) level.push({ seq: 1000 + i, span: 1000, kept: 100, rawMessages: 2, children: [] });
@@ -990,7 +1083,7 @@ test("the profile embedding table totals what the listing actually carries, neve
 test("the narrow-viewport controls are thumb-sized and the subtree edges are drawn", () => {
   const css = CLIENT.slice(CLIENT.indexOf("const CSS = `"), CLIENT.indexOf("    function Style()"));
   const narrow = css.slice(css.indexOf("@media (max-width: 559px) {"));
-  assert.match(narrow, /\.lcmi-gmobile \.lcmi-gcard-head, \.lcmi-gmobile \.lcmi-gpage-btn, \.lcmi-gmobile \.lcmi-gpath-crumb \{ min-height: 44px; min-width: 44px; \}/u,
+  assert.match(narrow, /\.lcmi-gmobile \.lcmi-gcard-head, \.lcmi-gmobile \.lcmi-gpage-btn, \.lcmi-gmobile \.lcmi-gpath-crumb, \.lcmi-gmobile \.lcmi-groot \{ min-height: 44px; min-width: 44px; \}/u,
     "every narrow-viewport control meets the 44 px touch floor");
   assert.ok(css.indexOf(".lcmi-gmobile .lcmi-gcard-head") > css.indexOf(".lcmi-gpage-btn:focus-visible"),
     "the mobile override follows base button heights in cascade order");

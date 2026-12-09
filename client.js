@@ -45,6 +45,7 @@ window.__ModuleLoader__.load({
         graphNext: 'Next page',
         graphMobileHint: 'The subtree of the newest checkpoint: its real parent above, its real children below, every edge a recorded parent→child pair. Tap a card to focus it; tap a crumb to walk up.',
         parentPath: 'Parent chain',
+        rootSwitch: 'Switch checkpoint root',
         layerPrefix: 'compression layer',
         layerSuffix: '',
         columnLabel: 'col',
@@ -220,6 +221,7 @@ window.__ModuleLoader__.load({
         graphNext: '下一页',
         graphMobileHint: '最新检查点的子树：上方是真实父节点，下方是真实子节点，每条连线都对应引擎记录的一对父子关系。点卡片切换焦点，点面包屑逐层上行。',
         parentPath: '父链',
+        rootSwitch: '切换检查点根',
         layerPrefix: '压缩第',
         layerSuffix: ' 层',
         columnLabel: '列',
@@ -840,6 +842,22 @@ window.__ModuleLoader__.load({
          below. Edges are 12px SVG connectors between NAMED seq cards — every line maps
          to one engine-recorded parent->child pair, and nothing shrinks to fit. */
       .lcmi-subtree { display: flex; flex-direction: column; }
+      /* The forest bar: one chip per real root. Active root gets the brand outline;
+         the chip shows the descent size so a lone checkpoint is tellable at a glance. */
+      .lcmi-groots { display: flex; flex-direction: column; gap: 4px; }
+      .lcmi-groots-row { display: flex; flex-wrap: wrap; gap: 6px; }
+      .lcmi-groot {
+        appearance: none; font: inherit; cursor: pointer; flex: none;
+        display: inline-flex; align-items: center; gap: 5px;
+        padding: 4px 9px; min-height: 30px; font-size: 11px;
+        border: 1px solid var(--dsw-alias-border-l1); border-radius: 999px;
+        background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary);
+        font-variant-numeric: tabular-nums;
+      }
+      .lcmi-groot:hover { color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-border-l2); }
+      .lcmi-groot.is-active { color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-brand-primary); }
+      .lcmi-groot b { font-weight: 600; }
+      .lcmi-groot:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
       .lcmi-gpath { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
       .lcmi-gpath-crumb {
         appearance: none; font: inherit; cursor: pointer;
@@ -929,7 +947,7 @@ window.__ModuleLoader__.load({
       /* Placed after component base rules so their default 26–34 px heights do not
          override the 44 px touch target inside the narrow viewport. */
       @media (max-width: 559px) {
-        .lcmi-gmobile .lcmi-gcard-head, .lcmi-gmobile .lcmi-gpage-btn, .lcmi-gmobile .lcmi-gpath-crumb { min-height: 44px; min-width: 44px; }
+        .lcmi-gmobile .lcmi-gcard-head, .lcmi-gmobile .lcmi-gpage-btn, .lcmi-gmobile .lcmi-gpath-crumb, .lcmi-gmobile .lcmi-groot { min-height: 44px; min-width: 44px; }
       }
 
       /* ── embedding summary: one headline figure, three facts, one bar ───── */
@@ -1958,6 +1976,48 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The forest bar: one chip per REAL root of the checkpoint DAG.
+     *
+     * A session's compaction forest is usually one tree, but an isolated checkpoint
+     * (nothing absorbed, nothing absorbing it) is its own root, and several roots are
+     * normal. Without this bar the newest-root default focus makes every OTHER root
+     * and its whole descent unreachable. The chip carries the root's seq and the size
+     * of its descent (itself included), so a reader can tell a lone checkpoint from a
+     * big tree before tapping. Roots beyond a page get the same pager as siblings.
+     */
+    function GraphRootBar({ roots, activeRootSeq, onPick, t }) {
+      const pages = Math.max(1, Math.ceil(roots.length / MOBILE_PAGE));
+      const [page, setPage] = useState(0);
+      const safePage = Math.min(Math.max(0, page), pages - 1);
+      const window = roots.slice(safePage * MOBILE_PAGE, safePage * MOBILE_PAGE + MOBILE_PAGE);
+      return h('div', { className: 'lcmi-groots' },
+        h('div', { className: 'lcmi-groots-row', role: 'group', 'aria-label': t('rootSwitch') },
+          window.map((root) => {
+            const active = root.seq === activeRootSeq;
+            return h('button', {
+              key: root.seq,
+              type: 'button',
+              className: 'lcmi-groot' + (active ? ' is-active' : ''),
+              'aria-pressed': active ? 'true' : 'false',
+              onClick: () => onPick(root.seq)
+            },
+              h('span', { className: 'lcmi-gcard-seq' }, 'seq ' + root.seq),
+              h('b', null, String(root.descendants))
+            );
+          })
+        ),
+        pages > 1 ? h(GraphPager, {
+          page: safePage,
+          pages,
+          onPage: setPage,
+          t
+        }) : null
+      );
+    }
+
+    /** Previous/next over the current sibling window; the count is announced, not just drawn. */
+
+    /**
      * One checkpoint as a compact card in the mobile subtree.
      *
      * The card IS the control (native button, aria-expanded): its body carries the same
@@ -2096,6 +2156,23 @@ window.__ModuleLoader__.load({
         ancestors.push(walker);
         if (ancestors.length > 32) break; // depth guard; the engine tree is shallow anyway
       }
+      // The FOREST: every real root, oldest first, with the size of its descent. The
+      // active root is the one the focus actually descends from — walking up the parent
+      // chain lands on it; the chain NEVER crosses roots because each node's parent is
+      // the engine-recorded one, so a crumb cannot fabricate a cross-root edge.
+      const rootList = roots.slice().sort((a, b) => a.seq - b.seq);
+      const rootOf = (node) => {
+        let walker = node;
+        while (walker.parent !== undefined) walker = walker.parent;
+        return walker;
+      };
+      const activeRoot = rootOf(focus);
+      const countDescendants = (node) => {
+        let total = 1;
+        for (const child of node.children ?? []) total += countDescendants(child);
+        return total;
+      };
+      const rootChips = rootList.map((root) => ({ seq: root.seq, descendants: countDescendants(root) }));
       const children = (focus.children ?? []).slice().sort((a, b) => a.seq - b.seq);
       const childPages = Math.max(1, Math.ceil(children.length / MOBILE_PAGE));
       const safeChildPage = Math.min(Math.max(0, childPage), childPages - 1);
@@ -2166,6 +2243,15 @@ window.__ModuleLoader__.load({
               })
         ),
         h('div', { className: 'lcmi-gmobile' },
+          // The FOREST BAR first: every real root is one tap away, so no part of the
+          // checkpoint DAG is unreachable from the default focus. Picking a root
+          // focuses it; its descent is then walkable card by card.
+          h(GraphRootBar, {
+            roots: rootChips,
+            activeRootSeq: activeRoot.seq,
+            onPick: onFocusSeq,
+            t
+          }),
           // The REAL subtree around the focus: real ancestor edges above, real direct
           // children below, every card a named seq with the engine's own compression
           // level. Crowding is handled by paging the siblings, never by shrinking.
