@@ -32,18 +32,45 @@ const PREP_CAPACITY = 4;
 // nobody can find and a number nobody chose.
 
 /**
+ * A stable fingerprint of one caller emphasis.
+ *
+ * Order is preserved (focus, drop, verbatim, each list in the order it was given)
+ * because the rendered instruction preserves it. An absent emphasis fingerprints to
+ * the empty string, so a key computed without one is unchanged by this function.
+ * @param emphasis - the validated emphasis, or undefined.
+ * @returns the canonical string (`""` when there is no emphasis).
+ */
+export function emphasisFingerprint(emphasis) {
+  if (emphasis === undefined || emphasis === null) return "";
+  return JSON.stringify({
+    focus: emphasis.focus ?? [],
+    drop: emphasis.drop ?? [],
+    verbatim: emphasis.verbatim ?? []
+  });
+}
+
+/**
  * Digest of the span a prepared summary belongs to.
  *
  * Route first, because the same tokens summarised by a different model are a
  * different summary. Then the seq list, then each body: a span whose content moved
  * under the same seqs (a rewind, an edited event) must miss.
+ *
+ * The INSTRUCTION is part of what a summary is, so an emphasis is part of the key.
+ * Without this a request that asked for an emphasis could be answered by a body
+ * written before the emphasis existed — the model would never be called, and the
+ * caller could not tell. The field is appended only when an emphasis is present, so
+ * every key computed without one stays byte-identical to the historical digest.
  * @param prepared - the priced span snapshot from `prepareCompaction`.
  * @param route - `{ provider, model }` the summary would be computed with.
+ * @param emphasis - the validated emphasis, when the request carries one.
  * @returns a hex digest usable as a cache key.
  */
-export function preparedLeafKey(prepared, route) {
+export function preparedLeafKey(prepared, route, emphasis) {
   const hash = createHash("sha256");
   hash.update(route.provider + "\u0000" + route.model + "\u0000");
+  const emphasisPrint = emphasisFingerprint(emphasis);
+  if (emphasisPrint.length > 0) hash.update("\u0002" + emphasisPrint + "\u0000");
   hash.update(String(prepared.shadowedSeqs.length) + "\u0000");
   for (const seq of prepared.shadowedSeqs) {
     hash.update(String(seq) + "\u0000");

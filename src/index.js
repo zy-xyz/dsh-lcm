@@ -1177,8 +1177,12 @@ export class LcmCompactionEngine extends CompactionEngine {
     // this exact route. Taking it removes one model call from the foreground and
     // the summary it carries was written by the same summarizer under the same
     // instruction — the only thing that changed is WHEN it was paid for.
-    const prepKey = this.config.backgroundLeafPrep === true
-      ? preparedLeafKey(prepared, resolveSummarizationTarget(this.config, agent))
+    // An EMPHASIS is never inherited from the cache. The key encodes it too, but the
+    // take is skipped outright so the invariant does not depend on remembering to pass
+    // it: a body written without the instruction cannot answer a request that carries
+    // one, and the caller is paying for a summary that was actually asked for.
+    const prepKey = this.config.backgroundLeafPrep === true && options?.emphasis === undefined
+      ? preparedLeafKey(prepared, resolveSummarizationTarget(this.config, agent), options?.emphasis)
       : undefined;
     const preparedResult = prepKey === undefined ? undefined : this.leafPrep.take(prepKey);
     try {
