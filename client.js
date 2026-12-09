@@ -43,7 +43,8 @@ window.__ModuleLoader__.load({
         graphColumnSwitch: 'Switch layout column',
         graphPrev: 'Previous page',
         graphNext: 'Next page',
-        graphMobileHint: 'Each band is one layout column; its height is how many checkpoints the column holds. Pick a band or a column chip to page through its nodes; tap a node for its numbers and direct links.',
+        graphMobileHint: 'The subtree of the newest checkpoint: its real parent above, its real children below, every edge a recorded parent→child pair. Tap a card to focus it; tap a crumb to walk up.',
+        parentPath: 'Parent chain',
         layerPrefix: 'compression layer',
         layerSuffix: '',
         columnLabel: 'col',
@@ -217,7 +218,8 @@ window.__ModuleLoader__.load({
         graphColumnSwitch: '切换布局列',
         graphPrev: '上一页',
         graphNext: '下一页',
-        graphMobileHint: '每条竖带是一个布局列，高度=该列检查点数。选竖带或列标签逐页翻节点；点节点看数字，并只高亮它的直接关系。',
+        graphMobileHint: '最新检查点的子树：上方是真实父节点，下方是真实子节点，每条连线都对应引擎记录的一对父子关系。点卡片切换焦点，点面包屑逐层上行。',
+        parentPath: '父链',
         layerPrefix: '压缩第',
         layerSuffix: ' 层',
         columnLabel: '列',
@@ -834,32 +836,33 @@ window.__ModuleLoader__.load({
          a fifth of a 667 px phone screen instead of a third, which is what keeps the
          first node card visible without scrolling. */
       .lcmi-gmini svg { display: block; width: 100%; height: auto; max-height: 140px; }
-      /* The overview is column BANDS now: height is the checkpoint count. Solid = the
-         column still holds window roots, muted = fully absorbed; the column being paged
-         gets an outline and the column holding the selected node a brighter fill. */
-      .lcmi-gmini-col { fill: var(--dsw-alias-border-l4, var(--dsw-alias-label-secondary)); opacity: .65; cursor: pointer; }
-      .lcmi-gmini-col.is-window { fill: var(--dsw-alias-brand-primary); opacity: .95; }
-      .lcmi-gmini-col.is-absorbed { fill: var(--dsw-alias-border-l4, var(--dsw-alias-label-secondary)); opacity: .55; }
-      .lcmi-gmini-col.is-active { stroke: var(--dsw-alias-label-primary); stroke-width: .8; }
-      .lcmi-gmini-col.is-selcol { opacity: 1; }
-      .lcmi-gmini-col:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
-      /* The selected node rides ON its column band: a full-band-width tick, readable at
-         one glance, unlike a sub-pixel dot. */
-      .lcmi-gmini-mark { fill: var(--dsw-alias-brand-primary); stroke: var(--dsw-alias-bg-base); stroke-width: .5; }
-      .lcmi-gmini-link {
-        fill: none;
-        stroke: color-mix(in srgb, var(--dsw-alias-label-secondary) 30%, transparent);
-        stroke-width: 0.5;
+      /* The mobile subtree: one focus card, its real parent above, its real children
+         below. Edges are 12px SVG connectors between NAMED seq cards — every line maps
+         to one engine-recorded parent->child pair, and nothing shrinks to fit. */
+      .lcmi-subtree { display: flex; flex-direction: column; }
+      .lcmi-gpath { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
+      .lcmi-gpath-crumb {
+        appearance: none; font: inherit; cursor: pointer;
+        display: inline-flex; align-items: center; gap: 6px;
+        padding: 3px 9px; min-height: 30px; font-size: 11px;
+        border: 1px dashed var(--dsw-alias-border-l2); border-radius: 999px;
+        background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary);
+        font-variant-numeric: tabular-nums;
       }
-      .lcmi-gmini-link[data-active='true'] {
-        stroke: var(--dsw-alias-brand-primary); stroke-width: 0.8;
+      .lcmi-gpath-crumb:hover { color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-border-l4, var(--dsw-alias-border-l2)); }
+      .lcmi-gpath-crumb:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+      .lcmi-subtree-parent { opacity: .92; }
+      .lcmi-subtree-link { display: flex; justify-content: flex-start; padding-left: 26px; }
+      .lcmi-subtree-link svg { width: 12px; height: 14px; display: block; }
+      .lcmi-subtree-edge { fill: none; stroke: var(--dsw-alias-border-l4, var(--dsw-alias-label-secondary)); stroke-width: 1.2; }
+      .lcmi-subtree-kids-label {
+        font-size: 11px; color: var(--dsw-alias-label-secondary);
+        font-variant-numeric: tabular-nums; margin: 2px 0;
       }
-      /* The mini-map's legend swatches copy the BANDS, not the desktop boxes: a solid
-         band is a column still holding window roots, a muted one was absorbed. */
-      .lcmi-glegend i.is-mob-window { background: var(--dsw-alias-brand-primary); opacity: 1; }
-      .lcmi-glegend i.is-mob-absorbed {
-        background: var(--dsw-alias-border-l4, var(--dsw-alias-label-secondary)); opacity: .65;
-      }
+      .lcmi-subtree-kids { display: flex; flex-direction: column; }
+      .lcmi-subtree-kid { display: flex; gap: 0; align-items: stretch; }
+      .lcmi-subtree-kid .lcmi-subtree-link { align-self: center; }
+      .lcmi-subtree-kid .lcmi-gcard { flex: 1; min-width: 0; }
       .lcmi-gdepths {
         /* Wrapped rows, not a hidden horizontal overflow: on the porting session seven
            chips measured 490 px against a 438 px row, so the last column was UNREACHABLE.
@@ -926,7 +929,7 @@ window.__ModuleLoader__.load({
       /* Placed after component base rules so their default 26–34 px heights do not
          override the 44 px touch target inside the narrow viewport. */
       @media (max-width: 559px) {
-        .lcmi-gmobile .lcmi-gdepth, .lcmi-gmobile .lcmi-gcard-head, .lcmi-gmobile .lcmi-gpage-btn { min-height: 44px; min-width: 44px; }
+        .lcmi-gmobile .lcmi-gcard-head, .lcmi-gmobile .lcmi-gpage-btn, .lcmi-gmobile .lcmi-gpath-crumb { min-height: 44px; min-width: 44px; }
       }
 
       /* ── embedding summary: one headline figure, three facts, one bar ───── */
@@ -1672,11 +1675,14 @@ window.__ModuleLoader__.load({
           depth,
           row: y,
           inWindow: depth === 0,
-          compressionDepth: typeof node.depth === 'number' ? node.depth : null
+          compressionDepth: typeof node.depth === 'number' ? node.depth : null,
+          parent: undefined
         };
         nodes.push(placed);
         for (const child of children) {
-          edges.push({ from: placed, to: nodes.find((candidate) => candidate.seq === child.seq) });
+          const linked = nodes.find((candidate) => candidate.seq === child.seq);
+          edges.push({ from: placed, to: linked });
+          linked.parent = placed;
         }
         return y;
       };
@@ -1917,169 +1923,22 @@ window.__ModuleLoader__.load({
       );
     }
 
-    /**
-     * The whole DAG as one screen-width picture, for narrow viewports.
-     *
-     * A phone cannot show 118 px labelled boxes; what it CAN show is the shape — how
-     * many checkpoints sit at each depth, which are still in the window, and where
-     * the reader currently is. Node labels live in the cards below, so giving up the
-     * labels here costs no information. Row pitch is fitted to the tallest column and
-     * the dot radius to the pitch, so a 59-checkpoint session stays a picture instead
-     * of a poster, and the dots degrade into a dense tick row rather than overlapping
-     * into an unreadable blob.
-     */
-    function GraphMiniMap({ groups, activeDepth, selected, onSelectDepth, t }) {
-      // A column-density BAND chart, not a dot lattice. Real sessions put 100+ checkpoints
-      // into one layout column; a dot per node at phone width then shrinks under one CSS
-      // pixel and the whole overview reads as a set of vertical hairlines (measured:
-      // 0.88 px dots, 1.04 px pitch on a 347-node session). What the first screen must
-      // answer — which columns exist, how big each is, which is being read — survives a
-      // one-dimensional height encoding; the per-node relations stay pointwise (below).
-      const viewH = MINI.h;
-      const maxH = viewH - MINI.pad * 2;
-      const span = MINI.w - MINI.pad * 2;
-      const step = groups.length <= 1 ? 0 : span / (groups.length - 1);
-      const xAt = (column) => (groups.length <= 1 ? MINI.w / 2 : MINI.pad + column * step);
-      // Height is the COUNT, floored so a 1-node column stays visible and capped at the
-      // plot height; linear, so relative column sizes stay comparable.
-      const tallest = groups.reduce((max, group) => Math.max(max, group.nodes.length), 1);
-      const bandH = (count) => Math.min(maxH, Math.max(MINI.minBand, count * maxH / tallest));
-      const baseline = viewH - MINI.pad;
-      const selectedGroup = selected === null || selected === undefined
-        ? null
-        : groups.find((group) => group.nodes.some((node) => node.seq === selected)) ?? null;
-      const activeColumn = groups.findIndex((group) => group.depth === activeDepth);
-      const total = groups.reduce((sum, group) => sum + group.nodes.length, 0);
-      // The ONE pointwise relation read: the selected node and its direct links. The band
-      // carries the distribution; the marker and edges carry the exact structure, drawn
-      // only for the selection so 300+ edges never fan into a hairball.
-      const marker = new Map();
-      groups.forEach((group, column) => {
-        const count = group.nodes.length;
-        const h = bandH(count);
-        group.nodes.forEach((node, row) => {
-          const y = count <= 1 ? baseline - h / 2 : baseline - (h * (row + 0.5) / count);
-          marker.set(node.seq, { x: xAt(column), y, column });
-        });
-      });
-      const links = [];
-      if (selected !== null && selected !== undefined) {
-        for (const group of groups) {
-          for (const node of group.nodes) {
-            for (const child of node.children ?? []) {
-              if (node.seq !== selected && child.seq !== selected) continue;
-              const from = marker.get(node.seq);
-              const to = marker.get(child.seq);
-              if (from === undefined || to === undefined) continue;
-              links.push({ d: 'M' + from.x + ',' + from.y + 'L' + to.x + ',' + to.y, from: node.seq, to: child.seq });
-            }
-          }
-        }
-      }
-      const selectedAt = selected === null || selected === undefined ? undefined : marker.get(selected);
-      return h('div', { className: 'lcmi-gmini' },
-        h('svg', {
-          viewBox: '0 0 ' + MINI.w + ' ' + viewH,
-          preserveAspectRatio: 'xMidYMid meet',
-          role: 'img',
-          'aria-label': t('graphOverview') + ': ' + groups.length + ' ' + t('depths') + ', ' + total + ' ' + t('nodes')
-        },
-          groups.map((group, column) => {
-            const bh = bandH(group.nodes.length);
-            const anyInWindow = group.nodes.some((node) => node.inWindow);
-            const isActive = column === activeColumn;
-            const isSelectedColumn = selectedGroup !== null && selectedGroup === group;
-            return h('rect', {
-              key: 'band' + group.depth,
-              className: 'lcmi-gmini-col'
-                + (anyInWindow ? ' is-window' : ' is-absorbed')
-                + (isActive ? ' is-active' : '')
-                + (isSelectedColumn ? ' is-selcol' : ''),
-              'data-column': String(group.depth),
-              x: xAt(column) - MINI.bandW / 2,
-              y: baseline - bh,
-              width: MINI.bandW,
-              height: bh,
-              rx: 1.5,
-              // Tapping a band jumps to that column, same as its chip: the overview is
-              // interactive at the level it can answer for.
-              onClick: () => onSelectDepth(group.depth)
-            });
-          }),
-          links.map((link) => h('path', {
-            key: link.from + '-' + link.to,
-            className: 'lcmi-gmini-link',
-            'data-active': 'true',
-            d: link.d
-          })),
-          selectedAt === undefined
-            ? null
-            : h('rect', {
-                className: 'lcmi-gmini-mark',
-                x: selectedAt.x - MINI.bandW / 2 - 1.5,
-                y: selectedAt.y - 1.5,
-                width: MINI.bandW + 3,
-                height: 3,
-                rx: 1
-              })
-        )
-      );
-    }
-
-    /** One chip per depth: the narrow layout's whole navigation. */
-    function GraphDepthBar({ groups, active, onPick, t }) {
-      return h('div', { className: 'lcmi-gdepths', role: 'group', 'aria-label': t('graphColumnSwitch') },
-        groups.map((group) => h('button', {
-          key: group.depth,
-          type: 'button',
-          className: 'lcmi-gdepth',
-          'aria-pressed': group.depth === active ? 'true' : 'false',
-          onClick: () => onPick(group.depth)
-        },
-          // A COLUMN, not a compression level: "col 1" is distance from a root, while
-          // "compression layer 1" is the engine's own depth. Two numbers, two words.
-          h('span', null, t('columnLabel') + ' ' + group.depth),
-          h('b', null, String(group.nodes.length))
-        ))
-      );
-    }
-
-    /**
-     * One checkpoint as a card, expanded in place.
-     *
-     * The head is a native button carrying aria-expanded/aria-controls, so the fold is
-     * operable from the keyboard the same way the desktop box is, and the body is the
-     * SAME {@link NodeFacts} the desktop detail row prints: one node, one set of
-     * numbers, two layouts.
-     */
-    function GraphMobileNode({ node, selected, onSelect, t }) {
-      const detailId = 'lcmi-gmob-detail-' + node.seq;
-      return h('div', { className: 'lcmi-gcard', 'data-selected': selected ? 'true' : 'false' },
-        h('button', {
-          type: 'button',
-          className: 'lcmi-gcard-head',
-          'aria-expanded': selected ? 'true' : 'false',
-          'aria-controls': detailId,
-          'aria-label': 'seq ' + node.seq + ', ' + layerText(node, t) + ', ' + t(nodeKindKey(node)) + ', '
-            + t(node.inWindow ? 'inWindow' : 'absorbed'),
-          onClick: () => onSelect(node.seq)
-        },
-          h('span', { className: 'lcmi-gcard-seq' }, 'seq ' + node.seq),
+    /** The selected node's numbers, because a box has no room for them. Desktop-only. */
+    function GraphDetail({ node, t, onClose }) {
+      if (node === undefined) return null;
+      return h('div', { className: 'lcmi-gdetail' },
+        h('div', { className: 'lcmi-gdetail-row' },
+          h('b', null, 'seq ' + node.seq),
           h('span', { className: 'lcmi-gtag', 'data-kind': nodeKindKey(node) }, t(nodeKindKey(node))),
-          h('span', { className: 'lcmi-gtag', 'data-state': node.inWindow ? 'window' : 'absorbed' },
-            t(node.inWindow ? 'inWindow' : 'absorbed')),
-          node.fallback ? h('span', { className: 'lcmi-gtag', 'data-state': 'fallback' }, t('fallback')) : null,
-          // Labelled, because "48k → 1.2k" alone reads as current usage of something.
-          h('span', { className: 'lcmi-gcard-meta' },
-            t('sourceSpan') + ' ' + tok(node.span) + ' → ' + tok(node.kept))
+          h('span', null, t(node.inWindow ? 'inWindow' : 'absorbed')),
+          h(NodeFacts, { node, t }),
+          node.fallback ? h('span', { className: 'lcmi-gdetail-warn' }, t('fallback')) : null
         ),
-        h('div', { id: detailId, className: 'lcmi-gcard-body', hidden: selected ? undefined : true },
-          h(NodeFacts, { node, t })
-        )
+        h('button', { type: 'button', className: 'lcmi-close', onClick: onClose, 'aria-label': t('close') }, '×')
       );
     }
 
-    /** Previous/next over the current depth; the count is announced, not just drawn. */
+    /** Previous/next over the current sibling window; the count is announced, not just drawn. */
     function GraphPager({ page, pages, onPage, t }) {
       return h('div', { className: 'lcmi-gpage' },
         h('button', {
@@ -2098,42 +1957,121 @@ window.__ModuleLoader__.load({
       );
     }
 
-    /** The selected node's numbers, because a box has no room for them. */
-    function GraphDetail({ node, t, onClose }) {
-      if (node === undefined) return null;
-      return h('div', { className: 'lcmi-gdetail' },
-        h('div', { className: 'lcmi-gdetail-row' },
-          h('b', null, 'seq ' + node.seq),
+    /**
+     * One checkpoint as a compact card in the mobile subtree.
+     *
+     * The card IS the control (native button, aria-expanded): its body carries the same
+     * labelled facts the desktop detail prints, so a phone reader never gets a smaller
+     * vocabulary than a desktop one.
+     */
+    function GraphSubtreeNode({ node, selected, expanded, onSelect, t }) {
+      const detailId = 'lcmi-subtree-detail-' + node.seq;
+      return h('div', { className: 'lcmi-gcard' + (selected ? ' is-selected' : ''), 'data-selected': selected ? 'true' : 'false' },
+        h('button', {
+          type: 'button',
+          className: 'lcmi-gcard-head',
+          'aria-expanded': expanded ? 'true' : 'false',
+          'aria-controls': detailId,
+          'aria-label': 'seq ' + node.seq + ', ' + layerText(node, t) + ', ' + t(nodeKindKey(node)) + ', '
+            + t(node.inWindow ? 'inWindow' : 'absorbed'),
+          onClick: () => onSelect(node.seq)
+        },
+          h('span', { className: 'lcmi-gcard-seq' }, 'seq ' + node.seq),
           h('span', { className: 'lcmi-gtag', 'data-kind': nodeKindKey(node) }, t(nodeKindKey(node))),
-          h('span', null, t(node.inWindow ? 'inWindow' : 'absorbed')),
-          h(NodeFacts, { node, t }),
-          node.fallback ? h('span', { className: 'lcmi-gdetail-warn' }, t('fallback')) : null
+          h('span', { className: 'lcmi-gtag', 'data-state': node.inWindow ? 'window' : 'absorbed' },
+            t(node.inWindow ? 'inWindow' : 'absorbed')),
+          node.fallback ? h('span', { className: 'lcmi-gtag', 'data-state': 'fallback' }, t('fallback')) : null,
+          h('span', { className: 'lcmi-gcard-meta' },
+            t('sourceSpan') + ' ' + tok(node.span) + ' → ' + tok(node.kept))
         ),
-        h('button', { type: 'button', className: 'lcmi-close', onClick: onClose, 'aria-label': t('close') }, '×')
+        h('div', { id: detailId, className: 'lcmi-gcard-body', hidden: expanded ? undefined : true },
+          h(NodeFacts, { node, t })
+        )
       );
     }
 
     /**
-     * The context DAG.
+     * The real parent chain above the focus, newest ancestor first.
      *
-     * Desktop: scrolls in both axes rather than shrinking to fit — a 59-checkpoint
-     * session is wider than the panel, and scaling it down would make the labels
-     * unreadable, which is the one thing a node graph is for.
-     *
-     * Narrow viewports: the same DAG, read differently. A drawing that needs two-axis
-     * scrolling shows a fragment at a time, so the phone layout keeps a whole-DAG
-     * overview at the top, switches depth with one row of chips, and pages four node
-     * cards at a time with each card expanding to its own numbers. BOTH trees are
-     * rendered and the media query picks one; the depth, the page and the selected
-     * node live here, so a viewport change never loses the reader's place and a 5 s
-     * poll never reopens what was closed.
+     * Every crumb is a real DAG edge (each step is parent->child in the engine tree),
+     * and tapping one re-focuses there: the path back up the tree is always one tap
+     * per level, never a re-draw of the whole DAG.
      */
+    function GraphParentPath({ ancestors, focus, onSelect, t }) {
+      if (ancestors.length === 0) return null;
+      return h('nav', { className: 'lcmi-gpath', 'aria-label': t('parentPath') },
+        ancestors.map((node) => h('button', {
+          key: node.seq,
+          type: 'button',
+          className: 'lcmi-gpath-crumb',
+          onClick: () => onSelect(node.seq),
+          'aria-label': 'seq ' + node.seq + ', ' + layerText(node, t)
+        },
+          h('span', { className: 'lcmi-gcard-seq' }, 'seq ' + node.seq),
+          h('span', { className: 'lcmi-gcard-meta' }, layerText(node, t))
+        ))
+      );
+    }
+
+    /**
+     * The mobile main structure: the REAL checkpoint DAG around one focus node.
+     *
+     * A phone cannot lay out a 347-node DAG at labelled-card size — but it never has to:
+     * the subtree view shows the focus card, its real parent above, and its real direct
+     * children below, every edge drawn between two named seqs that the engine recorded
+     * (shadowedSeqs). Siblings page when they exceed MOBILE_PAGE; nothing shrinks.
+     * Depth labels are the ENGINE's compression level, never a layout column.
+     */
+    function GraphMobileSubtree({ focus, parent, ancestors, children, childPage, childPages, onFocus, onChildPage, expanded, onToggleExpand, t }) {
+      return h('div', { className: 'lcmi-subtree' },
+        h(GraphParentPath, { ancestors, focus, onSelect: onFocus, t }),
+        parent === undefined ? null : h('div', { className: 'lcmi-subtree-parent' },
+          h(GraphSubtreeNode, { node: parent, selected: false, expanded: false, onSelect: onFocus, t })),
+        h('div', { className: 'lcmi-subtree-link', 'aria-hidden': 'true' },
+          h('svg', { viewBox: '0 0 12 14', preserveAspectRatio: 'xMidYMid meet', focusable: 'false' },
+            h('path', { className: 'lcmi-subtree-edge', d: 'M6,0 L6,14' }))),
+        h(GraphSubtreeNode, { node: focus, selected: true, expanded, onSelect: onToggleExpand, t }),
+        children.length > 0 ? h('div', { className: 'lcmi-subtree-kids-label' },
+          t('children') + ' ' + (children.length > 0 ? '' : '') + focus.children.length) : null,
+        h('div', { className: 'lcmi-subtree-kids' },
+          h('div', { className: 'lcmi-subtree-link', 'aria-hidden': 'true' },
+            h('svg', { viewBox: '0 0 12 14', preserveAspectRatio: 'xMidYMid meet', focusable: 'false' },
+              h('path', { className: 'lcmi-subtree-edge', d: 'M6,0 L6,14' }))),
+          children.map((child) => h('div', { key: child.seq, className: 'lcmi-subtree-kid' },
+            h('div', { className: 'lcmi-subtree-link', 'aria-hidden': 'true' },
+              h('svg', { viewBox: '0 0 12 14', preserveAspectRatio: 'xMidYMid meet', focusable: 'false' },
+                h('path', { className: 'lcmi-subtree-edge', d: 'M6,0 C6,7 6,7 6,14' }))),
+            h(GraphSubtreeNode, { node: child, selected: false, expanded: false, onSelect: onFocus, t })
+          ))
+        ),
+        childPages > 1 ? h(GraphPager, {
+          page: childPage,
+          pages: childPages,
+          onPage: onChildPage,
+          t
+        }) : null
+      );
+    }
+
     function ContextGraph({ data, t }) {
       const report = data.report;
       const roots = report.tree?.roots ?? [];
+      // Desktop keeps its node-link drawing with a plain selection; the narrow
+      // viewport's whole state is WHICH node the subtree is drawn around and which
+      // sibling window of its children is open. All of it lives above the 5 s poll, so
+      // a repaint never moves the reader; the SessionView key resets them per session.
       const [selected, setSelected] = useState(null);
-      const [mob, setMob] = useState({ depth: 0, page: 0 });
+      const [focusSeq, setFocusSeq] = useState(null);
+      const [childPage, setChildPage] = useState(0);
+      // The focus card carries its own facts inline; a separate detail row is redundant.
+      const [expanded, setExpanded] = useState(true);
       const layout = useMemo(() => layoutGraph(roots), [roots]);
+      // seq -> node for O(1) focus/parent lookups, rebuilt only with the tree itself.
+      const bySeq = useMemo(() => {
+        const map = new Map();
+        for (const node of layout.nodes) map.set(node.seq, node);
+        return map;
+      }, [layout]);
 
       if (roots.length === 0) {
         return h('div', { className: 'lcmi-note' }, t('emptySession'));
@@ -2143,19 +2081,30 @@ window.__ModuleLoader__.load({
       const yOf = (row) => NODE.padY + row * (NODE.h + NODE.gapY);
       const onSelect = (seq) => setSelected((prev) => (prev === seq ? null : seq));
 
-      // Clamped rather than trusted: the poll can add a depth under the reader's
-      // cursor, and a stale page index has to land on the last real page instead of
-      // an empty one.
       // No edges = one depth = no structure for a node-link drawing to show.
       const flatDesk = layout.edges.length === 0;
-      const groups = depthGroups(layout.nodes);
-      const activeDepth = Math.min(Math.max(0, mob.depth), Math.max(0, groups.length - 1));
-      const group = groups[activeDepth];
-      const pages = group === undefined ? 1 : Math.max(1, Math.ceil(group.nodes.length / MOBILE_PAGE));
-      const page = Math.min(Math.max(0, mob.page), pages - 1);
-      const pageNodes = group === undefined
-        ? []
-        : group.nodes.slice(page * MOBILE_PAGE, page * MOBILE_PAGE + MOBILE_PAGE);
+
+      // ── mobile subtree state, clamped rather than trusted ─────────────────
+      // Default focus: the NEWEST checkpoint (max seq) — the reader's most recent
+      // compaction. A poll adding nodes keeps the chosen focus pinned; a focus that
+      // vanished (prune) falls back to the newest node instead of blanking.
+      const newest = layout.nodes.reduce((latest, node) => (node.seq > latest.seq ? node : latest), layout.nodes[0]);
+      const focus = (focusSeq !== null && bySeq.get(focusSeq) !== undefined) ? bySeq.get(focusSeq) : newest;
+      const parent = focus.parent ?? undefined;
+      const ancestors = [];
+      for (let walker = parent; walker !== undefined; walker = walker.parent) {
+        ancestors.push(walker);
+        if (ancestors.length > 32) break; // depth guard; the engine tree is shallow anyway
+      }
+      const children = (focus.children ?? []).slice().sort((a, b) => a.seq - b.seq);
+      const childPages = Math.max(1, Math.ceil(children.length / MOBILE_PAGE));
+      const safeChildPage = Math.min(Math.max(0, childPage), childPages - 1);
+      const childWindow = children.slice(safeChildPage * MOBILE_PAGE, safeChildPage * MOBILE_PAGE + MOBILE_PAGE);
+      const onFocusSeq = (seq) => {
+        setFocusSeq(seq);
+        setChildPage(0);
+        setExpanded(true);
+      };
 
       return h('div', { className: 'lcmi-graph-wrap' },
         h('div', { className: 'lcmi-gdesktop' },
@@ -2217,37 +2166,20 @@ window.__ModuleLoader__.load({
               })
         ),
         h('div', { className: 'lcmi-gmobile' },
-          h(GraphMiniMap, {
-            groups,
-            activeDepth,
-            selected,
-            // Bands jump to a column, exactly like the chips below them.
-            onSelectDepth: (depth) => setMob({ depth, page: 0 }),
-            t
-          }),
-          // The overview is dots, so the two states have to be spelled out here: a
-          // filled dot is a checkpoint still in the window, a muted one was absorbed.
-          h('div', { className: 'lcmi-glegend' },
-            h('span', null, h('i', { className: 'is-mob-window', 'aria-hidden': 'true' }), t('inWindow')),
-            h('span', null, h('i', { className: 'is-mob-absorbed', 'aria-hidden': 'true' }), t('absorbed'))
-          ),
-          h(GraphDepthBar, {
-            groups,
-            active: activeDepth,
-            onPick: (depth) => setMob({ depth, page: 0 }),
-            t
-          }),
-          h('div', { className: 'lcmi-gcards' }, pageNodes.map((node) => h(GraphMobileNode, {
-            key: node.seq,
-            node,
-            selected: selected === node.seq,
-            onSelect,
-            t
-          }))),
-          h(GraphPager, {
-            page,
-            pages,
-            onPage: (next) => setMob((prev) => ({ depth: prev.depth, page: next })),
+          // The REAL subtree around the focus: real ancestor edges above, real direct
+          // children below, every card a named seq with the engine's own compression
+          // level. Crowding is handled by paging the siblings, never by shrinking.
+          h(GraphMobileSubtree, {
+            focus,
+            parent,
+            ancestors,
+            children: childWindow,
+            childPage: safeChildPage,
+            childPages,
+            onFocus: onFocusSeq,
+            onChildPage: (next) => setChildPage(next),
+            expanded,
+            onToggleExpand: () => setExpanded((prev) => !prev),
             t
           }),
           h('div', { className: 'lcmi-note' }, t('graphMobileHint'))
