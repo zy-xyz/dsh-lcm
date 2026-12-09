@@ -1644,13 +1644,18 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param measurement - the surface price the batch started from.
    * @returns the salvage records that were actually stored.
    */
-  _collectSalvage(agent, plan, arrived, committedIndexes, measurement) {
+  _collectSalvage(agent, plan, arrived, committedIndexes, measurement, identity, signal) {
     const store = this.preparedBodies;
     if (store === undefined) return [];
+    // A CANCELLED batch keeps nothing. The batch stops for the engine's own reasons
+    // (a failed leaf, the clock, the target) and for the CALLER's: those are different
+    // events, and "the user took the turn back" must not accrue background work they
+    // did not ask for. This is the single place the two are separated.
+    if (signal?.aborted === true) return [];
     const session = agent.session;
-    const target = resolveSummarizationTarget(this.config, agent);
-    const routeKey = target === undefined ? undefined : target.provider + "/" + target.model;
-    const stamp = this.backgroundStamp();
+    const routeKey = identity?.routeKey;
+    const stamp = identity?.stamp;
+    const route = identity?.route ?? { provider: "", model: "" };
     const salvaged = [];
     for (let index = 0; index < plan.length; index += 1) {
       if (committedIndexes.has(index)) continue;
@@ -1662,8 +1667,24 @@ export class LcmCompactionEngine extends CompactionEngine {
       for (const node of measurement.nodes ?? []) {
         if (node.seq >= range.start && node.seq <= range.end) spanTokens += node.tokens ?? node.heuristicTokens ?? 0;
       }
-      const key = preparedLeafKey({ shadowedSeqs: ahead.shadowedSeqs ?? [range.start], session }, target ?? { provider: "", model: "" });
-      const record = { key, start: range.start, end: range.end, shadowedTokens: spanTokens, compiled: ahead.compiled, routeKey, stamp, shadowedSeqs: ahead.shadowedSeqs };
+      // The span must still be the one the body was written for. The key hashes the
+      // seqs and their CURRENT message bodies, so comparing the arrival's key with the
+      // one the surface yields now is the same check every restore and take applies -
+      // done here so a body that can never be used is not written at all.
+      const thenKey = preparedLeafKey({ shadowedSeqs: ahead.shadowedSeqs ?? [range.start], session }, route);
+      let nowKey;
+      try {
+        const current = validateSurfaceRegion(session, range.start, range.end);
+        nowKey = preparedLeafKey({ shadowedSeqs: current.shadowedSeqs, session }, route);
+      } catch {
+        engineDebug(this.config, `salvage dropped: seqs ${range.start}-${range.end} is no longer a legal region`);
+        continue;
+      }
+      if (nowKey !== thenKey) {
+        engineDebug(this.config, `salvage dropped: the content of seqs ${range.start}-${range.end} changed while its summary was being written`);
+        continue;
+      }
+      const record = { key: nowKey, start: range.start, end: range.end, shadowedTokens: spanTokens, compiled: ahead.compiled, routeKey, stamp, shadowedSeqs: ahead.shadowedSeqs };
       if (store.save(session.id, record) === false) continue;
       salvaged.push(record);
     }
@@ -3561,6 +3582,17 @@ export class LcmCompactionEngine extends CompactionEngine {
     // not throw those bodies away (that is a paid call discarded and then paid again
     // on the next pass).
     const committedIndexes = new Set();
+    // THE IDENTITY THE BODIES ARE REQUESTED UNDER. Captured here, once, and stamped on
+    // everything this batch salvages: a body written by model A must never be labelled
+    // with model B's identity just because a knob moved while the calls were in flight
+    // (that is exactly the adoption the route/stamp guards exist to refuse).
+    const target = resolveSummarizationTarget(this.config, agent);
+    const identity = {
+      routeKey: target === undefined ? undefined : target.provider + "/" + target.model,
+      route: target ?? { provider: "", model: "" },
+      stamp: this.backgroundStamp()
+    };
+    let failure;
     try {
       for (let index = 0; index < pending.length; index += 1) {
         // Cancellation is NOT a stop reason: an aborted turn must surface its own
@@ -3577,6 +3609,11 @@ export class LcmCompactionEngine extends CompactionEngine {
         }
         const outcome = await pending[index];
         if (outcome.ok !== true) {
+          // CANCELLATION WINS over the diagnosis. The abort we relayed to the in-flight
+          // calls makes them reject, and reporting that as "a leaf failed" would blame
+          // the span for the caller's decision — the same trap the serial path avoids by
+          // throwing the AbortError itself.
+          if (signal?.aborted === true) signal.throwIfAborted();
           // A body that never arrived must not undo the ones that did. Measured
           // 2026-12-07 on a live /compact: four leaves went out together, the first
           // committed in 1.7 s, and the route then stalled for 60 s until the host
@@ -3612,18 +3649,25 @@ export class LcmCompactionEngine extends CompactionEngine {
           break;
         }
       }
+    } catch (error) {
+      // A throw is a STOP like any other: the first leaf failed, or the planned seqs
+      // came back different, or the turn was cancelled. Whatever arrived before that is
+      // still a paid summary of a span that is still on the surface, so it is salvaged
+      // BEFORE the error is rethrown. (This was the defect: the collect ran after the
+      // try/finally, so every throw path skipped it and the siblings were dropped.)
+      failure = error;
     } finally {
       // No new calls start once the batch has stopped; the ones already in flight are
       // awaited rather than killed. A summary the model has begun writing is a paid call
       // for a span that is still on the surface, so letting it land and then SALVAGING it
-      // is strictly better than aborting it and buying it again next pass. The abort now
-      // means one thing only: the caller cancelled, and then nothing is kept.
+      // is strictly better than aborting it and buying it again next pass.
       stopping = true;
       if (signal?.aborted === true) controller.abort(signal.reason);
       if (signal !== undefined && typeof signal.removeEventListener === "function") signal.removeEventListener("abort", relayAbort);
       await Promise.allSettled(pending);
     }
-    const salvaged = this._collectSalvage(agent, plan, arrived, committedIndexes, measurement);
+    const salvaged = this._collectSalvage(agent, plan, arrived, committedIndexes, measurement, identity, signal);
+    if (failure !== undefined) throw failure;
     return { committed, result, stopReason, measurement, salvaged };
   }
   /**

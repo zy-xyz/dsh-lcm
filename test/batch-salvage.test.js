@@ -131,7 +131,10 @@ test("the salvaged bodies are reused, so the next pass pays for fewer leaves", {
   assert.notEqual(second, null, "and it still landed a checkpoint");
 });
 
-test("salvage never resurrects a body whose span moved", { skip }, async () => {
+// The stale case (a body whose span was rewritten) is pinned in
+// test/batch-salvage-races.test.js (T21-D). This test is about the LEASE: a body is
+// served once and then gone, so one summary cannot be committed against two spans.
+test("a salvaged body is served once and then removed", { skip }, async () => {
   const w = world({ turns: 20, failIndex: (index) => index === 1 });
   const measurement = w.engine.ctx.tokenMeter.measure(w.session);
   const plan = H.selectCompactableRanges(w.session, measurement, 1, 64, 400, 4, 4);
