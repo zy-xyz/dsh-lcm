@@ -354,4 +354,3 @@ test("with the shipped floor==cap, a per-job target is still a real choice", { s
     assert.ok(ready.framed_tokens < ready.span_tokens, "the shrink gate was applied before ready");
   }
 });
-

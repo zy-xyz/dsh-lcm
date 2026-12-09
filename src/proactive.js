@@ -82,6 +82,80 @@ export class ProactiveError extends Error {
   }
 }
 
+
+/**
+ * The ONLY job fields the ledger may persist.
+ *
+ * An allow-list, not a filter: the job object carries runtime handles (`controller`,
+ * the compiled body) and, before this existed, a priced span snapshot that held the
+ * SESSION. Serializing the object wholesale put conversation text in a JSON file on
+ * disk - and, because a session is cyclic, it also made the write throw silently, so
+ * the ledger quietly stopped existing.
+ *
+ * Everything here is metadata the next process needs: which span, which route and
+ * configuration it was priced under, what it cost, and how it ended. The summary BODY
+ * is not here at all - it belongs to `prepared-store.js`, which stores exactly the
+ * compiled checkpoint and nothing else.
+ * @param job - a live job.
+ * @returns the persistable subset.
+ */
+function ledgerJob(job) {
+  const out = {
+    id: job.id,
+    requestId: job.requestId,
+    candidateId: job.candidateId,
+    start: job.start,
+    end: job.end,
+    seqs: Array.isArray(job.seqs) ? [...job.seqs] : [],
+    digest: job.digest,
+    spanTokens: job.spanTokens,
+    routeTokens: job.routeTokens,
+    budget: job.budget,
+    routeKey: job.routeKey,
+    stamp: job.stamp,
+    state: job.state,
+    attempt: job.attempt,
+    createdAt: job.createdAt,
+    startedAt: job.startedAt,
+    endedAt: job.endedAt,
+    kept: job.kept,
+    framed: job.framed,
+    promise: job.promise,
+    net: job.net,
+    targetMet: job.targetMet,
+    error: job.error
+  };
+  for (const key of Object.keys(out)) if (out[key] === undefined) delete out[key];
+  return out;
+}
+
+/**
+ * The ONLY candidate fields the ledger may persist.
+ * Same rule as {@link ledgerJob}: identifiers, prices and the identity the candidate
+ * was issued under. No message text, no session.
+ * @param candidate - a live candidate.
+ * @returns the persistable subset.
+ */
+function ledgerCandidate(candidate) {
+  const out = {
+    id: candidate.id,
+    start: candidate.start,
+    end: candidate.end,
+    seqs: Array.isArray(candidate.seqs) ? [...candidate.seqs] : [],
+    digest: candidate.digest,
+    spanTokens: candidate.spanTokens,
+    routeTokens: candidate.routeTokens,
+    budget: candidate.budget,
+    retainTokens: candidate.retainTokens,
+    routeKey: candidate.routeKey,
+    stamp: candidate.stamp,
+    issuedAt: candidate.issuedAt,
+    expiresAt: candidate.expiresAt
+  };
+  for (const key of Object.keys(out)) if (out[key] === undefined) delete out[key];
+  return out;
+}
+
 /** The default store: one file per session under the harness home. */
 export function proactiveRoot(home = process.env.DSH_HOME ?? path.join(os.homedir(), ".dsh")) {
   return path.join(home, "lcm-jobs");
@@ -205,10 +279,12 @@ export class ProactiveCompaction {
   save(sessionId) {
     const jobs = [...(this.jobs.get(sessionId)?.values() ?? [])]
       .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, MAX_JOBS);
+      .slice(0, MAX_JOBS)
+      .map(ledgerJob);
     const candidates = [...(this.candidates.get(sessionId)?.values() ?? [])]
       .filter((candidate) => candidate.expiresAt > this.clock())
-      .slice(-MAX_STORED_CANDIDATES);
+      .slice(-MAX_STORED_CANDIDATES)
+      .map(ledgerCandidate);
     try {
       mkdirSync(this.dir, { recursive: true });
       const file = this.fileFor(sessionId);
@@ -429,6 +505,15 @@ export class ProactiveCompaction {
       routeTokens: candidate.routeTokens,
       budget,
       state: "preparing",
+      // GENERATION. Every state write from the detached preparation checks this: a
+      // cancel (or a fresh apply) bumps it, so a summary that lands afterwards cannot
+      // resurrect a job nobody is waiting for. The handle is not a token, it is a
+      // counter, because a counter cannot be forged by anything that reads the file.
+      attempt: 0,
+      // The route and configuration the body will be written under. Commit re-checks
+      // them: a body prepared for one summarizer must not be folded after a switch.
+      routeKey,
+      stamp,
       createdAt: this.clock(),
       startedAt: this.clock(),
       endedAt: null,
@@ -523,12 +608,21 @@ export class ProactiveCompaction {
     if (signal?.aborted === true) relay();
     else signal?.addEventListener?.("abort", relay, { once: true });
     job.controller = controller;
+    const attempt = job.attempt;
+    // A late result is only discarded, never written: `finish` and the ready branch
+    // both check the generation, so cancel/settle wins the race by construction.
+    const current = () => job.attempt === attempt && job.state === "preparing";
     try {
       const prepared = prepareCompaction({ meter: this.meter }, session, validateSurfaceRegion(session, job.start, job.end));
       const compiled = await this.compile(prepared, agent, controller.signal, { targetTokens: job.budget, trigger: "model-requested" });
       // Price the REPLACEMENT that would land, not the body: framing adds the
       // preamble, the recall guide, the header and the retention footer, and the
       // commit's shrink gate compares the framed message.
+      if (!current()) {
+        // Cancelled (or superseded) while the model was writing: drop the body, keep
+        // the verdict the caller already saw. Nothing is persisted for it.
+        return;
+      }
       const framed = this.framedPrice(prepared, compiled);
       if (framed === null) {
         this.finish(job, "failed", { error: { code: "FRAMED_PRICE_UNAVAILABLE", message: "the replacement could not be priced; offer again" } });
@@ -542,7 +636,9 @@ export class ProactiveCompaction {
         });
         return;
       }
-      job.prepared = prepared;
+      // The priced snapshot holds the SESSION; it is used here and nowhere else, so it
+      // is deliberately NOT attached to the job (that was how a session ended up in the
+      // ledger projection and made the write circular).
       job.compiled = compiled;
       job.kept = compiled.stats?.tokens ?? null;
       job.framed = framed;
@@ -554,6 +650,7 @@ export class ProactiveCompaction {
         mode: "proactive", phase: "ready", start: job.start, end: job.end, framed, span: prepared.shadowedTokenCount
       });
     } catch (error) {
+      if (!current() && job.state === "cancelled") return;
       const aborted = controller.signal.aborted === true || error?.name === "AbortError" || error?.code === "ABORT_ERR";
       this.finish(job, aborted ? "cancelled" : "failed", {
         error: aborted
@@ -636,10 +733,23 @@ export class ProactiveCompaction {
    * @param jobId - a READY job.
    * @returns the job payload.
    */
-  commit(session, jobId) {
+  commit(session, jobId, identity = {}) {
     this.ensureLoaded(session.id);
     const job = this.jobs.get(session.id)?.get(jobId);
     if (job === undefined) throw new ProactiveError("JOB_UNKNOWN", "No such job_id in this session. Offer and apply first.");
+    // The body was priced for a ROUTE and a CONFIGURATION. Both are re-checked here and
+    // again at the boundary: a summary written by a model that no longer answers this
+    // session must never be folded, and no transaction may be opened to find that out.
+    const staleWhy = this.identityMismatch(job, identity);
+    if (staleWhy !== undefined) {
+      job.attempt += 1;
+      job.state = "stale";
+      job.endedAt = this.clock();
+      job.error = { code: "STALE_IDENTITY", message: staleWhy };
+      this.scheduled.get(session.id)?.delete(jobId);
+      this.save(session.id);
+      return this.jobPayload(job, "stale");
+    }
     if (job.state === "committed" || job.state === "stale" || job.state === "failed" || job.state === "cancelled" || job.state === "timed_out" || job.state === "interrupted") {
       return this.jobPayload(job, job.state);
     }
@@ -662,6 +772,35 @@ export class ProactiveCompaction {
     return this.jobPayload(job, "commit_scheduled");
   }
 
+
+  /**
+   * Whether a job's identity still matches the live one.
+   * @param job - the job.
+   * @param identity - the current route and configuration identity.
+   * @returns a reason string, or undefined when they agree.
+   */
+  identityMismatch(job, identity) {
+    if (identity?.routeKey !== undefined && job.routeKey !== undefined && identity.routeKey !== job.routeKey) {
+      return "the summarization route changed since this body was prepared (" + job.routeKey + " -> " + identity.routeKey + ")";
+    }
+    if (identity?.stamp !== undefined && job.stamp !== undefined && identity.stamp !== job.stamp) {
+      return "the compaction configuration changed since this body was prepared";
+    }
+    return undefined;
+  }
+
+  /**
+   * Whether a job's identity still matches, exposed for the boundary check.
+   * @param sessionId - the session.
+   * @param jobId - the job.
+   * @param identity - the live identity.
+   * @returns a reason string, or undefined.
+   */
+  checkIdentity(sessionId, jobId, identity) {
+    const job = this.jobs.get(sessionId)?.get(jobId);
+    return job === undefined ? undefined : this.identityMismatch(job, identity);
+  }
+
   /**
    * Abort one uncommitted preparation.
    * @param session - the calling session.
@@ -679,6 +818,9 @@ export class ProactiveCompaction {
       return this.jobPayload(job, job.state);
     }
     job.controller?.abort(new Error("cancelled by the model"));
+    // Bump FIRST: anything the aborted call does on its way out is a late result and
+    // must not write a state.
+    job.attempt += 1;
     job.state = "cancelled";
     job.endedAt = this.clock();
     job.error = { code: "CANCELLED", message: "the preparation was cancelled before commit" };
@@ -903,4 +1045,3 @@ const STATE_GUIDANCE = {
   already_started: "This request already has a job; use status on it instead of applying again.",
   nothing_to_compact: "There is no compactable history right now."
 };
-

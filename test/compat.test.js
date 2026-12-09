@@ -243,4 +243,3 @@ test("an undeclared key is dropped on write-back instead of being persisted fore
   assert.deepEqual(tool.Config.simplify({ legacyNames: false, bogusKey: 42 }), { legacyNames: false });
   assert.deepEqual(command.Config.simplify({ rank: "density", bogusKey: 42 }), { rank: "density" });
 });
-

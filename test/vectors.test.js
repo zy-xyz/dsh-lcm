@@ -983,4 +983,3 @@ test("vectorCacheStats counts this identity's rows, and pruning drops a stale mo
     await cache.clean();
   }
 });
-

@@ -596,4 +596,3 @@ test("the engine registers lcm_compact on a host that provides tools", { skip: s
   assert.equal(typeof registered[0].execute, "function");
   assert.deepEqual(registered[0].parameters.properties.action.enum, ["offer", "apply", "status", "commit", "cancel"]);
 });
-

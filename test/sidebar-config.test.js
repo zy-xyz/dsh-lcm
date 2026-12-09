@@ -509,4 +509,3 @@ test("a half pair never reaches the wire", async () => {
   await partial.call(saveButton, undefined, "save");
   assert.deepEqual(partial.posted, [], "the invalid pair blocks the whole write");
 });
-

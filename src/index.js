@@ -866,7 +866,13 @@ export class LcmCompactionEngine extends CompactionEngine {
       this.config = next;
     // The ledger prices offers against the config that was live when it was built, and
     // an offer must not survive a knob change that re-prices the same span.
-    if (this.proactive !== undefined) this.proactive.config = next;
+    if (this.proactive !== undefined) {
+      this.proactive.config = next;
+      // The ledger's candidate window and its JOB_CAPACITY come from the engine's
+      // configured leaf window. Leaving them at the construction value meant a hot
+      // change reported an 8-wide engine beside a 4-wide tool.
+      this.proactive.maxConcurrent = this.leafConcurrency();
+    }
       // Any hot key may have changed what a background job is worth: the target, the
       // leaf width, the retention. Its queued bodies were priced under the old values,
       // so the whole job goes. `applyConfig` already stages+commits atomically, which is
@@ -1648,7 +1654,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         return undefined;
       }
     };
-    const { accepted, rejected } = store.verify(session.id, keyFor);
+    const { accepted, rejected } = store.verify(session.id, keyFor, { routeKey, stamp });
     let adopted = 0;
     for (const entry of accepted) {
       if (job.has(entry.key)) continue;
@@ -1801,7 +1807,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         case "status":
           return renderJob(proactive.status(agent.session, args?.job_id));
         case "commit":
-          return renderJob(proactive.commit(agent.session, args?.job_id));
+          return renderJob(proactive.commit(agent.session, args?.job_id, this.proactiveIdentity(agent)));
         case "cancel":
           return renderJob(proactive.cancel(agent.session, args?.job_id));
         default:
@@ -1853,8 +1859,18 @@ export class LcmCompactionEngine extends CompactionEngine {
     // blocking automatic compaction forever.
     const floor = this.pendingFloors?.get(agent.session.id)?.floorTokens;
     let result = null;
+    const identity = this.proactiveIdentity(agent);
     for (let index = 0; index < jobs.length; index += 1) {
       const job = jobs[index];
+      // IDENTITY AT THE BOUNDARY, before any transaction: the route or the knobs may
+      // have moved between the model's commit and this safe point. A mismatch is a
+      // STALE verdict - no transaction is opened to discover it.
+      const staleWhy = proactive.checkIdentity(agent.session.id, job.id, identity);
+      if (staleWhy !== undefined) {
+        proactive.settleCommit(agent.session.id, job.id, { error: { code: "STALE_IDENTITY", message: staleWhy, name: "SurfaceChangedError" } });
+        engineDebug(this.config, "model-requested body refused at the boundary: " + staleWhy);
+        continue;
+      }
       if (floor !== undefined) {
         const current = this.ctx.tokenMeter.measure(agent.session).totalTokens;
         if (current <= floor) {
@@ -2290,7 +2306,15 @@ export class LcmCompactionEngine extends CompactionEngine {
     if (queued === false) return false;
     // DURABLE: the body is written to disk before it is queued for commit, so a
     // reload can adopt it instead of reporting a lost preparation.
-    this.preparedBodies?.save(session.id, { key, start: range.start, end: range.end, shadowedTokens: spanTokens, compiled: ahead.compiled });
+    this.preparedBodies?.save(session.id, {
+      key,
+      start: range.start,
+      end: range.end,
+      shadowedTokens: spanTokens,
+      compiled: ahead.compiled,
+      routeKey: resolveSummarizationTarget(this.config, agent)?.provider + "/" + resolveSummarizationTarget(this.config, agent)?.model,
+      stamp: this.backgroundStamp()
+    });
     this.logCompaction(session, "compaction/background", "info", `background leaf prepared: seqs ${range.start}-${range.end} (~${spanTokens} tokens)`, {
       mode: "background",
       phase: "generate",

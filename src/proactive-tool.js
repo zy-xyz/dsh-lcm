@@ -155,4 +155,3 @@ export function renderJob(payload) {
   }
   return out;
 }
-

@@ -92,6 +92,12 @@ export class PreparedBodyStore {
       start: entry.start,
       end: entry.end,
       shadowedTokens: entry.shadowedTokens,
+      // THE IDENTITY THE BODY WAS PRICED UNDER. A span key proves the BYTES have not
+      // moved; it says nothing about which model wrote them or under which knobs. A
+      // body restored after a route or configuration change would be a summary of text
+      // this session no longer has, folded by a summarizer that is not the one running.
+      routeKey: entry.routeKey,
+      stamp: entry.stamp,
       savedAt: this.clock(),
       compiled: {
         entries: entry.compiled?.entries ?? [],
@@ -158,10 +164,16 @@ export class PreparedBodyStore {
    * @param keyFor - a function returning the span key, or undefined.
    * @returns the accepted and rejected entry lists.
    */
-  verify(sessionId, keyFor) {
+  verify(sessionId, keyFor, identity = {}) {
     const accepted = [];
     const rejected = [];
     for (const entry of this.load(sessionId).values()) {
+      // Per entry, and in this order: identity first (cheap, and a body from another
+      // route must not be adopted even when its bytes happen to match), then the span
+      // content. One rejected entry never discards its siblings.
+      const routeMoved = identity.routeKey !== undefined && entry.routeKey !== undefined && entry.routeKey !== identity.routeKey;
+      const stampMoved = identity.stamp !== undefined && entry.stamp !== undefined && entry.stamp !== identity.stamp;
+      if (routeMoved || stampMoved) { rejected.push(entry); continue; }
       const key = keyFor(entry.start, entry.end);
       if (key === entry.key) accepted.push(entry);
       else rejected.push(entry);

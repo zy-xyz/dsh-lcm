@@ -500,4 +500,3 @@ test('a forced sweep (idle continue) keeps the serial path', { skip }, async () 
   assert.equal(w.state.maxInFlight, 1, 'exactly one body at a time');
   assert.ok(w.calls.length > 0, 'and it did call the model');
 });
-

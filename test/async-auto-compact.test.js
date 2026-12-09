@@ -241,4 +241,3 @@ test("the emergency overflow path stays synchronous and safe", { skip }, async (
   assert.ok(w.session.log.filter((event) => event.type === "compaction/start").length >= 1, "and it wrote a transaction");
   assert.equal(w.engine.pendingFloors?.has(w.session.id) ?? false, false, "the emergency path owes no background floor");
 });
-
