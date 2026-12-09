@@ -1987,7 +1987,17 @@ window.__ModuleLoader__.load({
      */
     function GraphRootBar({ roots, activeRootSeq, onPick, t }) {
       const pages = Math.max(1, Math.ceil(roots.length / MOBILE_PAGE));
-      const [page, setPage] = useState(0);
+      // The bar OPENS on the page holding the focus's own root, and follows the focus
+      // when it moves to a root on another page — the ACTIVE chip is always visible;
+      // the reader's own paging still wins until the focus changes again.
+      const activeIndex = roots.findIndex((root) => root.seq === activeRootSeq);
+      const activePage = activeIndex === -1 ? 0 : Math.floor(activeIndex / MOBILE_PAGE);
+      const [page, setPage] = useState(activePage);
+      const [lastFocusRoot, setLastFocusRoot] = useState(activeRootSeq);
+      if (lastFocusRoot !== activeRootSeq) {
+        setLastFocusRoot(activeRootSeq);
+        setPage(activePage);
+      }
       const safePage = Math.min(Math.max(0, page), pages - 1);
       const window = roots.slice(safePage * MOBILE_PAGE, safePage * MOBILE_PAGE + MOBILE_PAGE);
       return h('div', { className: 'lcmi-groots' },
