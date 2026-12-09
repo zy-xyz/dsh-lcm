@@ -666,7 +666,24 @@ export async function compileRegionLeaf(dependencies, session, start, end, agent
  * @param sourceCommandId - initiating manual command, when present.
  * @returns the framed checkpoint plus provenance.
  */
-function frameCompiled(dependencies, prepared, compiled, compactionId, sourceCommandId, progress) {
+/**
+ * Frame a compiled body into the checkpoint message WITHOUT committing it.
+ *
+ * Split out of {@link frameCompiled} so a caller that must know the framed
+ * price BEFORE any transaction exists — the model-requested compaction's
+ * `ready` state — can price the exact bytes that would land. Recomputing the
+ * framing in a second place would let the two disagree about the one number the
+ * shrink gate is stated in.
+ *
+ * @param dependencies - conversation meter (message pricing).
+ * @param prepared - priced selection snapshot.
+ * @param compiled - raw compile output.
+ * @param compactionId - owning transaction identity for checkpoint provenance.
+ * @param sourceCommandId - initiating manual command, when present.
+ * @param progress - optional presentation line (never model context).
+ * @returns the framed message, its price, and the pieces it was built from.
+ */
+export function buildCheckpointMessage(dependencies, prepared, compiled, compactionId, sourceCommandId, progress) {
   // The UI-facing summary IS the compiled body: the checkpoint row expands to
   // exactly the entries the model sees. The body is joined with separators
   // and wrapped in an adaptive Markdown fence, so the UI renders the whole
@@ -717,22 +734,37 @@ function frameCompiled(dependencies, prepared, compiled, compactionId, sourceCom
     ...(footerLine === undefined ? [] : [footerLine])
   ];
   const summary = [{ type: "text", text: fenceCode(joinCompiledEntries(bodyEntries)) }];
+  return { checkpointMessage, summary, framedTokenCount, bodyEntries, introLine, headerLine, footerLine, progressLine };
+}
+
+/**
+ * Frame a compiled body into the checkpoint this backend writes, and enforce the
+ * shrink guarantee.
+ * @param dependencies - conversation meter (message pricing).
+ * @param prepared - priced selection snapshot for THIS commit.
+ * @param compiled - raw compile output.
+ * @param compactionId - owning transaction identity for checkpoint provenance.
+ * @param sourceCommandId - initiating manual command, when present.
+ * @returns the framed checkpoint plus provenance.
+ */
+function frameCompiled(dependencies, prepared, compiled, compactionId, sourceCommandId, progress) {
+  const framed = buildCheckpointMessage(dependencies, prepared, compiled, compactionId, sourceCommandId, progress);
   // The shrink guarantee is stated in ROUTE prices, exactly as
   // `dsh-compaction-basic` states it (its `shadowedRouteTokenCount`): the
   // question is whether the replacement request is cheaper than the request it
   // replaces, and only the route price answers that. The heuristic price above
   // is the durable shadow price the token meter folds, not the comparison basis.
-  if (framedTokenCount >= prepared.shadowedRouteTokenCount) throw new Error(`compiled checkpoint is not smaller than the shadowed content (${framedTokenCount} estimated framed tokens >= ${prepared.shadowedRouteTokenCount})`);
+  if (framed.framedTokenCount >= prepared.shadowedRouteTokenCount) throw new Error(`compiled checkpoint is not smaller than the shadowed content (${framed.framedTokenCount} estimated framed tokens >= ${prepared.shadowedRouteTokenCount})`);
   return {
     ...prepared,
-    summary,
+    summary: framed.summary,
     provider: compiled.provider,
     model: compiled.model,
     maxTokens: compiled.maxTokens,
     usage: compiled.usage,
     rawOutput: compiled.rawOutput,
-    checkpointMessage,
-    framedTokenCount
+    checkpointMessage: framed.checkpointMessage,
+    framedTokenCount: framed.framedTokenCount
   };
 }
 

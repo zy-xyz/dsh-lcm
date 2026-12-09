@@ -15,7 +15,7 @@
  */
 import z from "@deepseek-ai/schemastery";
 import { CompactionEngine, ManualCompactionError } from "@deepseek-ai/dsh-compaction";
-import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from "@deepseek-ai/dsh-llm";
+import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, LlmError } from "@deepseek-ai/dsh-llm";
 import { assertNever } from "@deepseek-ai/dsh-util-values";
 import { COMPILER_REV, estimateEntryTokens, isCheckpointSource, renderEventBody } from "./compiler.js";
 import { resolveEventAt, sessionEvents } from "./events.js";
@@ -32,6 +32,8 @@ import { manualBudget } from "./manual-budget.js";
 import { appendAssertions, buildAssertionInstruction, markMined, parseAssertions, readMined, unminedCheckpoints } from "./assertion.js";
 import { appendRollup, buildRollupInstruction, buildRollupRecord, isChronology, pendingRollups, planDayRollups, readRollups } from "./rollup.js";
 import { assertNoActiveCompaction, compactSurfaceRegion, compileRegionLeaf, prepareCompaction, selectCompactableRange, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
+import { ProactiveCompaction, ProactiveError, proactiveRoot } from "./proactive.js";
+import { defineCompactTool, renderJob, renderOffer } from "./proactive-tool.js";
 import { SUMMARY_SKELETON, summarizeLeaf } from "./summarize.js";
 import { HOT_KEYS, hotKeysFor, overlayFor, registerLiveConsumer } from "./live.js";
 import { sessionFiles } from "./insight.js";
@@ -231,6 +233,7 @@ export function classifyCompactionFailure(error) {
   if (code === "busy") return { layer: "lifecycle", code };
   if (code === "persistence") return { layer: "commit", code };
   if (code === "changed" || name === "SurfaceChangedError") return { layer: "commit", code: code ?? "changed" };
+  if (/not found in surface|no longer on the surface/iu.test(message)) return { layer: "commit", code: code ?? "changed" };
   if (code === "SUMMARY_EMPTY" || code === "MAX_TOKENS" || code === "LEAF_EXHAUSTED" || code === "SUMMARY_NOT_SHRINKING") {
     return { layer: "leaf", code };
   }
@@ -665,6 +668,8 @@ export class LcmCompactionEngine extends CompactionEngine {
    * shared guard would make one of them look busy while only the other was running.
    */
   backgroundPasses = new Set();
+  /** Sessions with a model-requested commit running at the idle boundary. */
+  proactivePasses = new Set();
   /**
    * Token-targeted background compaction jobs, one per session.
    *
@@ -711,8 +716,20 @@ export class LcmCompactionEngine extends CompactionEngine {
     /** Armed nightly timer; always scheduled so the panel toggle needs no restart. */
     this.nightlyTimer = null;
     this.nightlyRunning = false;
+    // The model-requested compaction ledger. Its candidates are the SAME ranges the
+    // automatic sweep would take, so a model can never reach a span the planner would
+    // refuse; what it adds is the decision of WHICH range and WHEN, which only the
+    // conversation's owner can make.
+    this.proactive = new ProactiveCompaction({
+      meter: this.ctx.tokenMeter,
+      compile: (prepared, agent, signal, options) => this.compile(prepared, agent, signal, options),
+      config: this.config,
+      dir: proactiveRoot(),
+      log: (session, event, level, message, details) => this.logCompaction(session, event, level, message, details)
+    });
     this.armNightlySweep();
     this._syncAuto();
+    this._registerProactiveTool();
     // The panel reaches this row through the live registry: the engine row and the
     // tool row are separate Cordis rows, so a key on one of them has no other way
     // to find the other's instance. Registration is an effect, so unloading the
@@ -730,6 +747,10 @@ export class LcmCompactionEngine extends CompactionEngine {
         // must explicitly revoke them before the old engine can outlive its plugin row.
         return () => {
           this._cancelBackgroundJobs("compaction engine disposed");
+          // A model-requested preparation is a detached model call as well, and its
+          // body only lives in memory: report it as interrupted rather than letting a
+          // reload erase the fact that it ever existed (the t3 blind spot).
+          this.proactive?.interruptAll("compaction engine disposed");
           unregister?.();
         };
       });
@@ -818,11 +839,18 @@ export class LcmCompactionEngine extends CompactionEngine {
     const next = resolveConfig(mergeCompactionConfig(this.declared, overlayFor("compaction"), patch));
     const commit = () => {
       this.config = next;
+    // The ledger prices offers against the config that was live when it was built, and
+    // an offer must not survive a knob change that re-prices the same span.
+    if (this.proactive !== undefined) this.proactive.config = next;
       // Any hot key may have changed what a background job is worth: the target, the
       // leaf width, the retention. Its queued bodies were priced under the old values,
       // so the whole job goes. `applyConfig` already stages+commits atomically, which is
       // why this is safe to do unconditionally.
       this._cancelBackgroundJobs("the configuration changed");
+      // A prepared body was priced under the OLD window (floor/cap/ratio), and the
+      // tool published that window to the model. Keeping it would commit a summary
+      // the new configuration may not support, so the ledger is invalidated too.
+      this.proactive?.interruptAll("the configuration changed");
       this._syncAuto();
     };
     if (options.dryRun === true) return commit;
@@ -852,6 +880,13 @@ export class LcmCompactionEngine extends CompactionEngine {
     const disposers = [];
     disposers.push(ctx.on("agent/pre-step", async ({ agent, signal }, next) => {
       if (!signal.aborted) try {
+        // THE SAFE BOUNDARY for a model-requested checkpoint. A tool call is always
+        // inside a tool-call/result pair, and replacing a span that straddles the pair
+        // is exactly what the region transaction refuses; between steps the pair is
+        // closed, so a body the model asked to commit is applied HERE and the model
+        // reads the result on its next step.
+        const requested = await this._commitProactive(agent, signal, "current-turn");
+        if (requested !== null) return next();
         const result = await this.compactIfNeeded(agent, "pressure", signal);
         if (result !== null) logResult(result, "step pressure");
       } catch (error) {
@@ -1059,9 +1094,15 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param signal - optional cancellation forwarded to the summarizer.
    * @returns one entry holding the summary, plus provenance and stats.
    */
-  async compile(prepared, agent, signal) {
+  async compile(prepared, agent, signal, options = {}) {
     signal?.throwIfAborted();
-    const budget = this.effectiveMaxTokens(prepared.shadowedTokenCount);
+    // A model-requested job names its own target inside the window the tool published;
+    // everything else (automatic, manual, model switch) keeps the span-derived number.
+    // The ceiling, the shrink ladder and the deterministic rung are unchanged, so a
+    // per-job target changes only HOW LONG the summary is asked to be.
+    const budget = Number.isSafeInteger(options?.targetTokens) && options.targetTokens > 0
+      ? options.targetTokens
+      : this.effectiveMaxTokens(prepared.shadowedTokenCount);
     engineDebug(
       this.config,
       `summarize span=${prepared.shadowedSeqs.length} seqs=${prepared.shadowedSeqs[0]}-${prepared.shadowedSeqs[prepared.shadowedSeqs.length - 1]} shadowedTokens=${prepared.shadowedTokenCount} budget=${budget}`
@@ -1542,14 +1583,197 @@ export class LcmCompactionEngine extends CompactionEngine {
     });
   }
 
+
+  /**
+   * Register `lcm_compact` as a tool on this row.
+   *
+   * The engine row is the only row that HAS the ledger and the compile hook, so the
+   * tool is registered here rather than on the read-only tool row: in a preset
+   * composition the compaction service lives inside the preset's isolate, and a
+   * handler on another row could not reach it. `ctx.inject(["tools"], ...)` keeps
+   * the row loadable on a host with no tool registry (a headless run), where the
+   * registration simply never happens.
+   */
+  _registerProactiveTool() {
+    const ctx = this.ctx;
+    if (typeof ctx?.inject !== "function") return;
+    ctx.inject(["tools"], (inner) => {
+      const dispose = inner.tools.register(defineCompactTool(this));
+      return () => {
+        if (typeof dispose === "function") dispose();
+      };
+    });
+  }
+
+  /**
+   * The priced compaction spec for one agent's routed model.
+   *
+   * Same pricing the automatic pass uses, so an offer and a sweep agree about the
+   * retained tail and the threshold. Undefined when the session has no routed
+   * request yet: without a window there is no honest budget to publish.
+   * @param agent - the calling agent.
+   * @returns the compaction spec, or undefined.
+   */
+  async _proactiveSpec(agent) {
+    const header = agent?.session?.requestHeader?.();
+    const target = header?.config;
+    if (target === undefined || target.provider.length === 0 || target.model.length === 0) return undefined;
+    let info;
+    try {
+      info = await this.ctx.llm.resolveModelInfo(target.provider, target.model);
+    } catch {
+      return undefined;
+    }
+    const context = info?.context;
+    if (context === undefined) return undefined;
+    const policy = resolveTargetPolicy(this.config, target);
+    return resolveCompactSpec(policy, context.contextWindow, reservedCompletionTokens(header, info.defaultMaxTokens));
+  }
+
+  /**
+   * One `lcm_compact` call.
+   *
+   * Deliberately thin: the ledger owns candidates, jobs and states; this method only
+   * resolves the spec (an async model-info lookup) and maps refusals to a stable
+   * error code. Nothing here appends to the session.
+   * @param args - tool arguments.
+   * @param exec - the host's tool execution context (agent, signal).
+   * @returns the tool payload with a `text` line and a `state`.
+   */
+  async lcmCompact(args, exec) {
+    const agent = exec?.agent;
+    if (agent === undefined || agent.session === undefined) {
+      throw new ProactiveError("AGENT_REQUIRED", "lcm_compact needs a calling agent with a session.");
+    }
+    const proactive = this.proactive;
+    if (proactive === undefined) throw new ProactiveError("ENGINE_UNAVAILABLE", "This compaction engine has no model-requested ledger.");
+    const action = typeof args?.action === "string" ? args.action : "";
+    try {
+      switch (action) {
+        case "offer": {
+          const spec = await this._proactiveSpec(agent);
+          if (spec === undefined) {
+            throw new ProactiveError("NO_ROUTE", "This session has no routed request yet, so compaction cannot be priced. Send a normal request first.");
+          }
+          return renderOffer(proactive.offer(agent.session, spec, this.proactiveIdentity(agent)));
+        }
+        case "apply":
+          return renderJob(proactive.apply({
+            session: agent.session,
+            agent,
+            requestId: args?.request_id,
+            candidateId: args?.candidate_id,
+            targetTokens: Number.isSafeInteger(args?.target_summary_tokens) ? args.target_summary_tokens : undefined,
+            signal: exec?.signal,
+            ...this.proactiveIdentity(agent)
+          }));
+        case "status":
+          return renderJob(proactive.status(agent.session, args?.job_id));
+        case "commit":
+          return renderJob(proactive.commit(agent.session, args?.job_id));
+        case "cancel":
+          return renderJob(proactive.cancel(agent.session, args?.job_id));
+        default:
+          throw new ProactiveError("ACTION_UNKNOWN", "action must be one of offer, apply, status, commit, cancel.");
+      }
+    } catch (error) {
+      if (error instanceof ProactiveError) throw new HarnessError(error.message, error.code, { cause: error });
+      throw error;
+    }
+  }
+
+  /**
+   * The route + configuration identity a candidate was minted under.
+   *
+   * A candidate is a promise about a SPAN, a BUDGET and the model that would write
+   * the summary. The span is covered by its content digest; this covers the other
+   * two, so an offer cannot survive a switch to a different summarizer or a knob
+   * change that re-prices the same bytes.
+   * @param agent - the calling agent.
+   * @returns `{ routeKey, stamp }`.
+   */
+  proactiveIdentity(agent) {
+    const route = resolveSummarizationTarget(this.config, agent);
+    return {
+      routeKey: route === undefined ? undefined : route.provider + "/" + route.model,
+      stamp: this.backgroundStamp()
+    };
+  }
+
+  /**
+   * Apply a model-requested checkpoint at a SAFE boundary.
+   *
+   * Called from `agent/pre-step` (inside the turn, between steps) and from the idle
+   * gate (no open turn), never from inside a tool call: the body's span must not
+   * straddle the tool-call/result pair of the call that asked for it.
+   * @param agent - the agent at the boundary.
+   * @param signal - the turn signal, when there is one.
+   * @param owner - `"current-turn"` at pre-step, `null` at idle.
+   * @returns the compaction result, or null when nothing was scheduled or it failed.
+   */
+  async _commitProactive(agent, signal, owner) {
+    const proactive = this.proactive;
+    const job = proactive?.takeCommitRequest(agent.session.id);
+    if (job === undefined) return null;
+    const before = this.ctx.tokenMeter.measure(agent.session).totalTokens;
+    try {
+      const result = await this.compactRegion(job.start, job.end, agent, signal, job.compiled, {
+        owner,
+        // The body was written before this transaction; only ITS span must be
+        // unchanged, exactly like the background commit and the parallel batch.
+        stability: "selected-span",
+        ...owner === null ? { flush: async () => { await this.ctx.sessions.flush(agent.session); } } : {}
+      });
+      const after = this.ctx.tokenMeter.measure(agent.session).totalTokens;
+      const net = Math.max(0, before - after);
+      proactive.settleCommit(agent.session.id, job.id, { net, framed: job.framed });
+      engineDebug(this.config, `model-requested commit folded ${net} tokens (seqs ${job.start}-${job.end})`);
+      return result;
+    } catch (error) {
+      // A model-requested commit that fails must not break the turn: it is an
+      // ordinary compaction outcome, reported through the job's state.
+      proactive.settleCommit(agent.session.id, job.id, { error });
+      engineDebug(this.config, `model-requested commit failed [${classifyCompactionFailure(error).layer}]: ${describeError(error)}`);
+      return null;
+    }
+  }
+
+  /**
+   * Run one scheduled commit from the idle gate.
+   * @param agent - the idle agent.
+   */
+  _runScheduledCommit(agent) {
+    const session = agent?.session;
+    if (session === undefined || session === null) return;
+    if (this.proactivePasses?.has(session.id) === true) return;
+    this.proactivePasses?.add(session.id);
+    void (async () => {
+      try {
+        await this._commitProactive(agent, undefined, null);
+      } catch (error) {
+        engineDebug(this.config, `model-requested commit skipped: ${describeError(error)}`);
+      } finally {
+        this.proactivePasses?.delete(session.id);
+      }
+    })();
+  }
+
   _backgroundCompact(agent) {
+    const session = agent?.session;
+    if (session === undefined || session === null) return;
+    // A MODEL-REQUESTED commit outranks an automatic job, and it runs even with
+    // `auto` off: the conversation's owner asked for this one explicitly. The idle
+    // gate is the second safe boundary — no turn is open, so the commit takes the
+    // `owner: null` shape the background path already proves.
+    if (this.proactive?.hasScheduled(session.id) === true) {
+      this._runScheduledCommit(agent);
+      return;
+    }
     // NO feature flag here, and deliberately NOT `backgroundLeafPrep`: this is the idle
     // continuation of an automatic sweep, so `auto` is the switch. The prep switch would
     // be wrong twice over — off by default it would make this path dead, and on it would
     // silently enable a different feature (a speculative cache) that nobody asked for.
     if (this.config.auto !== true) return;
-    const session = agent?.session;
-    if (session === undefined || session === null) return;
     // One pass at a time per session; `agent/status` can fire `idle` more than once.
     if (this.backgroundPasses?.has(session.id) === true) return;
     this.backgroundPasses?.add(session.id);
@@ -2089,6 +2313,13 @@ export class LcmCompactionEngine extends CompactionEngine {
     switch (trigger) {
       // The durable envelope IS the proposed envelope for a step boundary.
       case "pressure": {
+        // A model-requested job owns the surface until it commits or is cancelled: an
+        // automatic leaf over the same prefix would fold the span the model picked and
+        // turn its paid preparation into a stale body.
+        if (this.proactive?.hasActive(agent.session.id) === true) {
+          engineDebug(this.config, "pressure compaction held: a model-requested compaction is in flight");
+          return null;
+        }
         // A session returning after a long silence re-sends its whole prefix to
         // a cache that has already expired, so the first request of the
         // returning turn is the one moment where replacing that prefix is free.

@@ -1,0 +1,155 @@
+/**
+ * The model-facing `lcm_compact` tool: explicit, two-phase context compaction.
+ *
+ * Nothing here decides anything. The tool is a thin shell over the engine's
+ * proactive ledger (`./proactive.js`), which owns the candidates, the jobs and
+ * the safe-boundary commit; this file only shapes the argument surface, the
+ * output schema and the one text line a model reads back.
+ *
+ * Why one tool with an `action` rather than four tools: the host charges every
+ * declaration against every request's prefix, and a model that has to discover
+ * four related tools spends a turn doing it. One tool with a required `action`
+ * keeps the contract in a single description, where the ordering rule (offer →
+ * apply → status → commit) can be stated once.
+ *
+ * The rule this tool exists to enforce: a tool call happens INSIDE a
+ * tool-call/result pair, and replacing a span that straddles the pair is exactly
+ * what the region transaction refuses. So `commit` never commits: it schedules,
+ * and the engine applies the body at the next safe boundary.
+ * @module dsh-lcm/proactive-tool
+ */
+import { defineTool } from "@deepseek-ai/dsh-tools";
+
+/** The description a model reads. It states the order and the no-polling rule. */
+export const COMPACT_DESCRIPTION = [
+  "Compact an EARLIER part of this conversation into a checkpoint, on purpose, instead of waiting for the automatic threshold.",
+  "Use it when you know a long stretch of history will not be needed again but its conclusions must survive: a finished investigation, a long build log, a closed sub-task.",
+  "",
+  "Four actions, in order:",
+  "1. action=\"offer\" — lists the spans the engine is willing to compact right now, each with an opaque candidate_id, its token size, the summary budget it supports and the reclaim it would buy. Nothing changes.",
+  "2. action=\"apply\" with request_id, candidate_id and optional target_summary_tokens — starts ONE background summary and returns immediately with a job_id. Nothing changes on the surface yet. Reuse the same request_id if you retry.",
+  "3. action=\"status\" with job_id — preparing, ready, committed, stale, failed, timed_out, cancelled or interrupted. Call it on a later step; do NOT poll in a loop.",
+  "4. action=\"commit\" with job_id — queues the prepared checkpoint. It is written before your next step (or when the session goes idle), never inside this call.",
+  "",
+  "You choose WHICH span, WHEN, and the summary length (within the budget window offer reports). You cannot pass seq numbers, choose a span offer did not list, or delete anything: the log is append-only and lcm_expand restores the original tokens.",
+  "A budget outside the reported window is refused rather than silently clamped.",
+  "If offer returns nothing_to_compact, there is nothing to fold right now; do not retry it in a loop."
+].join("\n");
+
+/** The output envelope every action returns. */
+export const COMPACT_OUTPUT = {
+  schema: {
+    type: "object",
+    additionalProperties: true,
+    properties: {
+      text: { type: "string", required: true },
+      state: { type: "string", required: true }
+    }
+  },
+  render: (_args, value) => [{ type: "text", text: value.text }]
+};
+
+/** The action parameter values, in lifecycle order. */
+export const COMPACT_ACTIONS = ["offer", "apply", "status", "commit", "cancel"];
+
+/**
+ * Build the tool definition bound to one engine.
+ * @param engine - the compaction engine (it owns `lcmCompact`).
+ * @returns a registry-ready ToolDefinition.
+ */
+export function defineCompactTool(engine) {
+  return defineTool({
+    name: "lcm_compact",
+    description: COMPACT_DESCRIPTION,
+    parameters: {
+      action: {
+        type: "string",
+        required: true,
+        enum: COMPACT_ACTIONS,
+        description: "offer | apply | status | commit | cancel. offer lists candidates, apply starts one background summary, status reads it, commit schedules the checkpoint for the next safe boundary, cancel abandons an uncommitted preparation."
+      },
+      request_id: {
+        type: "string",
+        description: "apply only. Any stable id you generate for this intent (a uuid, or a short word plus a counter). Reusing it on a retry returns the SAME job instead of starting a second one."
+      },
+      candidate_id: {
+        type: "string",
+        description: "apply only. A candidate_id from the most recent offer. Ids are engine-issued and session-bound; a fabricated or expired id is refused."
+      },
+      target_summary_tokens: {
+        type: "integer",
+        description: "apply only. Desired summary length in tokens. Must lie inside the budget window offer reports for that candidate; a value outside it is refused, never silently clamped. Omitted means the engine default (also reported by offer)."
+      },
+      job_id: {
+        type: "string",
+        description: "status, commit and cancel only. The job_id apply returned."
+      }
+    },
+    output: COMPACT_OUTPUT,
+    execute: (args, exec) => engine.lcmCompact(args, exec),
+    presentCall: (args) => ({
+      card: "generic",
+      title: args.action === "offer" ? "Offer compaction candidates" : "Model-requested compaction: " + String(args.action),
+      kind: args.action === "offer" || args.action === "status" ? "read" : "write",
+      rawInput: [args.action, args.candidate_id, args.job_id].filter((part) => part !== undefined && part !== null && part !== "").join(" ")
+    })
+  });
+}
+
+/** One readable line per candidate, then the shared guidance. */
+export function renderOffer(payload) {
+  if (payload.state === "nothing_to_compact" || payload.candidates.length === 0) {
+    return {
+      state: payload.state,
+      text: "lcm_compact: nothing to compact right now. " + payload.guidance,
+      candidates: [],
+      budget_range: payload.budget_range,
+      pressure: payload.pressure
+    };
+  }
+  const lines = [
+    "lcm_compact: " + payload.candidates.length + " span(s) the engine can compact now. " +
+      "budget window " + payload.budget_range.min + "-" + payload.budget_range.max + " tokens; " +
+      "session at " + payload.pressure.total_tokens + " tokens (threshold " + payload.pressure.threshold_tokens + ", retained tail " + payload.pressure.retain_tokens + ")."
+  ];
+  for (const candidate of payload.candidates) {
+    lines.push(
+      "  candidate_id=" + candidate.candidate_id +
+      "  seqs " + candidate.span.start + "-" + candidate.span.end +
+      " (" + candidate.span.nodes + " nodes, ~" + candidate.span_tokens + " tokens, route ~" + candidate.route_tokens + ")" +
+      "  budget " + candidate.budget.min + "-" + candidate.budget.max + " (default " + candidate.budget.default + ")" +
+      "  expected reclaim ~" + candidate.estimated_reclaim +
+      "  expires " + candidate.expires_at
+    );
+  }
+  lines.push(payload.guidance);
+  return {
+    state: payload.state,
+    text: lines.join("\n"),
+    candidates: payload.candidates,
+    budget_range: payload.budget_range,
+    pressure: payload.pressure,
+    active_job: payload.active_job
+  };
+}
+
+/** One readable line for a job state, plus the fields the model may act on. */
+export function renderJob(payload) {
+  const parts = ["lcm_compact: " + payload.state];
+  if (payload.job_id !== undefined) parts.push("job_id=" + payload.job_id);
+  if (payload.span !== undefined) parts.push("seqs " + payload.span.start + "-" + payload.span.end + " (" + payload.span.nodes + " nodes)");
+  if (payload.span_tokens !== undefined) parts.push("span ~" + payload.span_tokens + " tokens");
+  if (payload.target_summary_tokens !== undefined) parts.push("budget " + payload.target_summary_tokens);
+  if (payload.summary_tokens !== undefined) parts.push("body " + payload.summary_tokens);
+  if (payload.framed_tokens !== undefined) parts.push("framed " + payload.framed_tokens);
+  if (payload.reclaimed_tokens !== undefined) parts.push("reclaimed " + payload.reclaimed_tokens);
+  if (payload.target_met !== undefined) parts.push("target_met=" + String(payload.target_met));
+  if (payload.error !== undefined) parts.push("error=" + payload.error.code + ": " + payload.error.message);
+  const text = parts.join(" · ") + "\n" + payload.guidance;
+  const out = { state: payload.state, text };
+  for (const key of ["job_id", "request_id", "candidate_id", "span", "span_tokens", "target_summary_tokens", "summary_tokens", "framed_tokens", "estimated_reclaim", "reclaimed_tokens", "target_met", "error"]) {
+    if (payload[key] !== undefined) out[key] = payload[key];
+  }
+  return out;
+}
+

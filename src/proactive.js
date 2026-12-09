@@ -1,0 +1,797 @@
+/**
+ * Model-requested compaction: the two-phase seam behind the `lcm_compact` tool.
+ *
+ * The model decides WHICH history to fold, WHEN to ask, and HOW LONG the summary
+ * should be; the engine decides everything else. That split is the whole feature,
+ * and it is why nothing here accepts a seq range: candidates are minted by the
+ * planner, and a candidate id is the only way to name one.
+ *
+ * The lifecycle, in the host's own terms:
+ *
+ *   offer   - the planner's current leaf ranges, each with an opaque id, its span
+ *             price, the budget window the ENGINE can honour, and the reclaim it
+ *             would buy. Ids are stable for the same span + content + config, so
+ *             calling offer twice cannot farm extra candidates.
+ *   apply   - re-verifies the candidate (session, expiry, content digest, still a
+ *             planned range), then starts ONE background summary call and returns
+ *             immediately. The tool never waits on a model.
+ *   status  - preparing | ready | commit_scheduled | committed | stale | failed |
+ *             timed_out | cancelled | interrupted. Ready is priced from the exact
+ *             framed bytes that would land, not from the body alone.
+ *   commit  - marks the job for commit at the next SAFE boundary. It does not
+ *             touch the surface here: a tool call is inside a tool-call/result
+ *             pair, and replacing a span that straddles it is exactly what
+ *             `validateSurfaceRegion` refuses. The engine runs the transaction at
+ *             the next `agent/pre-step` (or idle gate), then this module records
+ *             the measured result.
+ *   cancel  - aborts an uncommitted preparation. A committed checkpoint is a
+ *             durable log event; there is nothing to cancel, and this refuses.
+ *
+ * Durability: candidate and job METADATA live under `<DSH_HOME>/lcm-jobs`, never
+ * message bodies. A job that was mid-preparation when the engine reloaded cannot
+ * be resumed (its body lived in memory), so it is reported as `interrupted`
+ * rather than silently forgotten - the one production blind spot t3 measured.
+ *
+ * @module dsh-lcm/proactive
+ */
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { buildCheckpointMessage, prepareCompaction, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
+import { resolveSummaryBudget } from "./config.js";
+
+/** Candidates one offer may show. Small on purpose: the model picks one. */
+export const MAX_CANDIDATES = 3;
+/** How long an offered candidate stays usable. */
+export const CANDIDATE_TTL_MS = 10 * 60 * 1000;
+/** How long a READY body may wait for its commit before it is reported timed out. */
+export const READY_TTL_MS = 30 * 60 * 1000;
+/** Terminal jobs kept per session file (older ones are dropped on save). */
+const MAX_JOBS = 24;
+/** Candidates kept per session file. */
+const MAX_STORED_CANDIDATES = 12;
+
+/**
+ * A refusal with a stable code the model can act on.
+ *
+ * Every code here is a verdict about the REQUEST (unknown candidate, wrong
+ * session, expired, budget out of range, a job already running) and never about
+ * the session: nothing in this module mutates the surface, so a refused request
+ * leaves the log exactly as it was.
+ */
+export class ProactiveError extends Error {
+  /**
+   * @param code - stable machine code.
+   * @param message - human line, safe to show the model.
+   * @param options - optional original failure.
+   */
+  constructor(code, message, options) {
+    super(message, options);
+    this.name = "ProactiveError";
+    this.code = code;
+  }
+}
+
+/** The default store: one file per session under the harness home. */
+export function proactiveRoot(home = process.env.DSH_HOME ?? path.join(os.homedir(), ".dsh")) {
+  return path.join(home, "lcm-jobs");
+}
+
+/** A digest over the message bodies of one span, never over the whole surface. */
+function spanDigest(session, seqs) {
+  const hash = createHash("sha256");
+  for (const seq of seqs) {
+    hash.update(String(seq));
+    hash.update("\u0000");
+    const event = session.eventAt?.(seq);
+    const message = event === undefined || event === null ? null : session.deriveEventMessage(event);
+    hash.update(message === null || message === undefined ? "" : JSON.stringify(message));
+    hash.update("\u0001");
+  }
+  return hash.digest("hex").slice(0, 32);
+}
+
+/** Render one span as a short human description, with no message text. */
+function describeSpan(prepared) {
+  return "seqs " + prepared.start + "-" + prepared.end + " (" + prepared.shadowedSeqs.length + " nodes)";
+}
+
+/**
+ * The model-requested compaction ledger.
+ *
+ * One instance per engine row; all state is keyed by session id because two
+ * conversations must never see each other's candidates or jobs.
+ */
+export class ProactiveCompaction {
+  /**
+   * @param options - meter, compile hook, config, store dir, clock and logger.
+   */
+  constructor({ meter, compile, config, dir, clock = () => Date.now(), log = () => undefined }) {
+    this.meter = meter;
+    this.compile = compile;
+    this.config = config;
+    this.dir = dir ?? proactiveRoot();
+    this.clock = clock;
+    this.log = log;
+    /** sessionId -> Map<candidateId, candidate> */
+    this.candidates = new Map();
+    /** sessionId -> Map<jobId, job> */
+    this.jobs = new Map();
+    /** sessionId -> Set<jobId> awaiting the next safe commit boundary. */
+    this.scheduled = new Map();
+    this.loaded = new Set();
+    /** The priced spec used by the last offer, for revalidation. */
+    this.lastSpec = undefined;
+  }
+
+  // -- persistence ----------------------------------------------------------
+
+  /**
+   * The ledger file for one session.
+   * @param sessionId - the session.
+   * @returns an absolute path.
+   */
+  fileFor(sessionId) {
+    return path.join(this.dir, String(sessionId).replace(/[^\w.-]/gu, "_") + ".json");
+  }
+
+  /**
+   * Read one session's ledger once per process.
+   *
+   * Anything that was mid-flight is reported `interrupted`: the compiled body
+   * lived in memory, so a reload cannot resume it, and pretending otherwise
+   * would let a commit stamp a summary whose compilation nobody can prove.
+   * @param sessionId - the session to load.
+   */
+  ensureLoaded(sessionId) {
+    if (this.loaded.has(sessionId)) return;
+    this.loaded.add(sessionId);
+    let raw;
+    try {
+      raw = readFileSync(this.fileFor(sessionId), "utf8");
+    } catch {
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    const now = this.clock();
+    const candidates = new Map();
+    for (const candidate of Array.isArray(parsed?.candidates) ? parsed.candidates : []) {
+      if (typeof candidate?.id !== "string" || candidate.expiresAt <= now) continue;
+      candidates.set(candidate.id, candidate);
+    }
+    const jobs = new Map();
+    for (const job of Array.isArray(parsed?.jobs) ? parsed.jobs : []) {
+      if (typeof job?.id !== "string") continue;
+      if (job.state === "preparing" || job.state === "commit_scheduled") {
+        job.state = "interrupted";
+        job.error = { code: "INTERRUPTED", message: "the engine reloaded while this summary was being prepared; offer again" };
+        job.endedAt = now;
+      }
+      jobs.set(job.id, job);
+    }
+    this.candidates.set(sessionId, candidates);
+    this.jobs.set(sessionId, jobs);
+  }
+
+  /**
+   * Persist one session's ledger. Never throws into a request.
+   * @param sessionId - the session to write.
+   */
+  save(sessionId) {
+    const jobs = [...(this.jobs.get(sessionId)?.values() ?? [])]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, MAX_JOBS);
+    const candidates = [...(this.candidates.get(sessionId)?.values() ?? [])]
+      .filter((candidate) => candidate.expiresAt > this.clock())
+      .slice(-MAX_STORED_CANDIDATES);
+    try {
+      mkdirSync(this.dir, { recursive: true });
+      const file = this.fileFor(sessionId);
+      const tmp = file + ".tmp";
+      writeFileSync(tmp, JSON.stringify({ version: 1, sessionId, candidates, jobs }, null, 0));
+      renameSync(tmp, file);
+    } catch {
+      /* a full disk must not fail a compaction; the ledger is best effort */
+    }
+  }
+
+
+  // -- offer ----------------------------------------------------------------
+
+  /**
+   * Mint (or re-mint, idempotently) the candidate set for one session.
+   *
+   * The ranges come from the same planner the automatic sweep uses, priced the
+   * same way, so "what the model may compact" and "what the engine would compact
+   * on its own" can never disagree about a boundary.
+   * @param session - the calling session.
+   * @param spec - the priced compaction spec (retain/threshold for its route).
+   * @returns the offer payload.
+   */
+  offer(session, spec, identity = {}) {
+    this.ensureLoaded(session.id);
+    this.lastSpec = spec;
+    const measurement = this.meter.measure(session, session.requestHeader());
+    const ranges = selectCompactableRanges(
+      session,
+      measurement,
+      spec.retainTokens,
+      this.config.summaryFloorTokens,
+      this.config.leafSpanTokens,
+      this.config.condensationFanin,
+      MAX_CANDIDATES
+    );
+    const now = this.clock();
+    const store = this.candidates.get(session.id) ?? new Map();
+    this.candidates.set(session.id, store);
+    const candidates = [];
+    for (const range of ranges) {
+      let selection;
+      try {
+        selection = validateSurfaceRegion(session, range.start, range.end);
+      } catch {
+        continue;
+      }
+      const prepared = prepareCompaction({ meter: this.meter }, session, selection);
+      const digest = spanDigest(session, selection.shadowedSeqs);
+      // Idempotent: the SAME span with the SAME bytes under the SAME budget gets
+      // the SAME id, so calling offer repeatedly cannot widen the choice set or
+      // restart a paid preparation.
+      const existing = [...store.values()].find((candidate) =>
+        candidate.start === range.start &&
+        candidate.end === range.end &&
+        candidate.digest === digest &&
+        candidate.expiresAt > now
+      );
+      const budget = this.budgetFor(prepared.shadowedTokenCount);
+      const candidate = existing ?? {
+        id: randomUUID(),
+        start: range.start,
+        end: range.end,
+        seqs: [...selection.shadowedSeqs],
+        digest,
+        spanTokens: prepared.shadowedTokenCount,
+        routeTokens: prepared.shadowedRouteTokenCount,
+        budget,
+        // The retention the candidate was planned under travels WITH it: revalidation
+        // after a reload has no `lastSpec` in memory, and pricing the span against a
+        // retention of 0 would let a candidate that now sits in the fresh tail pass.
+        retainTokens: spec.retainTokens,
+        routeKey: identity.routeKey,
+        stamp: identity.stamp,
+        issuedAt: now,
+        expiresAt: now + CANDIDATE_TTL_MS
+      };
+      store.set(candidate.id, candidate);
+      candidates.push({
+        candidate_id: candidate.id,
+        span: { start: candidate.start, end: candidate.end, nodes: candidate.seqs.length },
+        span_tokens: candidate.spanTokens,
+        route_tokens: candidate.routeTokens,
+        budget: candidate.budget,
+        estimated_reclaim: Math.max(0, candidate.spanTokens - candidate.budget.default),
+        expires_at: new Date(candidate.expiresAt).toISOString()
+      });
+    }
+    this.save(session.id);
+    const active = this.activeJob(session.id);
+    return {
+      state: ranges.length === 0 ? "nothing_to_compact" : "offered",
+      candidates,
+      pressure: {
+        total_tokens: measurement.totalTokens,
+        threshold_tokens: spec.thresholdTokens,
+        retain_tokens: spec.retainTokens,
+        over_threshold: measurement.totalTokens >= spec.thresholdTokens
+      },
+      budget_range: { min: this.config.summaryFloorTokens, max: this.config.checkpointCap },
+      active_job: active === undefined ? null : { job_id: active.id, state: active.state },
+      guidance: ranges.length === 0
+        ? "Nothing is compactable right now: the compactable prefix is below the summary floor, or the retained tail already covers it."
+        : "Pick one candidate_id and call apply with a fresh request_id. apply returns immediately with a job_id; call status once on a later step, then commit. Do not poll in a loop."
+    };
+  }
+
+  /**
+   * The budget window this engine can honour for one span.
+   * @param spanTokens - the priced span.
+   * @returns `{ min, max, default }`.
+   */
+  budgetFor(spanTokens) {
+    return {
+      min: this.config.summaryFloorTokens,
+      max: this.config.checkpointCap,
+      default: resolveSummaryBudget(this.config, spanTokens)
+    };
+  }
+
+  // -- apply ----------------------------------------------------------------
+
+  /**
+   * Start one preparation. Returns BEFORE the model call finishes, by design.
+   * @param request - session, agent, request id, candidate id, optional budget, signal.
+   * @returns the preparing payload.
+   */
+  apply({ session, agent, requestId, candidateId, targetTokens, signal, routeKey, stamp }) {
+    this.ensureLoaded(session.id);
+    if (typeof requestId !== "string" || requestId.length === 0) {
+      throw new ProactiveError("REQUEST_ID_REQUIRED", "apply needs a request_id you generate once; reuse it when retrying so one intent cannot start two jobs.");
+    }
+    const jobs = this.jobs.get(session.id) ?? new Map();
+    this.jobs.set(session.id, jobs);
+    // Idempotent on the REQUEST: a retried apply returns the job it already made.
+    for (const job of jobs.values()) {
+      if (job.requestId === requestId) return this.jobPayload(job, "already_started");
+    }
+    const candidate = this.candidates.get(session.id)?.get(candidateId);
+    if (candidate === undefined) {
+      throw new ProactiveError("CANDIDATE_UNKNOWN", "That candidate_id was never issued for this session (or it has been pruned). Call offer again; ids are not guessable.");
+    }
+    if (candidate.expiresAt <= this.clock()) {
+      throw new ProactiveError("CANDIDATE_EXPIRED", "That candidate expired before it was applied. Call offer again to mint a fresh one.");
+    }
+    // One job per candidate, and one active job per session: two preparations of
+    // the same prefix would race the same surface and pay for the same summary.
+    for (const job of jobs.values()) {
+      if (job.candidateId !== candidate.id) continue;
+      if (job.state === "preparing" || job.state === "ready" || job.state === "commit_scheduled") {
+        return this.jobPayload(job, "already_started");
+      }
+    }
+    const active = this.activeJob(session.id);
+    if (active !== undefined) {
+      throw new ProactiveError("JOB_BUSY", "Another model-requested compaction is still active (job_id " + active.id + ", " + active.state + "). Finish or cancel it before starting a second one.");
+    }
+    const budget = this.validateBudget(targetTokens, candidate.budget);
+    // The route and the configuration are part of what was offered: a different
+    // summarizer or a different budget policy is a different promise about the same
+    // bytes, and the model chose against the old one.
+    if (candidate.routeKey !== undefined && routeKey !== undefined && candidate.routeKey !== routeKey) {
+      return { state: "stale", reason: "the summarization route changed since this candidate was offered", candidate_id: candidate.id, guidance: "Call offer again; the summary would now be written by a different model." };
+    }
+    if (candidate.stamp !== undefined && stamp !== undefined && candidate.stamp !== stamp) {
+      return { state: "stale", reason: "the compaction configuration changed since this candidate was offered", candidate_id: candidate.id, guidance: "Call offer again; the budget window may have moved." };
+    }
+    // Re-verify the span NOW: the surface may have moved between offer and apply.
+    const fresh = this.revalidate(session, candidate);
+    if (fresh.state !== "ok") {
+      return { state: fresh.state, reason: fresh.reason, candidate_id: candidate.id, guidance: "Call offer again and pick a current candidate." };
+    }
+    const job = {
+      id: randomUUID(),
+      requestId,
+      candidateId: candidate.id,
+      start: candidate.start,
+      end: candidate.end,
+      seqs: [...candidate.seqs],
+      digest: candidate.digest,
+      spanTokens: candidate.spanTokens,
+      routeTokens: candidate.routeTokens,
+      budget,
+      state: "preparing",
+      createdAt: this.clock(),
+      startedAt: this.clock(),
+      endedAt: null,
+      kept: null,
+      framed: null,
+      promise: null,
+      net: null,
+      targetMet: null,
+      error: null
+    };
+    jobs.set(job.id, job);
+    this.save(session.id);
+    // Fire and forget: the promise is the job's own state, never the tool's wait.
+    this.runPrepare({ session, agent, job, signal }).catch(() => undefined);
+    return this.jobPayload(job, "preparing");
+  }
+
+  /**
+   * Validate a requested summary budget against the engine's own window.
+   * @param requested - the model's `target_summary_tokens`, or undefined.
+   * @param window - this engine's `{ min, max, default }`.
+   * @returns the budget to use.
+   */
+  validateBudget(requested, window) {
+    if (requested === undefined || requested === null) return window.default;
+    if (typeof requested !== "number" || !Number.isInteger(requested) || requested <= 0) {
+      throw new ProactiveError("BUDGET_INVALID", "target_summary_tokens must be a positive integer when given.");
+    }
+    if (requested < window.min || requested > window.max) {
+      throw new ProactiveError(
+        "BUDGET_UNSUPPORTED",
+        "This engine can honour a summary between " + window.min + " and " + window.max + " tokens for this span (default " + window.default + "); " + requested + " is outside that window and was refused rather than silently clamped."
+      );
+    }
+    return requested;
+  }
+
+  /**
+   * Check a candidate against the session as it is NOW.
+   * @param session - the live session.
+   * @param candidate - the issued candidate.
+   * @returns `{ state: "ok" }` or `{ state: "stale", reason }`.
+   */
+  revalidate(session, candidate) {
+    let selection;
+    try {
+      selection = validateSurfaceRegion(session, candidate.start, candidate.end);
+    } catch (error) {
+      return { state: "stale", reason: "the span is no longer a legal region: " + (error instanceof Error ? error.message : String(error)) };
+    }
+    if (
+      selection.shadowedSeqs.length !== candidate.seqs.length ||
+      selection.shadowedSeqs.some((seq, index) => seq !== candidate.seqs[index])
+    ) {
+      return { state: "stale", reason: "the surface nodes under this span changed" };
+    }
+    if (spanDigest(session, selection.shadowedSeqs) !== candidate.digest) {
+      return { state: "stale", reason: "the content of this span changed" };
+    }
+    // A tail append must NOT invalidate an offer: the span is what is priced, not
+    // the whole session. What must still hold is that the span is one the planner
+    // is still willing to compact - inside the current compactable window and not
+    // reaching into the retained tail.
+    const measurement = this.meter.measure(session, session.requestHeader());
+    const retain = typeof candidate.retainTokens === "number" ? candidate.retainTokens : this.lastSpec?.retainTokens ?? 0;
+    const planned = selectCompactableRanges(
+      session,
+      measurement,
+      retain,
+      this.config.summaryFloorTokens,
+      this.config.leafSpanTokens,
+      this.config.condensationFanin,
+      MAX_CANDIDATES
+    );
+    if (!planned.some((range) => range.start === candidate.start && range.end === candidate.end)) {
+      return { state: "stale", reason: "the span is no longer one the planner would compact (retention or configuration moved over it)" };
+    }
+    return { state: "ok" };
+  }
+
+
+  // -- preparation ---------------------------------------------------------
+
+  /**
+   * Run one summarization, then price the exact framed bytes.
+   * @param run - session, agent, job and the caller's signal.
+   */
+  async runPrepare({ session, agent, job, signal }) {
+    const controller = new AbortController();
+    const relay = () => controller.abort(signal?.reason);
+    if (signal?.aborted === true) relay();
+    else signal?.addEventListener?.("abort", relay, { once: true });
+    job.controller = controller;
+    try {
+      const prepared = prepareCompaction({ meter: this.meter }, session, validateSurfaceRegion(session, job.start, job.end));
+      const compiled = await this.compile(prepared, agent, controller.signal, { targetTokens: job.budget, trigger: "model-requested" });
+      // Price the REPLACEMENT that would land, not the body: framing adds the
+      // preamble, the recall guide, the header and the retention footer, and the
+      // commit's shrink gate compares the framed message.
+      const framed = this.framedPrice(prepared, compiled);
+      if (framed === null) {
+        this.finish(job, "failed", { error: { code: "FRAMED_PRICE_UNAVAILABLE", message: "the replacement could not be priced; offer again" } });
+        return;
+      }
+      if (framed >= prepared.shadowedRouteTokenCount) {
+        this.finish(job, "failed", {
+          kept: compiled.stats?.tokens ?? null,
+          framed,
+          error: { code: "SHRINK_FAILED", message: "the framed checkpoint (" + framed + " tokens) would not be smaller than the span it replaces (" + prepared.shadowedRouteTokenCount + ")" }
+        });
+        return;
+      }
+      job.prepared = prepared;
+      job.compiled = compiled;
+      job.kept = compiled.stats?.tokens ?? null;
+      job.framed = framed;
+      job.promise = Math.max(0, prepared.shadowedTokenCount - framed);
+      job.state = "ready";
+      job.readyAt = this.clock();
+      this.save(session.id);
+      this.log(session, "compaction/proactive", "info", "model-requested summary ready: " + describeSpan(prepared) + ", framed " + framed + "/" + prepared.shadowedTokenCount + " tokens", {
+        mode: "proactive", phase: "ready", start: job.start, end: job.end, framed, span: prepared.shadowedTokenCount
+      });
+    } catch (error) {
+      const aborted = controller.signal.aborted === true || error?.name === "AbortError" || error?.code === "ABORT_ERR";
+      this.finish(job, aborted ? "cancelled" : "failed", {
+        error: aborted
+          ? { code: "CANCELLED", message: "the preparation was cancelled" }
+          : { code: typeof error?.code === "string" ? error.code : "PREPARE_FAILED", message: error instanceof Error ? error.message : String(error) }
+      });
+    } finally {
+      signal?.removeEventListener?.("abort", relay);
+      job.controller = undefined;
+    }
+  }
+
+  /**
+   * The framed token price of one replacement, or null when it cannot be priced.
+   * @param prepared - priced span.
+   * @param compiled - raw compile output.
+   * @returns the framed token count.
+   */
+  framedPrice(prepared, compiled) {
+    try {
+      return buildCheckpointMessage({ meter: this.meter }, prepared, compiled, "proactive-price", undefined, undefined).framedTokenCount;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Move a job to a state and persist it.
+   * @param job - the job.
+   * @param state - the new state.
+   * @param extra - fields to record alongside.
+   */
+  finish(job, state, extra = {}) {
+    job.state = state;
+    job.endedAt = this.clock();
+    Object.assign(job, extra);
+    const sessionId = this.sessionOf(job);
+    if (sessionId !== undefined) this.save(sessionId);
+  }
+
+  /**
+   * The session a job belongs to, from the map that holds it.
+   * @param job - the job.
+   * @returns the session id, or undefined.
+   */
+  sessionOf(job) {
+    for (const [sessionId, jobs] of this.jobs) if (jobs.has(job.id)) return sessionId;
+    return undefined;
+  }
+
+  // -- status / commit / cancel --------------------------------------------
+
+  /**
+   * Read one job's state, applying the ready-window timeout.
+   * @param session - the calling session (jobs are session-scoped).
+   * @param jobId - the id apply returned.
+   * @returns the job payload.
+   */
+  status(session, jobId) {
+    this.ensureLoaded(session.id);
+    const job = this.jobs.get(session.id)?.get(jobId);
+    if (job === undefined) throw new ProactiveError("JOB_UNKNOWN", "No such job_id in this session. Offer and apply first.");
+    if (job.state === "ready" && job.endedAt === null && this.clock() - (job.readyAt ?? job.createdAt) > READY_TTL_MS) {
+      job.state = "timed_out";
+      job.error = { code: "READY_WINDOW_EXPIRED", message: "the prepared summary expired before commit; nothing was written" };
+      job.endedAt = this.clock();
+      this.save(session.id);
+    }
+    return this.jobPayload(job, job.state);
+  }
+
+  /**
+   * Ask for the commit to run at the next safe boundary.
+   *
+   * The surface is NOT touched here on purpose. `lcm_compact` is called inside a
+   * tool-call/result pair, and replacing a span that straddles the pair is exactly
+   * what `validateSurfaceRegion` refuses; the engine therefore applies the body at
+   * `agent/pre-step` (or the idle gate), where the pair is closed.
+   * @param session - the calling session.
+   * @param jobId - a READY job.
+   * @returns the job payload.
+   */
+  commit(session, jobId) {
+    this.ensureLoaded(session.id);
+    const job = this.jobs.get(session.id)?.get(jobId);
+    if (job === undefined) throw new ProactiveError("JOB_UNKNOWN", "No such job_id in this session. Offer and apply first.");
+    if (job.state === "committed" || job.state === "stale" || job.state === "failed" || job.state === "cancelled" || job.state === "timed_out" || job.state === "interrupted") {
+      return this.jobPayload(job, job.state);
+    }
+    if (job.state === "commit_scheduled") return this.jobPayload(job, "commit_scheduled");
+    if (job.state !== "ready") {
+      throw new ProactiveError("JOB_NOT_READY", "This job is " + job.state + "; call status again on a later step. Nothing has been written.");
+    }
+    if (this.clock() - (job.readyAt ?? job.createdAt) > READY_TTL_MS) {
+      job.state = "timed_out";
+      job.endedAt = this.clock();
+      this.save(session.id);
+      return this.jobPayload(job, "timed_out");
+    }
+    job.state = "commit_scheduled";
+    job.commitRequestedAt = this.clock();
+    const scheduled = this.scheduled.get(session.id) ?? new Set();
+    scheduled.add(job.id);
+    this.scheduled.set(session.id, scheduled);
+    this.save(session.id);
+    return this.jobPayload(job, "commit_scheduled");
+  }
+
+  /**
+   * Abort one uncommitted preparation.
+   * @param session - the calling session.
+   * @param jobId - the job to cancel.
+   * @returns the job payload.
+   */
+  cancel(session, jobId) {
+    this.ensureLoaded(session.id);
+    const job = this.jobs.get(session.id)?.get(jobId);
+    if (job === undefined) throw new ProactiveError("JOB_UNKNOWN", "No such job_id in this session. Offer and apply first.");
+    if (job.state === "committed") {
+      throw new ProactiveError("JOB_COMMITTED", "This checkpoint is already durable; cancellation cannot undo a committed compaction. Use lcm_expand to read the original span.");
+    }
+    if (job.state === "cancelled" || job.state === "failed" || job.state === "stale" || job.state === "timed_out" || job.state === "interrupted") {
+      return this.jobPayload(job, job.state);
+    }
+    job.controller?.abort(new Error("cancelled by the model"));
+    job.state = "cancelled";
+    job.endedAt = this.clock();
+    job.error = { code: "CANCELLED", message: "the preparation was cancelled before commit" };
+    this.scheduled.get(session.id)?.delete(job.id);
+    this.save(session.id);
+    return this.jobPayload(job, "cancelled");
+  }
+
+  // -- the safe boundary ---------------------------------------------------
+
+  /**
+   * Whether this session has a job waiting for a commit boundary.
+   * @param sessionId - the session.
+   * @returns true when one is scheduled.
+   */
+  hasScheduled(sessionId) {
+    return (this.scheduled.get(sessionId)?.size ?? 0) > 0;
+  }
+
+  /**
+   * Whether a preparation is running or a body is waiting.
+   * @param sessionId - the session.
+   * @returns true when the session must not be compacted automatically.
+   */
+  hasActive(sessionId) {
+    return this.activeJob(sessionId) !== undefined;
+  }
+
+  /**
+   * The one job a session may have in flight, if any.
+   * @param sessionId - the session.
+   * @returns the active job, or undefined.
+   */
+  activeJob(sessionId) {
+    for (const job of this.jobs.get(sessionId)?.values() ?? []) {
+      if (job.state === "preparing" || job.state === "ready" || job.state === "commit_scheduled") return job;
+    }
+    return undefined;
+  }
+
+  /**
+   * Take the oldest scheduled job and hand its body to the caller.
+   *
+   * The caller performs the transaction; this method only pops the request, so a
+   * commit that throws can be classified by the same code path as any other
+   * compaction failure.
+   * @param sessionId - the session at a safe boundary.
+   * @returns the job, or undefined when nothing is scheduled.
+   */
+  takeCommitRequest(sessionId) {
+    const scheduled = this.scheduled.get(sessionId);
+    if (scheduled === undefined || scheduled.size === 0) return undefined;
+    for (const jobId of [...scheduled]) {
+      const job = this.jobs.get(sessionId)?.get(jobId);
+      scheduled.delete(jobId);
+      if (job === undefined) continue;
+      if (job.state !== "commit_scheduled") continue;
+      return job;
+    }
+    return undefined;
+  }
+
+  /**
+   * Record what the commit actually did.
+   *
+   * `net` is the measured surface drop, never the estimate: a commit that folded
+   * less than promised must say so. `targetMet` compares the framed size with the
+   * budget the model asked for, which is the one thing the model chose.
+   * @param sessionId - the session.
+   * @param jobId - the committed job.
+   * @param outcome - `{ net, framed, error }`.
+   * @returns the settled job.
+   */
+  settleCommit(sessionId, jobId, outcome = {}) {
+    const job = this.jobs.get(sessionId)?.get(jobId);
+    if (job === undefined) return undefined;
+    if (outcome.error !== undefined && outcome.error !== null) {
+      const code = typeof outcome.error?.code === "string" ? outcome.error.code : "COMMIT_FAILED";
+      const message = String(outcome.error?.message ?? "");
+      // A span that moved is a STALE verdict, not a failure of the engine: no
+      // transaction was opened and nothing was written. The region layer reports it
+      // three ways - a `changed` code, a `SurfaceChangedError`, or a plain
+      // "start seq N not found in surface" when the span was already folded - and all
+      // three mean the same thing to the model: offer again.
+      const stale = code === "changed" ||
+        outcome.error?.name === "SurfaceChangedError" ||
+        outcome.error?.cause?.name === "SurfaceChangedError" ||
+        /not found in surface|no longer on the surface|surface changed|selected span/iu.test(message);
+      job.state = stale ? "stale" : "failed";
+      job.error = { code, message: outcome.error instanceof Error ? outcome.error.message : String(outcome.error) };
+    } else {
+      job.state = "committed";
+      job.net = Math.max(0, Math.trunc(outcome.net ?? 0));
+      job.framed = outcome.framed ?? job.framed;
+      // The model chose a SUMMARY length, so that is what `targetMet` compares: the
+      // body it asked for against the body that was written. The framed price includes
+      // the engine's own preamble, recall guide, header and retention footer, which no
+      // model can control; judging the model by that number would report a miss for
+      // every summary that hit its target.
+      job.targetMet = job.kept !== null && job.kept !== undefined && job.budget !== null && job.kept <= job.budget && job.net > 0;
+    }
+    job.endedAt = this.clock();
+    this.scheduled.get(sessionId)?.delete(jobId);
+    this.save(sessionId);
+    return job;
+  }
+
+  /**
+   * Mark every in-flight job as interrupted; the engine is unloading.
+   * @param reason - why the jobs cannot continue.
+   */
+  interruptAll(reason) {
+    for (const [sessionId, jobs] of this.jobs) {
+      let dirty = false;
+      for (const job of jobs.values()) {
+        if (job.state !== "preparing" && job.state !== "commit_scheduled") continue;
+        job.controller?.abort(new Error(reason));
+        job.state = "interrupted";
+        job.error = { code: "INTERRUPTED", message: reason };
+        job.endedAt = this.clock();
+        dirty = true;
+      }
+      this.scheduled.get(sessionId)?.clear();
+      if (dirty) this.save(sessionId);
+    }
+  }
+
+  /**
+   * The tool-facing view of one job.
+   * @param job - the job.
+   * @param state - the state to report.
+   * @returns a plain payload for the tool output schema.
+   */
+  jobPayload(job, state) {
+    const base = {
+      state,
+      job_id: job.id,
+      request_id: job.requestId,
+      candidate_id: job.candidateId,
+      span: { start: job.start, end: job.end, nodes: job.seqs.length },
+      span_tokens: job.spanTokens,
+      target_summary_tokens: job.budget,
+      guidance: STATE_GUIDANCE[state] ?? "Nothing to do for this state."
+    };
+    if (job.kept !== null && job.kept !== undefined) base.summary_tokens = job.kept;
+    if (job.framed !== null && job.framed !== undefined) base.framed_tokens = job.framed;
+    if (typeof job.promise === "number") base.estimated_reclaim = job.promise;
+    if (job.net !== null && job.net !== undefined) base.reclaimed_tokens = job.net;
+    if (job.targetMet !== null && job.targetMet !== undefined) base.target_met = job.targetMet;
+    if (job.error !== null && job.error !== undefined) base.error = job.error;
+    return base;
+  }
+}
+
+/** One line of next-step advice per state, so the model never has to guess. */
+const STATE_GUIDANCE = {
+  offered: "Pick a candidate_id and call apply.",
+  preparing: "The summary is being written in the background. Do NOT poll in a loop: continue your work, and call status once on a later step (or after the turn ends).",
+  ready: "Call commit. It runs before your next step, so a single commit is enough; call status after that to read the measured result.",
+  commit_scheduled: "The commit is queued for the next safe boundary (before your next step, or when the session goes idle). Do not call commit again.",
+  committed: "The span is now a checkpoint on the surface. Its anchors carry (seq N) pointers, and lcm_expand restores the originals.",
+  stale: "The span changed before it could be committed; nothing was written. Offer again for a current span.",
+  failed: "The preparation or commit failed and nothing was written. Read error.code; offer again if it is worth retrying.",
+  timed_out: "The prepared body expired before commit; nothing was written. Offer again if you still want to compact.",
+  cancelled: "The preparation was cancelled and nothing was written.",
+  interrupted: "The engine reloaded while this job was in flight; the prepared body is gone. Offer again.",
+  already_started: "This request already has a job; use status on it instead of applying again.",
+  nothing_to_compact: "There is no compactable history right now."
+};
+
