@@ -1625,6 +1625,89 @@ export class LcmCompactionEngine extends CompactionEngine {
 
 
 
+
+  /**
+   * The bodies a stopped batch produced but never committed.
+   *
+   * A batch stops for three reasons — a leaf failed, the clock ran out, the target was
+   * met — and in all three the IN-FLIGHT summaries still finish. Their spans are
+   * untouched (a commit is what changes the surface), so the bodies are valid for the
+   * next pass and for a reload. Dropping them is what made a failed batch cost twice.
+   *
+   * A body whose span changed while it was being written is dropped: the store
+   * verifies its key on adoption, and a wrong summary of the right seqs is worse than
+   * paying again.
+   * @param agent - the agent whose session owns the spans.
+   * @param plan - the planned ranges of the stopped batch.
+   * @param arrived - index → settled outcome, recorded as each body landed.
+   * @param committedIndexes - indexes whose body was committed.
+   * @param measurement - the surface price the batch started from.
+   * @returns the salvage records that were actually stored.
+   */
+  _collectSalvage(agent, plan, arrived, committedIndexes, measurement) {
+    const store = this.preparedBodies;
+    if (store === undefined) return [];
+    const session = agent.session;
+    const target = resolveSummarizationTarget(this.config, agent);
+    const routeKey = target === undefined ? undefined : target.provider + "/" + target.model;
+    const stamp = this.backgroundStamp();
+    const salvaged = [];
+    for (let index = 0; index < plan.length; index += 1) {
+      if (committedIndexes.has(index)) continue;
+      const outcome = arrived.get(index);
+      if (outcome?.ok !== true || outcome.ahead?.compiled === undefined) continue;
+      const range = plan[index];
+      const ahead = outcome.ahead;
+      let spanTokens = 0;
+      for (const node of measurement.nodes ?? []) {
+        if (node.seq >= range.start && node.seq <= range.end) spanTokens += node.tokens ?? node.heuristicTokens ?? 0;
+      }
+      const key = preparedLeafKey({ shadowedSeqs: ahead.shadowedSeqs ?? [range.start], session }, target ?? { provider: "", model: "" });
+      const record = { key, start: range.start, end: range.end, shadowedTokens: spanTokens, compiled: ahead.compiled, routeKey, stamp, shadowedSeqs: ahead.shadowedSeqs };
+      if (store.save(session.id, record) === false) continue;
+      salvaged.push(record);
+    }
+    if (salvaged.length > 0) {
+      engineDebug(this.config, `batch salvage: kept ${salvaged.length} prepared body(ies) for the next pass`);
+      this.logCompaction(session, "compaction/background", "info", `batch salvage: ${salvaged.length} prepared body(ies) kept`, {
+        mode: "sweep", phase: "salvage", salvaged: salvaged.length, spans: salvaged.map((entry) => entry.start + "-" + entry.end)
+      });
+    }
+    return salvaged;
+  }
+
+  /**
+   * Serve a salvaged body for a span the planner picked again.
+   *
+   * Verified like every other stored body: the key covers the span's CURRENT message
+   * bodies, so a span that moved is a miss. Taking removes it — the caller commits it
+   * in this pass, and a second take would hand the same summary to a different span.
+   * @param agent - the agent whose session owns the span.
+   * @param range - the planned range.
+   * @returns the compiled body, or undefined.
+   */
+  takeSalvaged(agent, range) {
+    const store = this.preparedBodies;
+    if (store === undefined || range === undefined) return undefined;
+    const session = agent?.session;
+    if (session === undefined) return undefined;
+    let selection;
+    try {
+      selection = validateSurfaceRegion(session, range.start, range.end);
+    } catch {
+      return undefined;
+    }
+    const target = resolveSummarizationTarget(this.config, agent);
+    const key = preparedLeafKey({ shadowedSeqs: selection.shadowedSeqs, session }, target ?? { provider: "", model: "" });
+    const entry = store.load(session.id).get(key);
+    if (entry === undefined) return undefined;
+    if (entry.routeKey !== undefined && target !== undefined && entry.routeKey !== target.provider + "/" + target.model) return undefined;
+    if (entry.stamp !== undefined && entry.stamp !== this.backgroundStamp()) return undefined;
+    store.forget(session.id, key);
+    engineDebug(this.config, `salvaged body reused for seqs ${range.start}-${range.end}`);
+    return entry.compiled;
+  }
+
   /**
    * Adopt prepared bodies a previous process already paid for.
    *
@@ -2917,8 +3000,14 @@ export class LcmCompactionEngine extends CompactionEngine {
     const preparedRangeKey = (range) => range.start + ":" + range.end;
     const takePrepared = (range) => {
       const compiled = this._takeBackgroundBody(agent, range);
-      if (compiled !== undefined) preparedLeases.add(preparedRangeKey(range));
-      return compiled;
+      if (compiled !== undefined) {
+        preparedLeases.add(preparedRangeKey(range));
+        return compiled;
+      }
+      // A body an EARLIER stopped batch already paid for. It is verified against the
+      // span as it is now and removed on take, exactly like a background body — the
+      // only difference is which pass paid for it.
+      return this.takeSalvaged(agent, range);
     };
     const consumePrepared = (range) => {
       if (!preparedLeases.delete(preparedRangeKey(range))) return;
@@ -3431,9 +3520,19 @@ export class LcmCompactionEngine extends CompactionEngine {
     // rejection.
     const width = Math.max(1, Math.min(limits.concurrency ?? plan.length, plan.length));
     const pending = new Array(plan.length);
+    // A body is recorded the moment it ARRIVES, not when the loop gets round to it.
+    // The abort in the finally block cannot un-arrive a summary the model already
+    // wrote; without this ledger those bodies looked like work that never happened,
+    // and the next pass paid for the same spans again.
+    const arrived = new Map();
+    // Set when the batch decides to stop. It stops STARTING new calls; the ones already
+    // in flight are left to finish, because their bodies are salvageable and cancelling
+    // them would throw away exactly what this ledger exists to keep.
+    let stopping = false;
     const queue = [];
     for (let index = 0; index < plan.length; index += 1) queue.push(index);
     const startNext = () => {
+      if (stopping) return;
       const index = queue.shift();
       if (index === undefined) return;
       const range = plan[index];
@@ -3447,6 +3546,7 @@ export class LcmCompactionEngine extends CompactionEngine {
           .then((ahead) => ({ ok: true, ahead }), (error) => ({ ok: false, error }));
       // Refill the slot AFTER this one settles; a rejection is already an outcome.
       pending[index] = task.then((value) => {
+        if (value?.ok === true) arrived.set(index, value);
         startNext();
         return value;
       });
@@ -3456,6 +3556,11 @@ export class LcmCompactionEngine extends CompactionEngine {
     let result = null;
     let stopReason = "";
     let measurement = this.ctx.tokenMeter.measure(agent.session);
+    // Indexes that produced a body AND were committed. Everything else that SUCCEEDED
+    // is salvage: the model already wrote it, so aborting the rest of the window must
+    // not throw those bodies away (that is a paid call discarded and then paid again
+    // on the next pass).
+    const committedIndexes = new Set();
     try {
       for (let index = 0; index < pending.length; index += 1) {
         // Cancellation is NOT a stop reason: an aborted turn must surface its own
@@ -3498,6 +3603,7 @@ export class LcmCompactionEngine extends CompactionEngine {
           : { ...limits.commitOptions, progress: limits.progress(committed + 1) };
         result = await this.compactRegion(planned.start, planned.end, agent, signal, outcome.ahead.compiled, commitOptions);
         limits.consumePrepared?.(planned);
+        committedIndexes.add(index);
         committed += 1;
         this.stallBySession.delete(agent.session.id);
         measurement = this.ctx.tokenMeter.measure(agent.session);
@@ -3507,13 +3613,18 @@ export class LcmCompactionEngine extends CompactionEngine {
         }
       }
     } finally {
-      // Whatever was not consumed is dead work: stop paying for it, and never leave
-      // a pending request unobserved.
-      controller.abort();
+      // No new calls start once the batch has stopped; the ones already in flight are
+      // awaited rather than killed. A summary the model has begun writing is a paid call
+      // for a span that is still on the surface, so letting it land and then SALVAGING it
+      // is strictly better than aborting it and buying it again next pass. The abort now
+      // means one thing only: the caller cancelled, and then nothing is kept.
+      stopping = true;
+      if (signal?.aborted === true) controller.abort(signal.reason);
       if (signal !== undefined && typeof signal.removeEventListener === "function") signal.removeEventListener("abort", relayAbort);
       await Promise.allSettled(pending);
     }
-    return { committed, result, stopReason, measurement };
+    const salvaged = this._collectSalvage(agent, plan, arrived, committedIndexes, measurement);
+    return { committed, result, stopReason, measurement, salvaged };
   }
   /**
    * Force one useful idle-session compaction below the pressure threshold, and
@@ -3880,6 +3991,17 @@ export class LcmCompactionEngine extends CompactionEngine {
               // (`planWidth` already clamps to `leafConcurrency`) but would silently
               // become unbounded the moment the two drifted apart.
               concurrency: this.leafConcurrency(),
+              // Reuse what earlier passes already paid for. Without these two the
+              // manual path re-summarised spans whose bodies were sitting in the store:
+              // a background body, or one salvaged from a stopped batch.
+              takePrepared: (range) => {
+                const background = this._takeBackgroundBody(agent, range);
+                if (background !== undefined) return background;
+                return this.takeSalvaged(agent, range);
+              },
+              consumePrepared: (range) => {
+                this._consumeBackgroundBody(agent.session, range);
+              },
               // Manual has no target to reclaim: the operator asked for the backlog,
               // so the admitted batch finishes its plan, never a reclaim floor.
               floorTokens: 0,
