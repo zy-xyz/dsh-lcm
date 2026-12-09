@@ -163,6 +163,23 @@ stallCooldownMs: 60000
 # 纯本地计算、零网络、零额外 token，所以默认 true；设 false 输出与不开启时逐字节相同。
 anchorPointers: true
 
+# 阈值前模型提醒（t38）。默认 true（已批准开启）。
+# 压强进入 [threshold*(1-band), threshold) 时，向模型追加一条**持久的** user 消息：
+# 引擎状态提示（自动、非用户发言），说明当前水位、压缩将如何发生（auto=false 时明说不会自动跑），
+# 并建议在有余量的步骤里少留尾巴或用 lcm_compact 提前折叠。
+# 频控由三件事保证：band 迟滞（回落到 armFloor-threshold*band*0.2 以下才算一次接近结束，
+# 889/901/899 这类贴着 armFloor 的振荡不会反复触发）；一段接近只发一条（armed 期间永不重发，
+# 挂多久都不发）；60 秒跨段墙钟下限（即使是真回落后的新接近，也要距上一条 >=60s）。
+# 消息带 source 标记（form: pressure-notice），压缩时不会进入 checkpoint 正文，不会被当成用户说过的话。
+# 显式设 false 完全禁用。
+pressureNotice: true
+
+# 提醒的接近带宽度（threshold 的比例）。默认 0.1：armFloor = threshold*0.9。
+# 解析值直接生效——0.01 就真的在 99% 水位才提醒。取值必须落在 (0,1) 开区间。
+# 迟滞回落边界有下限：极宽 band（如 0.9+）的回落线不会低于 armFloor 的一半，
+# 保证任何允许的 band 都存在可达的回落区——不会armed 一次后永远沉默。
+pressureNoticeBand: 0.1
+
 # 模型返回「一个 text block 都没有」（只有 reasoning 或干脆空）时，同 prompt 同路由再试几次。
 # 这是采样事故而不是确定性失败：吃到推理的后端会把预算全花在 reasoning 上，重试一次通常就有正文。
 # 只在空文本时重试；已产出正文但被 provider 默认上限截断的确定性截断仍然立即失败，不重试。

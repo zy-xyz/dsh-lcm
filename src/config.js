@@ -262,6 +262,30 @@ const DEFAULT_FULL_SWEEP_SOFT_SECONDS = 0;
  * threshold crossing or by `_continueOnIdle`.
  */
 const DEFAULT_FULL_SWEEP_TARGET_SHARE = 0.08;
+
+/**
+ * Threshold-approach engine advisory defaults.
+ *
+ * The advisory arms inside a fixed band below thresholdTokens instead of at
+ * some absolute level so it scales with the route it prices: 0.1 of a 750 000
+ * threshold is 75 000 tokens of warning, roughly three leaves of headroom
+ * measured on this engine. ON by default: the feature was approved, and a
+ * shipped-but-off reminder would never be seen. Cost is bounded by design -
+ * one durable advisory per approach, at most one more after the cross-approach
+ * wall-clock floor, ~100 tokens each - and an operator who does not want it
+ * sets pressureNotice: false explicitly.
+ */
+const DEFAULT_PRESSURE_NOTICE = true;
+/**
+ * Band width as a fraction of thresholdTokens. The notice arms when the level
+ * first reaches threshold x (1-band); it disarms only below
+ * armFloor - threshold x band x 0.2 (hysteresis, see ./pressure-notice.js), and
+ * a 60 s wall-clock floor bounds every fire across re-arms. The RESOLVED value
+ * is what the state machine uses: 0.01 really arms at 99% of the threshold. The
+ * release boundary carries a floor at half the arm floor, so even a band close
+ * to 1 keeps a reachable hysteresis gap (t43).
+ */
+const DEFAULT_PRESSURE_NOTICE_BAND = 0.1;
 /**
  * Slice of the hard ceiling reserved for the commit and the re-measure.
  *
@@ -426,6 +450,8 @@ const LCM_KEYS = [
   "idleCompactSeconds",
   "nightlySweep",
   "nightlyHour",
+  "pressureNotice",
+  "pressureNoticeBand",
   "nightlyMaxSessions",
   "nightlyMaxAgeDays",
   "anchorPointers",
@@ -489,6 +515,15 @@ export class TargetPressureConfigError extends Error {
 export function resolveConfig(config = {}) {
   validateKeys(config, CONFIG_KEYS, "LcmCompactionConfig");
   validatePolicy(config, "LcmCompactionConfig");
+  if (config.pressureNotice !== undefined && typeof config.pressureNotice !== "boolean") {
+    throw new Error("LcmCompactionConfig: pressureNotice must be a boolean");
+  }
+  if (config.pressureNoticeBand !== undefined) {
+    const band = config.pressureNoticeBand;
+    if (typeof band !== "number" || !Number.isFinite(band) || band <= 0 || band >= 1) {
+      throw new Error("LcmCompactionConfig: pressureNoticeBand must be a number in (0, 1)");
+    }
+  }
   if (config.auto !== undefined && typeof config.auto !== "boolean") {
     throw new Error("LcmCompactionConfig: auto must be a boolean");
   }
@@ -555,6 +590,8 @@ export function resolveConfig(config = {}) {
     idleCompactSeconds: config.idleCompactSeconds ?? DEFAULT_IDLE_COMPACT_SECONDS,
     nightlySweep: config.nightlySweep ?? DEFAULT_NIGHTLY_SWEEP,
     nightlyHour: config.nightlyHour ?? DEFAULT_NIGHTLY_HOUR,
+    pressureNotice: config.pressureNotice ?? DEFAULT_PRESSURE_NOTICE,
+    pressureNoticeBand: config.pressureNoticeBand ?? DEFAULT_PRESSURE_NOTICE_BAND,
     nightlyMaxSessions: config.nightlyMaxSessions ?? DEFAULT_NIGHTLY_MAX_SESSIONS,
     nightlyMaxAgeDays: config.nightlyMaxAgeDays ?? DEFAULT_NIGHTLY_MAX_AGE_DAYS,
     anchorPointers: config.anchorPointers ?? DEFAULT_ANCHOR_POINTERS,

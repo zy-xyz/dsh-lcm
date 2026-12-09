@@ -15,7 +15,7 @@
  */
 import z from "@deepseek-ai/schemastery";
 import { CompactionEngine, ManualCompactionError } from "@deepseek-ai/dsh-compaction";
-import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, LlmError } from "@deepseek-ai/dsh-llm";
+import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, LlmError, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { assertNever } from "@deepseek-ai/dsh-util-values";
 import { COMPILER_REV, estimateEntryTokens, isCheckpointSource, renderEventBody } from "./compiler.js";
 import { resolveEventAt, sessionEvents } from "./events.js";
@@ -36,7 +36,8 @@ import { assertNoActiveCompaction, compactSurfaceRegion, compileRegionLeaf, prep
 import { ProactiveCompaction, ProactiveError, proactiveRoot } from "./proactive.js";
 import { EmphasisError } from "./emphasis.js";
 import { defineCompactTool, renderJob, renderOffer } from "./proactive-tool.js";
-import { SUMMARY_SKELETON, summarizeLeaf } from "./summarize.js";
+import { consume as consumeNotice, newNoticeState, noticeText, shouldNotice } from "./pressure-notice.js";
+import { SUMMARY_SKELETON, isEngineNoticeMessage, summarizeLeaf } from "./summarize.js";
 import { HOT_KEYS, hotKeysFor, overlayFor, registerLiveConsumer } from "./live.js";
 import { sessionFiles } from "./insight.js";
 import { nightlyDelayMs, nightlyOptions, selectIdleSessions } from "./nightly.js";
@@ -385,6 +386,14 @@ function deterministicCheckpoint(prepared, budgetTokens) {
       dropped.push(seq);
       continue;
     }
+    // Engine notices are non-facts (t38): the deterministic rung must not quote
+    // one as a verbatim anchor any more than the model path may summarize it
+    // into a checkpoint body. Counted as dropped, with the omission note intact.
+    const derivedForFilter = prepared.session.deriveEventMessage(event);
+    if (isEngineNoticeMessage(derivedForFilter)) {
+      dropped.push(seq);
+      continue;
+    }
     const rendered = renderEventBody(prepared.session, event);
     let nodeCost = 0;
     let wrote = false;
@@ -598,6 +607,9 @@ export class LcmCompactionEngine extends CompactionEngine {
     idleCompactSeconds: compactionRetriesSchema,
     nightlySweep: z.boolean(),
     nightlyHour: z.number().step(1).min(0).max(23),
+    // ── threshold-approach model reminder ──
+    pressureNotice: z.boolean(),
+    pressureNoticeBand: z.number(),
     nightlyMaxSessions: fullSweepMaxPassesSchema,
     nightlyMaxAgeDays: fullSweepMaxPassesSchema,
     summarizationProvider: summarizationProviderSchema,
@@ -727,6 +739,8 @@ export class LcmCompactionEngine extends CompactionEngine {
     // Per-session stall hold: { tokens, until }. See compactPressure for why a hold
     // exists at all rather than re-deciding every step.
     this.stallBySession = new Map();
+    /** Threshold-approach reminder state: key = session + route, value = fired-at ms. */
+    this.pressureNotices = newNoticeState();
     /** session id → the `turn/end` instant whose idle gap was already swept. */
     this.idleSweptAt = new Map();
     /** Armed nightly timer; always scheduled so the panel toggle needs no restart. */
@@ -971,7 +985,52 @@ export class LcmCompactionEngine extends CompactionEngine {
         // like "compaction fired and failed" until this line existed.
         engineDebug(this.config, `step compaction failed [${failure.layer}/${failure.code}]: ${message}`);
       }
-      return next();
+      // ── threshold-approach engine notice ────────────────────────────────
+      // The sweep is already priced above; this is the model-visible heads-up.
+      // t38/t33: the notice is DURABLE (host architecture has no request-only
+      // plugin seam and "model-visible means logged"), so it is made safe
+      // instead of pretended-ephemeral: a labelled engine source, prose that
+      // repeats the label, TRUE scheduling copy chosen from real state, and a
+      // region-side non-fact handling that keeps it out of checkpoint bodies.
+      // Frequency: resolved pressureNoticeBand + arm/release hysteresis + a
+      // wall-clock floor that survives re-arms (pressure-notice.js).
+      if (this.config.pressureNotice !== true || signal.aborted) return next();
+      const decision = await next();
+      if (decision.kind === "reject" || decision.messages.length === 0) return decision;
+      try {
+        const header = agent.session.requestHeader();
+        const target = header?.config;
+        if (target === undefined || target.provider.length === 0 || target.model.length === 0) return decision;
+        const policy = resolveTargetPolicy(this.config, target);
+        const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal);
+        if (info.context === undefined) return decision;
+        const spec = resolveCompactSpec(policy, info.context.contextWindow, reservedCompletionTokens(header, info.defaultMaxTokens));
+        const measured = this.ctx.tokenMeter.measure(agent.session).totalTokens;
+        const route = target.provider + "/" + target.model;
+        const key = agent.session.id + "\u0000" + route;
+        const now = Date.now();
+        if (!shouldNotice(this.pressureNotices, key, measured, spec.thresholdTokens, now, this.config.pressureNoticeBand)) return decision;
+        // TRUE copy: "scheduled" only when the engine really has work arranged
+        // (active background job, owed floor). Otherwise the text says the sweep
+        // will run at the threshold crossing and nothing is running yet.
+        const scheduled = this.backgroundJobs.has(agent.session.id)
+          || this.pendingFloors.has(agent.session.id)
+          || (this.proactive?.hasActive(agent.session.id) === true);
+        // auto=false changes WHAT the copy may claim: no automatic sweep exists
+        // to point at, so the text must not say one will start at the threshold.
+        const schedule = { scheduled, auto: this.config.auto === true };
+        const notice = createUserMessage({
+          content: [{ type: "text", text: noticeText(measured, spec.thresholdTokens, route, schedule) }],
+          source: { kind: "plugin", plugin: "compaction-lcm", form: "pressure-notice" }
+        });
+        consumeNotice(this.pressureNotices, key, now);
+        engineDebug(this.config, `pressure notice attached: measured=${measured} threshold=${spec.thresholdTokens} route=${route} scheduled=${String(scheduled)}`);
+        return { ...decision, messages: [...decision.messages, notice] };
+      } catch (error) {
+        // A notice that cannot be priced must never break the step: advisory.
+        engineDebug(this.config, `pressure notice skipped: ${describeError(error)}`);
+        return decision;
+      }
     }));
     // The dispatcher is `agentEvents`, which fuses the subject into the payload:
     // `{ ...payload, agent }` (dsh-agent/lib/index.js:358-376). The emit site passes

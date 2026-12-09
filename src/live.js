@@ -143,6 +143,22 @@ export const HOT_KEYS = Object.freeze([
     desc: "会话静置超过这个秒数，下次发请求前先压一遍再发。默认 86400（一天），设 0 关闭。依据是 DeepSeek 前缀缓存分钟级就过期：隔一天后首个请求本来就要冷发整段前缀，改写它此刻不额外损失缓存。代价是这次请求要多等最多 fullSweepMaxSeconds 秒。"
   },
   {
+    key: "pressureNotice",
+    surface: "compaction",
+    type: "boolean",
+    label: "阈值前模型提醒",
+    desc: "压强进入压缩阈值下方 band 带内时，向模型追加一条持久的引擎状态提示（自动、非用户发言），说明水位与压缩将如何发生；auto 关闭时明说不会自动跑。频控：一段接近只发一条，60 秒跨段下限；消息带 source 标记，压缩不会把它写进 checkpoint 正文。默认开启（已批准）；显式关闭设 false。"
+  },
+  {
+    key: "pressureNoticeBand",
+    surface: "compaction",
+    type: "number",
+    min: 0,
+    exclusiveMax: 1,
+    label: "提醒接近带宽度",
+    desc: "threshold 的比例，默认 0.1：压强到达阈值的 90% 时提醒。解析值直接生效，0.01 就在 99% 才提醒。须在 0 到 1 的开区间内。"
+  },
+  {
     key: "nightlySweep",
     surface: "compaction",
     type: "boolean",

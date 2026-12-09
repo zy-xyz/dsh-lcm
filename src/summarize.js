@@ -181,6 +181,19 @@ function nodeMessage(session, seq) {
 }
 
 /**
+ * Whether a derived message is an engine-issued notice (dsh-lcm pressure-notice
+ * or a future engine-advisory source). Such nodes carry automatic status, not
+ * user facts, and must never become checkpoint body content.
+ * @param message - derived message from the surface.
+ * @returns true when the message is labelled as an engine notice.
+ */
+export function isEngineNoticeMessage(message) {
+  const source = message?.source;
+  if (source === undefined || typeof source !== "object") return false;
+  return source.kind === "plugin" && source.plugin === "compaction-lcm" && source.form === "pressure-notice";
+}
+
+/**
  * Convert one terminal `finish.failure` into the error this backend throws.
  *
  * `finish.failure` is `@deepseek-ai/dsh-llm`'s provider-neutral FAILURE SNAPSHOT:
@@ -273,7 +286,14 @@ export async function summarizeLeaf(ctx, config, prepared, agent, budgetTokens, 
   } else {
     for (const seq of prepared.shadowedSeqs) {
       const message = nodeMessage(session, seq);
-      if (message !== null) regionMessages.push(message);
+      if (message === null) continue;
+      // Engine notices (dsh-lcm pressure-notice) are NON-FACTS: automatic status
+      // lines, not user speech. Folding one into a checkpoint body would forge a
+      // statement the user never made (t33/T38). They are skipped as summary
+      // INPUT here; the node itself is still folded by the positional
+      // replacement, so the surface accounting is unchanged.
+      if (isEngineNoticeMessage(message)) continue;
+      regionMessages.push(message);
     }
   }
   if (regionMessages.length === 0) throw new Error("lcm: selected span produced no model-visible messages");

@@ -247,6 +247,8 @@ const KEY_SAMPLES = {
   leafConcurrency: { config: { leafConcurrency: 8 }, bad: { leafConcurrency: 1.5 } },
   condensationFanin: { config: { condensationFanin: 4 }, bad: { condensationFanin: 1 } },
   thresholdFullSweep: { config: { thresholdFullSweep: false }, bad: { thresholdFullSweep: "no" } },
+  pressureNotice: { config: { pressureNotice: true }, bad: { pressureNotice: "yes" } },
+  pressureNoticeBand: { config: { pressureNoticeBand: 0.1 }, bad: { pressureNoticeBand: "0.1" } },
   fullSweepMaxPasses: { config: { fullSweepMaxPasses: 6 }, bad: { fullSweepMaxPasses: 1.5 } },
   fullSweepMaxSeconds: { config: { fullSweepMaxSeconds: 60 }, bad: { fullSweepMaxSeconds: 0 } },
   // `main` is 0 — it DISABLES the soft stop and is the shipped default — so a zero
