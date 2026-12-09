@@ -42,8 +42,16 @@ import path from "node:path";
 import { buildCheckpointMessage, prepareCompaction, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
 import { resolveSummaryBudget } from "./config.js";
 
-/** Candidates one offer may show. Small on purpose: the model picks one. */
-export const MAX_CANDIDATES = 3;
+/**
+ * How many candidates one offer may show when the ledger was built without an
+ * explicit concurrency.
+ *
+ * The engine passes its configured `leafConcurrency`, so this is only the
+ * standalone default. It is the same number as the preparation window on purpose:
+ * offering more spans than the route can prepare would invite a queue the model
+ * cannot drain in one turn.
+ */
+export const MAX_CANDIDATES = 4;
 /** How long an offered candidate stays usable. */
 export const CANDIDATE_TTL_MS = 10 * 60 * 1000;
 /** How long a READY body may wait for its commit before it is reported timed out. */
@@ -108,13 +116,23 @@ export class ProactiveCompaction {
   /**
    * @param options - meter, compile hook, config, store dir, clock and logger.
    */
-  constructor({ meter, compile, config, dir, clock = () => Date.now(), log = () => undefined }) {
+  constructor({ meter, compile, config, dir, clock = () => Date.now(), log = () => undefined, maxConcurrent = 1 }) {
+    /** Set by the engine from its own exported MIN_SUMMARY_TARGET_TOKENS. */
+    this.minSummaryTargetTokens = 64;
     this.meter = meter;
     this.compile = compile;
     this.config = config;
     this.dir = dir ?? proactiveRoot();
     this.clock = clock;
     this.log = log;
+    /**
+     * How many preparations this session may have in flight.
+     *
+     * The engine passes its configured leaf window: preparing several spans at once
+     * is the same resource decision the automatic sweep makes, so the two must not
+     * disagree. Commit order is unaffected (surface order, at the boundary).
+     */
+    this.maxConcurrent = Math.max(1, Math.trunc(maxConcurrent));
     /** sessionId -> Map<candidateId, candidate> */
     this.candidates = new Map();
     /** sessionId -> Map<jobId, job> */
@@ -226,7 +244,7 @@ export class ProactiveCompaction {
       this.config.summaryFloorTokens,
       this.config.leafSpanTokens,
       this.config.condensationFanin,
-      MAX_CANDIDATES
+      this.maxConcurrent
     );
     const now = this.clock();
     const store = this.candidates.get(session.id) ?? new Map();
@@ -291,7 +309,15 @@ export class ProactiveCompaction {
         retain_tokens: spec.retainTokens,
         over_threshold: measurement.totalTokens >= spec.thresholdTokens
       },
-      budget_range: { min: this.config.summaryFloorTokens, max: this.config.checkpointCap },
+      budget_range: {
+        // The window the MODEL may ask for, and (separately) the planning floor that
+        // decides which spans are worth a call. They differ on purpose: with the
+        // shipped defaults the planning floor equals the cap, which would otherwise
+        // publish a single-point window and refuse every honest smaller request.
+        min: this.perJobMin(),
+        max: this.config.checkpointCap,
+        planning_floor: this.config.summaryFloorTokens
+      },
       active_job: active === undefined ? null : { job_id: active.id, state: active.state },
       guidance: ranges.length === 0
         ? "Nothing is compactable right now: the compactable prefix is below the summary floor, or the retained tail already covers it."
@@ -305,11 +331,31 @@ export class ProactiveCompaction {
    * @returns `{ min, max, default }`.
    */
   budgetFor(spanTokens) {
+    const planningFloor = this.config.summaryFloorTokens;
     return {
-      min: this.config.summaryFloorTokens,
+      // `min` is the PER-JOB floor the engine will honour, and it is deliberately NOT
+      // `summaryFloorTokens`: that key is a PLANNING floor (which spans are worth a
+      // call), not a request floor. With the shipped defaults it equals
+      // `checkpointCap` (2000 == 2000), which would otherwise make the window a single
+      // point and leave a model that asked for 600 with no honest answer. A per-job
+      // target down to the rung's own minimum is accepted and then verified - the
+      // framed message must still beat the span (shrink gate) and the reported
+      // `summary_tokens`/`target_met` say what actually came back.
+      min: this.perJobMin(),
       max: this.config.checkpointCap,
-      default: resolveSummaryBudget(this.config, spanTokens)
+      default: resolveSummaryBudget(this.config, spanTokens),
+      planning_floor: planningFloor
     };
+  }
+
+  /**
+   * The smallest per-job summary target this engine honours.
+   * @returns the configured floor when it is lower, else the rung's minimum.
+   */
+  perJobMin() {
+    const floor = this.config.summaryFloorTokens;
+    const hardMin = this.config.minSummaryTargetTokens ?? 64;
+    return Number.isSafeInteger(floor) && floor > 0 ? Math.min(floor, hardMin) : hardMin;
   }
 
   // -- apply ----------------------------------------------------------------
@@ -345,9 +391,16 @@ export class ProactiveCompaction {
         return this.jobPayload(job, "already_started");
       }
     }
-    const active = this.activeJob(session.id);
-    if (active !== undefined) {
-      throw new ProactiveError("JOB_BUSY", "Another model-requested compaction is still active (job_id " + active.id + ", " + active.state + "). Finish or cancel it before starting a second one.");
+    // BACKPRESSURE: the session may prepare up to the configured window at once, and
+    // no more. The refusal names the capacity and the jobs in the way, so the model
+    // can cancel one instead of guessing.
+    const active = this.activeJobs(session.id);
+    if (active.length >= this.maxConcurrent) {
+      throw new ProactiveError(
+        "JOB_CAPACITY",
+        "This session can prepare at most " + this.maxConcurrent + " span(s) at once and " + active.length + " are active (" +
+          active.map((job) => job.id + ":" + job.state).join(", ") + "). Commit, cancel or wait for one before applying another."
+      );
     }
     const budget = this.validateBudget(targetTokens, candidate.budget);
     // The route and the configuration are part of what was offered: a different
@@ -407,7 +460,8 @@ export class ProactiveCompaction {
     if (requested < window.min || requested > window.max) {
       throw new ProactiveError(
         "BUDGET_UNSUPPORTED",
-        "This engine can honour a summary between " + window.min + " and " + window.max + " tokens for this span (default " + window.default + "); " + requested + " is outside that window and was refused rather than silently clamped."
+        "This engine can honour a summary between " + window.min + " and " + window.max + " tokens for this span (default " + window.default +
+          ", planning floor " + (window.planning_floor ?? window.min) + "); " + requested + " is outside that window and was refused rather than silently clamped."
       );
     }
     return requested;
@@ -448,7 +502,7 @@ export class ProactiveCompaction {
       this.config.summaryFloorTokens,
       this.config.leafSpanTokens,
       this.config.condensationFanin,
-      MAX_CANDIDATES
+      this.maxConcurrent
     );
     if (!planned.some((range) => range.start === candidate.start && range.end === candidate.end)) {
       return { state: "stale", reason: "the span is no longer one the planner would compact (retention or configuration moved over it)" };
@@ -666,6 +720,23 @@ export class ProactiveCompaction {
   }
 
   /**
+   * Every job a session has in flight, oldest first.
+   *
+   * Oldest first is the COMMIT order: the surface is rewritten in seq order, so the
+   * boundary must apply the oldest span first even when the newest body finished
+   * preparing first.
+   * @param sessionId - the session.
+   * @returns the active jobs.
+   */
+  activeJobs(sessionId) {
+    const active = [];
+    for (const job of this.jobs.get(sessionId)?.values() ?? []) {
+      if (job.state === "preparing" || job.state === "ready" || job.state === "commit_scheduled") active.push(job);
+    }
+    return active.sort((left, right) => left.start - right.start || left.createdAt - right.createdAt);
+  }
+
+  /**
    * Take the oldest scheduled job and hand its body to the caller.
    *
    * The caller performs the transaction; this method only pops the request, so a
@@ -675,16 +746,53 @@ export class ProactiveCompaction {
    * @returns the job, or undefined when nothing is scheduled.
    */
   takeCommitRequest(sessionId) {
+    const jobs = this.takeCommitRequests(sessionId);
+    return jobs.length === 0 ? undefined : jobs[0];
+  }
+
+  /**
+   * Take every scheduled job, in SURFACE order, and hand them to the caller.
+   *
+   * Several bodies may be ready at once; the boundary applies them oldest first so
+   * the surface is rewritten in seq order. The caller decides where to stop (a met
+   * floor ends the batch) and settles each job with what actually happened.
+   * @param sessionId - the session at a safe boundary.
+   * @returns the scheduled jobs, oldest span first.
+   */
+  takeCommitRequests(sessionId) {
     const scheduled = this.scheduled.get(sessionId);
-    if (scheduled === undefined || scheduled.size === 0) return undefined;
+    if (scheduled === undefined || scheduled.size === 0) return [];
+    const taken = [];
     for (const jobId of [...scheduled]) {
       const job = this.jobs.get(sessionId)?.get(jobId);
       scheduled.delete(jobId);
       if (job === undefined) continue;
       if (job.state !== "commit_scheduled") continue;
-      return job;
+      taken.push(job);
     }
-    return undefined;
+    return taken.sort((left, right) => left.start - right.start || left.createdAt - right.createdAt);
+  }
+
+  /**
+   * Close a scheduled job that the boundary deliberately did NOT commit.
+   *
+   * Used when an earlier commit already met the engine's target: committing the rest
+   * would fold context nobody asked to lose. `skipped` is a terminal state, and it
+   * says exactly that - the body was prepared, nothing was written, and the reason is
+   * the target, not a failure.
+   * @param sessionId - the session.
+   * @param jobId - the job.
+   * @param reason - why it was not committed.
+   */
+  settleSkipped(sessionId, jobId, reason) {
+    const job = this.jobs.get(sessionId)?.get(jobId);
+    if (job === undefined) return undefined;
+    job.state = "skipped";
+    job.endedAt = this.clock();
+    job.error = { code: "TARGET_ALREADY_MET", message: reason };
+    this.scheduled.get(sessionId)?.delete(jobId);
+    this.save(sessionId);
+    return job;
   }
 
   /**
@@ -791,6 +899,7 @@ const STATE_GUIDANCE = {
   timed_out: "The prepared body expired before commit; nothing was written. Offer again if you still want to compact.",
   cancelled: "The preparation was cancelled and nothing was written.",
   interrupted: "The engine reloaded while this job was in flight; the prepared body is gone. Offer again.",
+  skipped: "An earlier commit already met the compaction target, so this prepared body was deliberately not written. Nothing is lost; offer again only if you still need this span folded.",
   already_started: "This request already has a job; use status on it instead of applying again.",
   nothing_to_compact: "There is no compactable history right now."
 };

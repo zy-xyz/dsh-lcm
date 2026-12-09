@@ -97,6 +97,14 @@ export const HOT_KEYS = Object.freeze([
     desc: "一次压缩最少吞掉多少 token 的原文。默认 24000。调小压缩更细、次数更多；调大一次处理更多，但单次摘要会丢掉更多细节。"
   },
   {
+    key: "leafConcurrency",
+    surface: "compaction",
+    type: "integer",
+    min: 1,
+    label: "并行准备叶数",
+    desc: "同时准备多少个互不依赖的叶摘要。默认 4（历史值，可按路由承受能力调整）。它只决定「同时准备几片」，不决定凝聚：上层合并看同深度连续 checkpoint 是否达到凝聚扇入，两者无关。提交仍按 surface 顺序逐个进行。"
+  },
+  {
     key: "condensationFanin",
     surface: "compaction",
     type: "integer",

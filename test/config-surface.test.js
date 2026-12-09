@@ -242,6 +242,9 @@ const KEY_SAMPLES = {
   summaryFloorTokens: { config: { summaryFloorTokens: 768 }, bad: { summaryFloorTokens: 0 } },
   checkpointCap: { config: { checkpointCap: 9000 }, bad: { checkpointCap: 0 } },
   leafSpanTokens: { config: { leafSpanTokens: 24000 }, bad: { leafSpanTokens: 0 } },
+  // A count, so a fractional value is the type error the schema must refuse in BOTH
+  // layers; 0 is refused by the schema floor and the resolver alike.
+  leafConcurrency: { config: { leafConcurrency: 8 }, bad: { leafConcurrency: 1.5 } },
   condensationFanin: { config: { condensationFanin: 4 }, bad: { condensationFanin: 1 } },
   thresholdFullSweep: { config: { thresholdFullSweep: false }, bad: { thresholdFullSweep: "no" } },
   fullSweepMaxPasses: { config: { fullSweepMaxPasses: 6 }, bad: { fullSweepMaxPasses: 1.5 } },

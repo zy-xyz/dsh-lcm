@@ -109,7 +109,10 @@ export function renderOffer(payload) {
   }
   const lines = [
     "lcm_compact: " + payload.candidates.length + " span(s) the engine can compact now. " +
-      "budget window " + payload.budget_range.min + "-" + payload.budget_range.max + " tokens; " +
+      "budget window " + payload.budget_range.min + "-" + payload.budget_range.max + " tokens" +
+      (payload.budget_range.planning_floor !== undefined && payload.budget_range.planning_floor !== payload.budget_range.min
+        ? " (default target " + payload.budget_range.planning_floor + ")"
+        : "") + "; " +
       "session at " + payload.pressure.total_tokens + " tokens (threshold " + payload.pressure.threshold_tokens + ", retained tail " + payload.pressure.retain_tokens + ")."
   ];
   for (const candidate of payload.candidates) {

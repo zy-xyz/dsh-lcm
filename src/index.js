@@ -44,21 +44,17 @@ export { TargetPressureConfigError, resolveCompactSpec, resolveConfig, resolveTa
 // ── the engine ──────────────────────────────────────────────────────────────
 
 /**
- * How many leaf summaries one automatic sweep pays for AT THE SAME TIME.
+ * The FALLBACK width when a config predates `leafConcurrency`.
  *
- * A sweep's leaves are independent spans of the same prefix, so their model calls
- * are the only part of the work that can overlap: a commit rewrites the surface,
- * so exactly one may run at a time and they must be applied oldest first. Paying
- * four calls at once is what turns a twelve-leaf sweep from twelve round trips
- * into three, and four is the point past which it stops mattering — a sweep that
- * still needs twelve leaves is bounded by its hard clock, not by its batch width.
- *
- * The bound is a constant rather than a config key on purpose: it changes no
- * semantics (same leaves, same spans, same order, same events) and nothing about
- * it is session-specific. A batch of ONE is not a batch at all, and the serial
- * path takes it with no extra plumbing.
+ * 4 is the historical value and is kept only so a hand-built config object that
+ * never mentions the key behaves exactly as it did. The engine reads
+ * `this.config.leafConcurrency` (validated in ./config.js) through
+ * {@link LcmCompactionEngine#leafConcurrency}; this constant is NOT a product
+ * limit and NOT the condensation fan-in - the DAG merges whatever same-depth run
+ * reaches `condensationFanin`, independently of how many leaves are prepared at
+ * once.
  */
-const PARALLEL_LEAF_LIMIT = 4;
+const DEFAULT_LEAF_CONCURRENCY = 4;
 
 /**
  * How many of a route's recent batch walls the admission estimate reads.
@@ -348,13 +344,26 @@ const hasAnchorPointer = (text) => /\(seq \d+\)/.test(String(text ?? ""));
 // is the only route back and the reader has no reason to take it.
 const ANCHOR_ONLY_SUFFIX = "你上一次的回答没有「## 逐字锚点」一节，压缩后的正文里没有任何 (seq N) 指针，恢复不了原文。请重写：第一节必须是「## 逐字锚点」，每行一条，逐字抄写 span 里出现过的原样字面串（文件路径、命令、URL、错误串、ID/uuid、函数名、变量名、键名、数值阈值、人名、地名、机构名、产品名、型号、每个数字连同单位），不写成句子、不翻译、不改大小写。锚点太多就合并重复项，不要省略整节。";
 
+/**
+ * The smallest summary target this engine can honour for ONE job.
+ *
+ * Not a new product number: 64 is the budget the deterministic rung has always
+ * been built to fit (see `deterministicCheckpoint`'s `Math.max(64, budget)`), and
+ * it is the point below which the six-section contract cannot be answered at all.
+ * `summaryFloorTokens` is a PLANNING floor - it decides which spans are worth a
+ * call - so a model that explicitly asks for a shorter summary is honoured down to
+ * this number and VERIFIED afterwards by the shrink gate and the reported body
+ * size, instead of being silently clamped to the planning floor.
+ */
+export const MIN_SUMMARY_TARGET_TOKENS = 64;
+
 function deterministicCheckpoint(prepared, budgetTokens) {
   const header = [
     "## 逐字锚点",
     "[deterministic: span words, cut to fit]"
   ];
   let used = estimateEntryTokens(header.join("\n"));
-  const cap = Math.max(64, budgetTokens);
+  const cap = Math.max(MIN_SUMMARY_TARGET_TOKENS, budgetTokens);
   const seqs = prepared.shadowedSeqs;
   // Room kept back for the omission note. The note is the difference between a
   // degraded checkpoint and a lying one: without it the body claims a span it does
@@ -463,6 +472,10 @@ const maxTokensSchema = z.number().step(1).min(1);
 // of this key, it is the bug this key exists to prevent.
 const condensationFaninSchema = z.number().step(1).min(2);
 const fullSweepMaxPassesSchema = z.number().step(1).min(1);
+// A count, not a size: at least one preparation in flight, and no upper bound
+// asserted here - what a route can carry is an operator decision. The engine clamps
+// the width per pass by what that pass still owes (compactPressure's planWidth).
+const leafConcurrencySchema = z.number().step(1).min(1);
 const compactionRetriesSchema = z.number().step(1).min(0);
 const maxOverflowRetriesSchema = z.number().step(1).min(0);
 
@@ -560,6 +573,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     summaryRatio: z.number(),
     summaryFloorTokens: maxTokensSchema,
     leafSpanTokens: maxTokensSchema,
+    leafConcurrency: leafConcurrencySchema,
     condensationFanin: condensationFaninSchema,
     thresholdFullSweep: z.boolean(),
     fullSweepMaxPasses: fullSweepMaxPassesSchema,
@@ -725,6 +739,12 @@ export class LcmCompactionEngine extends CompactionEngine {
       compile: (prepared, agent, signal, options) => this.compile(prepared, agent, signal, options),
       config: this.config,
       dir: proactiveRoot(),
+      // The model's preparation window is the SAME resource decision the automatic
+      // sweep makes, so the two cannot disagree about how many calls one route carries.
+      maxConcurrent: this.leafConcurrency(),
+      // The rung's own minimum, so the tool's published window and the summary
+      // ladder cannot disagree about the smallest target this engine can honour.
+      minSummaryTargetTokens: MIN_SUMMARY_TARGET_TOKENS,
       log: (session, event, level, message, details) => this.logCompaction(session, event, level, message, details)
     });
     this.armNightlySweep();
@@ -1713,29 +1733,49 @@ export class LcmCompactionEngine extends CompactionEngine {
    */
   async _commitProactive(agent, signal, owner) {
     const proactive = this.proactive;
-    const job = proactive?.takeCommitRequest(agent.session.id);
-    if (job === undefined) return null;
-    const before = this.ctx.tokenMeter.measure(agent.session).totalTokens;
-    try {
-      const result = await this.compactRegion(job.start, job.end, agent, signal, job.compiled, {
-        owner,
-        // The body was written before this transaction; only ITS span must be
-        // unchanged, exactly like the background commit and the parallel batch.
-        stability: "selected-span",
-        ...owner === null ? { flush: async () => { await this.ctx.sessions.flush(agent.session); } } : {}
-      });
-      const after = this.ctx.tokenMeter.measure(agent.session).totalTokens;
-      const net = Math.max(0, before - after);
-      proactive.settleCommit(agent.session.id, job.id, { net, framed: job.framed });
-      engineDebug(this.config, `model-requested commit folded ${net} tokens (seqs ${job.start}-${job.end})`);
-      return result;
-    } catch (error) {
-      // A model-requested commit that fails must not break the turn: it is an
-      // ordinary compaction outcome, reported through the job's state.
-      proactive.settleCommit(agent.session.id, job.id, { error });
-      engineDebug(this.config, `model-requested commit failed [${classifyCompactionFailure(error).layer}]: ${describeError(error)}`);
-      return null;
+    const jobs = proactive?.takeCommitRequests(agent.session.id) ?? [];
+    if (jobs.length === 0) return null;
+    // The floor a sweep already owes is the ENGINE's target, and it outranks the
+    // model's remaining bodies: once it is met, committing another prepared span
+    // would fold context nobody asked to lose. The rest are closed as `skipped`
+    // (prepared, deliberately not written) rather than left active, which would keep
+    // blocking automatic compaction forever.
+    const floor = this.pendingFloors?.get(agent.session.id)?.floorTokens;
+    let result = null;
+    for (let index = 0; index < jobs.length; index += 1) {
+      const job = jobs[index];
+      if (floor !== undefined) {
+        const current = this.ctx.tokenMeter.measure(agent.session).totalTokens;
+        if (current <= floor) {
+          for (const rest of jobs.slice(index)) {
+            proactive.settleSkipped(agent.session.id, rest.id, "the compaction target was already met by an earlier commit");
+            engineDebug(this.config, `model-requested body skipped: floor ${floor} met at ${current} (seqs ${rest.start}-${rest.end})`);
+          }
+          break;
+        }
+      }
+      const before = this.ctx.tokenMeter.measure(agent.session).totalTokens;
+      try {
+        result = await this.compactRegion(job.start, job.end, agent, signal, job.compiled, {
+          owner,
+          // The body was written before this transaction; only ITS span must be
+          // unchanged, exactly like the background commit and the parallel batch.
+          stability: "selected-span",
+          ...owner === null ? { flush: async () => { await this.ctx.sessions.flush(agent.session); } } : {}
+        });
+        const after = this.ctx.tokenMeter.measure(agent.session).totalTokens;
+        const net = Math.max(0, before - after);
+        proactive.settleCommit(agent.session.id, job.id, { net, framed: job.framed });
+        engineDebug(this.config, `model-requested commit folded ${net} tokens (seqs ${job.start}-${job.end})`);
+      } catch (error) {
+        // A model-requested commit that fails must not break the turn: it is an
+        // ordinary compaction outcome, reported through the job's state. The later
+        // spans are independent, so they still get their chance.
+        proactive.settleCommit(agent.session.id, job.id, { error });
+        engineDebug(this.config, `model-requested commit failed [${classifyCompactionFailure(error).layer}]: ${describeError(error)}`);
+      }
     }
+    return result;
   }
 
   /**
@@ -2137,7 +2177,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       this.config.summaryFloorTokens,
       this.config.leafSpanTokens,
       this.config.condensationFanin,
-      PARALLEL_LEAF_LIMIT
+      this.leafConcurrency()
     );
     if (!planned.some((range) => range.start === entry.start && range.end === entry.end)) {
       engineDebug(this.config, `background body stale: ${entry.start}-${entry.end} is not a planned range under the current config`);
@@ -2656,7 +2696,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     // entry point and miss the other.
     //
     // ── BOTH entries batch; only the width differs ─────────────────────────
-    // A manual pass plans up to PARALLEL_LEAF_LIMIT leaves too (see `compactNow`): the
+    // A manual pass plans up to `leafConcurrency` leaves too (see `compactNow`): the
     // leaves of one plan are independent spans of the same prefix, so only their model
     // calls overlap and the commits stay ordered. What the SWEEP decides here is the
     // width, and it tapers it two ways: by what its pass budget still allows
@@ -2741,11 +2781,14 @@ export class LcmCompactionEngine extends CompactionEngine {
       // summaryFloorTokens (512), so the checkpoint could never be smaller and
       // the call was guaranteed to fail after paying for it.
       minTokens: this.config.summaryFloorTokens,
-      // One PLAN per pass. The batch asks the planner for up to PARALLEL_LEAF_LIMIT
+      // One PLAN per pass. The batch asks the planner for up to `leafConcurrency`
       // disjoint leaves, capped by what the pass budget still allows; every other
       // path asks for exactly one, which is the historical selection (the planner's
       // single-range answer IS `selectCompactableRange`'s answer).
-      planWidth: (passes) => (wantsBatch ? Math.min(PARALLEL_LEAF_LIMIT, passBudget - passes) : 1),
+      // The width comes from config and is clamped by what this pass still owes: a
+      // wider window is a resource decision, and a pass with two leaves left never
+      // plans eight. Nothing here reads the number as a DAG fan-in.
+      planWidth: (passes) => (wantsBatch ? Math.max(1, Math.min(this.leafConcurrency(), passBudget - passes)) : 1),
       // ── the three admission tests, in lcm-x's order ──────────────────────
       // `admit()` (escalation.py:159) refuses to START a call when
       //   1. the hard clock has no usable time left,
@@ -2805,6 +2848,10 @@ export class LcmCompactionEngine extends CompactionEngine {
         floorTokens: sweepFloorTokens,
         takePrepared,
         consumePrepared,
+        // BACKPRESSURE: at most this many preparations are in flight, even when the
+        // planner handed back a wider plan. The runner refills a slot as each call
+        // settles, so the window slides instead of opening every call at once.
+        concurrency: this.leafConcurrency(),
         // `progress(committed + 1)` is the offset within this batch; `snapshot.passes`
         // is what the sweep had already committed when the batch was admitted.
         //
@@ -3131,6 +3178,20 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param key - `provider/model`, the same identity the pressure policy is priced on.
    * @returns the route's sample window, oldest first; empty the first time.
    */
+  /**
+   * How many independent leaf preparations this pass may have in flight.
+   *
+   * Configuration, not a constant: how many calls a route can carry is the
+   * operator's (or the gateway's) answer, not the engine's. It bounds PREPARATION
+   * only - commits stay serial and in surface order - so a wider window changes
+   * wall time, never the surface shape or the DAG.
+   * @returns a positive integer.
+   */
+  leafConcurrency() {
+    const configured = this.config?.leafConcurrency;
+    return Number.isSafeInteger(configured) && configured > 0 ? configured : DEFAULT_LEAF_CONCURRENCY;
+  }
+
   wallSamplesFor(key) {
     if (this.wallSamplesByRoute === undefined) this.wallSamplesByRoute = new Map();
     let samples = this.wallSamplesByRoute.get(key);
@@ -3146,20 +3207,37 @@ export class LcmCompactionEngine extends CompactionEngine {
       if (signal.aborted === true) relayAbort();
       else signal.addEventListener("abort", relayAbort, { once: true });
     }
+    // PREPARATION WINDOW. A plan may be wider than the route can carry: the window
+    // starts `concurrency` calls, and each time one settles the next planned span
+    // starts, so the batch slides instead of opening every call at once (the old
+    // shape did exactly that, which made the plan width the only real bound).
+    //
     // The handler is attached AT CREATION, so a body that rejects while an earlier
     // leaf is still being committed is a stored outcome rather than an unobserved
     // rejection.
-    const pending = plan.map((range) => {
+    const width = Math.max(1, Math.min(limits.concurrency ?? plan.length, plan.length));
+    const pending = new Array(plan.length);
+    const queue = [];
+    for (let index = 0; index < plan.length; index += 1) queue.push(index);
+    const startNext = () => {
+      const index = queue.shift();
+      if (index === undefined) return;
+      const range = plan[index];
       // A body the background job already paid for is used as-is; only the rest costs a
       // model call. This is the whole point of the job, and it must not depend on the
       // batch noticing.
       const ready = limits.takePrepared?.(range);
-      if (ready !== undefined) {
-        return Promise.resolve({ ok: true, ahead: { start: range.start, end: range.end, shadowedSeqs: ready.shadowedSeqs ?? [range.start], compiled: ready } });
-      }
-      return this.summarizeLeafAhead(agent, range.start, range.end, controller.signal)
-        .then((ahead) => ({ ok: true, ahead }), (error) => ({ ok: false, error }));
-    });
+      const task = ready !== undefined
+        ? Promise.resolve({ ok: true, ahead: { start: range.start, end: range.end, shadowedSeqs: ready.shadowedSeqs ?? [range.start], compiled: ready } })
+        : this.summarizeLeafAhead(agent, range.start, range.end, controller.signal)
+          .then((ahead) => ({ ok: true, ahead }), (error) => ({ ok: false, error }));
+      // Refill the slot AFTER this one settles; a rejection is already an outcome.
+      pending[index] = task.then((value) => {
+        startNext();
+        return value;
+      });
+    };
+    for (let slot = 0; slot < width; slot += 1) startNext();
     let committed = 0;
     let result = null;
     let stopReason = "";
@@ -3249,7 +3327,7 @@ export class LcmCompactionEngine extends CompactionEngine {
    *
    * The two policies:
    *   - sweep — a threshold crossing: a pass budget, a hard clock and an optional
-   *     soft clock, a reclaim target, and batches of up to PARALLEL_LEAF_LIMIT leaves.
+   *     soft clock, a reclaim target, and batches of up to `leafConcurrency` leaves.
    *   - manual — `/compact`, the nightly sweep and a forced idle pass: no pass cap
    *     and no clock of its own (the operator asked for the whole backlog, measured:
    *     26 leaves at 22-108 s each), no reclaim target, the retention the automatic
@@ -3533,7 +3611,7 @@ export class LcmCompactionEngine extends CompactionEngine {
             passBudget: Number.POSITIVE_INFINITY,
             retainTokens,
             minTokens: 0,
-            planWidth: () => PARALLEL_LEAF_LIMIT,
+            planWidth: () => this.leafConcurrency(),
             admit: () => null,
             // The leaves are INDEPENDENT spans of the same prefix, exactly as in an
             // automatic sweep, so a manual pass plans a batch too and pays for its

@@ -121,6 +121,22 @@ const DEFAULT_SUMMARY_FLOOR_TOKENS = 2000;
  */
 const DEFAULT_LEAF_SPAN_TOKENS = 24000;
 /**
+ * How many INDEPENDENT leaf summaries one pass may prepare at the same time.
+ *
+ * 4 is the historical value, kept as the DEFAULT so an unconfigured profile
+ * behaves exactly as it did before this key existed - it is a starting point the
+ * operator owns, NOT a product limit and NOT the condensation fan-in. Nothing in
+ * the pipeline reads this number as "how many leaves a checkpoint absorbs": a
+ * condensation merges the same-depth run the DAG actually has, whenever the run
+ * reaches `condensationFanin`.
+ *
+ * The value bounds PREPARATION only. Commits are serial and in surface order, so a
+ * wider window buys wall time, never a different surface shape. Raising it is a
+ * resource decision (route concurrency, cost per call, gateway limits), which is
+ * why it is configuration and not an engine constant.
+ */
+const DEFAULT_LEAF_CONCURRENCY = 4;
+/**
  * Whether one threshold crossing condenses until the raw prefix is drained,
  * instead of releasing a single leaf.
  *
@@ -396,6 +412,7 @@ const LCM_KEYS = [
   "summaryFloorTokens",
   "checkpointCap",
   "leafSpanTokens",
+  "leafConcurrency",
   "condensationFanin",
   "thresholdFullSweep",
   "fullSweepMaxPasses",
@@ -524,6 +541,7 @@ export function resolveConfig(config = {}) {
     summaryFloorTokens: config.summaryFloorTokens ?? DEFAULT_SUMMARY_FLOOR_TOKENS,
     checkpointCap: config.checkpointCap ?? DEFAULT_CHECKPOINT_CAP,
     leafSpanTokens: config.leafSpanTokens ?? DEFAULT_LEAF_SPAN_TOKENS,
+    leafConcurrency: config.leafConcurrency ?? DEFAULT_LEAF_CONCURRENCY,
     condensationFanin: config.condensationFanin ?? DEFAULT_CONDENSATION_FANIN,
     thresholdFullSweep: config.thresholdFullSweep ?? DEFAULT_THRESHOLD_FULL_SWEEP,
     fullSweepMaxPasses: config.fullSweepMaxPasses ?? DEFAULT_FULL_SWEEP_MAX_PASSES,
@@ -725,6 +743,7 @@ function validatePolicy(config, name) {
   if (config.checkpointCap !== undefined) assertPositiveInteger(`${name}.checkpointCap`, config.checkpointCap);
   if (config.summaryFloorTokens !== undefined) assertPositiveInteger(`${name}.summaryFloorTokens`, config.summaryFloorTokens);
   if (config.leafSpanTokens !== undefined) assertPositiveInteger(`${name}.leafSpanTokens`, config.leafSpanTokens);
+  if (config.leafConcurrency !== undefined) assertPositiveInteger(`${name}.leafConcurrency`, config.leafConcurrency);
   if (config.condensationFanin !== undefined) assertCondensationFanin(`${name}.condensationFanin`, config.condensationFanin);
   if (config.thresholdFullSweep !== undefined && typeof config.thresholdFullSweep !== "boolean") throw new Error(`${name}.thresholdFullSweep must be a boolean`);
   if (config.fullSweepMaxPasses !== undefined) assertPositiveInteger(`${name}.fullSweepMaxPasses`, config.fullSweepMaxPasses);
