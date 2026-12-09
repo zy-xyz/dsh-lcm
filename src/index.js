@@ -3875,6 +3875,11 @@ export class LcmCompactionEngine extends CompactionEngine {
               // Agent cancellation and bounded stream retries still apply.
               deadline: Number.POSITIVE_INFINITY,
               progress,
+              // The SAME preparation window the automatic sweep uses. Without it the
+              // runner falls back to the plan length, which is the same number today
+              // (`planWidth` already clamps to `leafConcurrency`) but would silently
+              // become unbounded the moment the two drifted apart.
+              concurrency: this.leafConcurrency(),
               // Manual has no target to reclaim: the operator asked for the backlog,
               // so the admitted batch finishes its plan, never a reclaim floor.
               floorTokens: 0,
