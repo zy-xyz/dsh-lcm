@@ -28,6 +28,7 @@ import {
   resolveTargetPolicy
 } from "./config.js";
 import { BackgroundCompactionJob, LeafPrepCache, preparedLeafKey } from "./prep.js";
+import { PreparedBodyStore, preparedRoot } from "./prepared-store.js";
 import { manualBudget } from "./manual-budget.js";
 import { appendAssertions, buildAssertionInstruction, markMined, parseAssertions, readMined, unminedCheckpoints } from "./assertion.js";
 import { appendRollup, buildRollupInstruction, buildRollupRecord, isChronology, pendingRollups, planDayRollups, readRollups } from "./rollup.js";
@@ -734,6 +735,10 @@ export class LcmCompactionEngine extends CompactionEngine {
     // automatic sweep would take, so a model can never reach a span the planner would
     // refuse; what it adds is the decision of WHICH range and WHEN, which only the
     // conversation's owner can make.
+    // Prepared bodies outlive the process: a paid summary must survive a reload even
+    // though the model that wrote it does not. The store holds the compiled ENTRIES
+    // and the span key; adoption re-hashes the span before it is trusted.
+    this.preparedBodies = new PreparedBodyStore({ dir: preparedRoot() });
     this.proactive = new ProactiveCompaction({
       meter: this.ctx.tokenMeter,
       compile: (prepared, agent, signal, options) => this.compile(prepared, agent, signal, options),
@@ -907,6 +912,15 @@ export class LcmCompactionEngine extends CompactionEngine {
         // reads the result on its next step.
         const requested = await this._commitProactive(agent, signal, "current-turn");
         if (requested !== null) return next();
+        // FAST BOUNDARY: fold a body an earlier tick already paid for. This is a
+        // transaction only - no model call - so the turn is not delayed by it.
+        const folded = await this._commitBackgroundAtBoundary(agent, signal);
+        if (folded !== null) logResult(folded.compiled === undefined ? folded : { shadowedSeqs: folded.shadowedSeqs ?? [folded.start], shadowedRange: { start: folded.start, end: folded.end }, shadowedTokenCount: folded.shadowedTokens }, "background body");
+        // SOFT THRESHOLD: `compactIfNeeded` prices the route and HANDS the work to the
+        // background job (see the `defer` option below), then returns — the turn is
+        // never delayed by a model call. A returning-from-idle sweep is the exception
+        // (its prefix is already cold, so paying before the request is free), and every
+        // emergency path (overflow, model switch) keeps its synchronous shape.
         const result = await this.compactIfNeeded(agent, "pressure", signal);
         if (result !== null) logResult(result, "step pressure");
       } catch (error) {
@@ -1604,6 +1618,103 @@ export class LcmCompactionEngine extends CompactionEngine {
   }
 
 
+
+  /**
+   * Adopt prepared bodies a previous process already paid for.
+   *
+   * The store holds the compiled ENTRIES and the span key, which hashes the message
+   * bodies of the span. Adoption therefore re-derives that key from the session as
+   * it is NOW: a body whose span moved (an edit, a rewind, a checkpoint written over
+   * it) is rejected, and - the point of the design - its SIBLINGS are not, because
+   * each entry is verified on its own.
+   *
+   * Route and configuration are checked first, as a set: a body written by a
+   * different summarizer or under different knobs is not a body for this job.
+   * @param session - the session whose job is being created.
+   * @param job - the job to fill.
+   * @param routeKey - the summarization route this job is priced for.
+   * @param stamp - the configuration identity.
+   * @returns how many entries were adopted.
+   */
+  _restorePreparedBodies(session, job, routeKey, stamp) {
+    const store = this.preparedBodies;
+    if (store === undefined) return 0;
+    const keyFor = (start, end) => {
+      try {
+        const selection = validateSurfaceRegion(session, start, end);
+        const key = preparedLeafKey({ shadowedSeqs: selection.shadowedSeqs, session }, { provider: routeKey === undefined ? "" : routeKey.split("/")[0], model: routeKey === undefined ? "" : routeKey.split("/").slice(1).join("/") });
+        return key;
+      } catch {
+        return undefined;
+      }
+    };
+    const { accepted, rejected } = store.verify(session.id, keyFor);
+    let adopted = 0;
+    for (const entry of accepted) {
+      if (job.has(entry.key)) continue;
+      if (job.add({ key: entry.key, start: entry.start, end: entry.end, shadowedTokens: entry.shadowedTokens, compiled: entry.compiled }) === true) adopted += 1;
+    }
+    for (const entry of rejected) store.forget(session.id, entry.key);
+    if (adopted === 0 && rejected.length > 0) {
+      engineDebug(this.config, `prepared bodies discarded on restore: ${rejected.length} span(s) changed (route ${routeKey ?? "unknown"}, stamp ${String(stamp).slice(0, 24)})`);
+    }
+    return adopted;
+  }
+
+  /**
+   * Fold one already-prepared body at a SAFE FOREGROUND BOUNDARY.
+   *
+   * The soft-threshold path prepares in the background and never waits for a model;
+   * this is the other half — the fast transaction that applies a ready body between
+   * steps. No model call happens here, so a turn pays only the commit.
+   * @param agent - the agent at the boundary (inside its turn).
+   * @param signal - the turn signal.
+   * @returns the compaction result, or null when nothing is ready.
+   */
+  async _commitBackgroundAtBoundary(agent, signal) {
+    const session = agent?.session;
+    if (session === undefined || session === null) return null;
+    const job = this.backgroundJobs?.get(session.id);
+    if (job === undefined) return null;
+    const entry = job.next();
+    if (entry === undefined) return null;
+    const spec = await this._proactiveSpec(agent);
+    if (spec === undefined) return null;
+    const committed = await this._commitBackgroundBody(agent, session, entry, job, spec, "current-turn", signal);
+    if (committed === true) {
+      const measured = this.ctx.tokenMeter.measure(session).totalTokens;
+      job.observe(measured);
+      this.preparedBodies?.forget(session.id, entry.key);
+      if (job.done) {
+        this._settleBackground(session, "floor reached", {
+          phase: "done",
+          message: `background job finished: reclaimed ${job.reclaimed}/${job.targetTokens} tokens`,
+          details: { tokens: measured }
+        });
+      }
+    }
+    return committed === true ? entry : null;
+  }
+
+  /**
+   * Schedule background preparation for the ordinary soft-threshold crossing.
+   *
+   * This is what the step boundary calls instead of a blocking sweep: the model
+   * calls run detached, the turn continues, and the next boundary folds whatever is
+   * ready. The reclaim target is FIXED here (one share below the threshold) and
+   * handed to the job, so consecutive ticks continue the same promise instead of
+   * re-pricing a new one.
+   * @param agent - the agent whose turn is starting.
+   * @returns nothing; work continues in the background.
+   */
+  _schedulePressure(agent) {
+    if (this.config.auto !== true) return;
+    const session = agent?.session;
+    if (session === undefined || session === null) return;
+    if (this.proactive?.hasActive(session.id) === true) return;
+    this._backgroundCompact(agent);
+  }
+
   /**
    * Register `lcm_compact` as a tool on this row.
    *
@@ -2008,6 +2119,15 @@ export class LcmCompactionEngine extends CompactionEngine {
         stamp
       });
       job.observe(measurement.totalTokens);
+      // ADOPT what a previous process already paid for. Each body is re-verified
+      // against the span as it is NOW (its key hashes the message bodies), so a body
+      // whose span moved is dropped while its siblings survive.
+      const restored = this._restorePreparedBodies(session, job, routeKey, stamp);
+      if (restored > 0) {
+        this.logCompaction(session, "compaction/background", "info", `background job restored ${restored} prepared body(ies)`, {
+          mode: "background", phase: "restored", restored, floor: job.floorTokens, route: routeKey
+        });
+      }
       // Its own cancellation: the host tells us the user is speaking, and the job must
       // stop paying for a summary nobody is waiting for.
       job.abort = new AbortController();
@@ -2113,7 +2233,41 @@ export class LcmCompactionEngine extends CompactionEngine {
     // The generation is ABORTABLE: the host tells us the moment the user speaks, and a
     // summary nobody is waiting for must not keep a model call busy.
     const epoch = job.epoch;
-    const ahead = await this.summarizeLeafAhead(agent, range.start, range.end, job.abort?.signal);
+    // LEAF HARD DEADLINE. The host's stream watchdog bounds a silent connection; it
+    // does not bound a leaf that keeps dripping deltas forever, and a background leaf
+    // nobody is waiting for must not outlive a whole sweep. The ceiling is the
+    // existing `fullSweepMaxSeconds` (no new knob): one leaf taking longer than an
+    // entire sweep is a sick call, not a slow one.
+    const leafDeadlineMs = Math.max(1, this.config.fullSweepMaxSeconds) * 1000;
+    const leafController = new AbortController();
+    const relayAbort = () => leafController.abort(job.abort?.signal?.reason);
+    if (job.abort?.signal?.aborted === true) relayAbort();
+    else job.abort?.signal?.addEventListener?.("abort", relayAbort, { once: true });
+    let leafTimedOut = false;
+    const timer = setTimeout(() => {
+      leafTimedOut = true;
+      leafController.abort(new Error("leaf hard deadline exceeded"));
+    }, leafDeadlineMs);
+    if (typeof timer.unref === "function") timer.unref();
+    let ahead;
+    try {
+      ahead = await this.summarizeLeafAhead(agent, range.start, range.end, leafController.signal);
+    } catch (error) {
+      job.abort?.signal?.removeEventListener?.("abort", relayAbort);
+      // LAYERED: a leaf deadline is a failure of THIS leaf, not of the job's plan and
+      // not of the batch. The already-queued bodies stay usable, and the retry budget
+      // - not a fresh spin - decides whether another attempt is worth it.
+      engineDebug(this.config, `background leaf stopped [${leafTimedOut ? "leaf_deadline" : classifyCompactionFailure(error).layer}]: ${describeError(error)}`);
+      job.fail();
+      this.logCompaction(session, "compaction/background", "warn", `background leaf failed: ${describeError(error)}`, {
+        mode: "background", phase: "leaf-error", layer: leafTimedOut ? "leaf" : classifyCompactionFailure(error).layer,
+        start: range.start, end: range.end, failures: job.failures, queued: job.entries.size
+      });
+      return false;
+    } finally {
+      clearTimeout(timer);
+      job.abort?.signal?.removeEventListener?.("abort", relayAbort);
+    }
     if (ahead === undefined || ahead === null) return;
     // A body that came back AFTER the job was replaced or invalidated belongs to a job
     // nobody will commit: landing it would hand a stale summary to a new configuration.
@@ -2134,6 +2288,9 @@ export class LcmCompactionEngine extends CompactionEngine {
     }
     const queued = job.add({ key, start: range.start, end: range.end, shadowedTokens: spanTokens, compiled: ahead.compiled });
     if (queued === false) return false;
+    // DURABLE: the body is written to disk before it is queued for commit, so a
+    // reload can adopt it instead of reporting a lost preparation.
+    this.preparedBodies?.save(session.id, { key, start: range.start, end: range.end, shadowedTokens: spanTokens, compiled: ahead.compiled });
     this.logCompaction(session, "compaction/background", "info", `background leaf prepared: seqs ${range.start}-${range.end} (~${spanTokens} tokens)`, {
       mode: "background",
       phase: "generate",
@@ -2162,7 +2319,7 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param spec - the priced compaction spec.
    * @returns true when committed, false when the body was stale, undefined on error.
    */
-  async _commitBackgroundBody(agent, session, entry, job, spec) {
+  async _commitBackgroundBody(agent, session, entry, job, spec, owner = null, signal) {
     const before = this.ctx.tokenMeter.measure(session).totalTokens;
     // The selection is re-planned with the CURRENT configuration before anything is
     // committed. `selected-span` re-validates identity, membership and pricing, but not
@@ -2203,12 +2360,12 @@ export class LcmCompactionEngine extends CompactionEngine {
       // agent is not idle (`dsh-agent-loop/lib/index.js:205`) and latches a wake, which is
       // exactly the "the user is back" signal. The body is already paid for, so what runs
       // inside is a short transaction, never a model call.
-      const commit = () => this.compactRegion(entry.start, entry.end, agent, undefined, entry.compiled, {
-        // OWNER `null`, not "current-turn". An idle agent has no open turn (the host
-        // ends it before it reports idle), so the turn-enclosed shape throws here —
-        // and `null` also states the constraint this path depends on: a background
-        // commit may only happen BETWEEN turns.
-        owner: null,
+      const commit = () => this.compactRegion(entry.start, entry.end, agent, signal, entry.compiled, {
+        // OWNER `null` at IDLE: an idle agent has no open turn (the host ends it
+        // before it reports idle), so the turn-enclosed shape throws there — and
+        // `null` also states that constraint. At a step boundary the turn IS open,
+        // so the caller passes `"current-turn"` and the same transaction runs there.
+        owner,
         // The body was generated before this transaction; only THIS span must be
         // unchanged, not the whole surface.
         stability: "selected-span",
@@ -2218,7 +2375,11 @@ export class LcmCompactionEngine extends CompactionEngine {
           await this.ctx.sessions.flush(session);
         }
       });
-      const result = typeof agent.runMaintenance === "function" ? await agent.runMaintenance(commit) : await commit();
+      // The idle gate exists to wait for "no turn in flight". At a step boundary we are
+      // already inside the turn, and that gate would refuse exactly what we want.
+      const result = owner !== null
+        ? await commit()
+        : (typeof agent.runMaintenance === "function" ? await agent.runMaintenance(commit) : await commit());
       const after = this.ctx.tokenMeter.measure(session).totalTokens;
       const net = Math.max(0, before - after);
       job.credit(net);
@@ -2373,7 +2534,10 @@ export class LcmCompactionEngine extends CompactionEngine {
         if (this.shouldSweepOnIdle(agent.session, signal)) {
           return this.compactPressure(agent, agent.session.requestHeader(), signal, false, { force: true });
         }
-        return this.compactPressure(agent, agent.session.requestHeader(), signal, false);
+        // THE ORDINARY SOFT CROSSING: price and schedule, never wait. `defer` keeps
+        // every guard in `compactPressure` (route pricing, threshold, the floor this
+        // pass would owe, the stall hold) and moves only the model calls off the turn.
+        return this.compactPressure(agent, agent.session.requestHeader(), signal, false, { defer: true });
       }
           case "context-overflow": {
       const meter = this.ctx.tokenMeter;
@@ -2542,7 +2706,7 @@ export class LcmCompactionEngine extends CompactionEngine {
    *   ERROR rather than a quiet `null`: a refused model switch must report why.
    * @returns the last compaction result, or `null` when nothing was needed.
    */
-  async compactPressure(agent, header, signal, requireBelowThreshold, { force = false } = {}) {
+  async compactPressure(agent, header, signal, requireBelowThreshold, { force = false, defer = false } = {}) {
     const target = header?.config;
     if (target === undefined || target.provider.length === 0 || target.model.length === 0) return null;
     const policy = resolveTargetPolicy(this.config, target);
@@ -2764,6 +2928,32 @@ export class LcmCompactionEngine extends CompactionEngine {
         softSeconds: this.config.fullSweepSoftSeconds
       }
     );
+    // DEFERRED (the ordinary soft crossing): every guard above has run - the route is
+    // priceable, the threshold is crossed, the stall hold is armed - and the work is
+    // handed to the background job at the SAME floor this pass would have worked to.
+    // The turn gets no model call; later boundaries fold what is ready.
+    if (defer === true && sweep) {
+      this.pendingFloors?.set(agent.session.id, {
+        floorTokens: sweepFloorTokens,
+        at: Date.now(),
+        routeIdentity: JSON.stringify({ request: targetKey, summary: resolveSummarizationTarget(this.config, agent).provider + "/" + resolveSummarizationTarget(this.config, agent).model }),
+        stamp: this.backgroundStamp()
+      });
+      trace.settle("compaction/partial", "warn", "pressure deferred to background preparation", {
+        mode: "sweep",
+        stop: "deferred",
+        floor: sweepFloorTokens,
+        target: sweepTargetTokens,
+        tokens: measurement.totalTokens,
+        threshold: spec.thresholdTokens,
+        targetMet: false,
+        floorKept: true,
+        layer: "batch",
+        deferred: true
+      });
+      this._schedulePressure(agent);
+      return null;
+    }
     return await this.runCompactionPasses(agent, signal, {
       mode: "sweep",
       // The one-shot terminal writer for this pass.
