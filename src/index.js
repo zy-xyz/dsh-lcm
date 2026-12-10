@@ -22,7 +22,7 @@ import { COMPILER_REV, estimateEntryTokens, isCheckpointSource, renderEventBody 
 import { resolveEventAt, sessionEvents } from "./events.js";
 import { describeError, engineDebug, engineLog, sinkLine } from "./debug.js";
 import { boundText, redactSecrets } from "./redact.js";
-import { DecisionLedger, diagnosticField, objectTag, sessionTag } from "./diagnostics.js";
+import { DecisionLedger, diagnosticField, nextDecisionId, objectTag, sessionTag } from "./diagnostics.js";
 import {
   TargetPressureConfigError,
   resolveCompactSpec,
@@ -814,7 +814,6 @@ export class LcmCompactionEngine extends CompactionEngine {
      * Observability only - nothing below reads it to make a decision.
      */
     this.diagnostics = new DecisionLedger();
-    this.decisionSeq = 0;
     /** session id -> the decision id its background job was started under. */
     this.decisionByJob = new Map();
     /** Threshold-approach reminder state: key = session + route, value = fired-at ms. */
@@ -898,8 +897,10 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @returns the id, e.g. `d1a`.
    */
   nextDecisionId() {
-    this.decisionSeq = (this.decisionSeq ?? 0) + 1;
-    return "d" + this.decisionSeq.toString(36);
+    // PROCESS-WIDE, not per instance: several engines are mounted at once (one per agent
+    // preset) and each used to start its own sequence at 1, so two sessions on two engines
+    // both emitted "d1" and a log reader could not tell them apart.
+    return nextDecisionId();
   }
 
   /**
@@ -947,7 +948,11 @@ export class LcmCompactionEngine extends CompactionEngine {
     const reason = diagnosticField(input?.reason);
     if (this.diagnostics === undefined) this.diagnostics = new DecisionLedger();
     const noted = this.diagnostics.note(key, decision, reason);
-    if (noted.log !== true) return undefined;
+    // A DECISION THAT ACTS ALWAYS GETS A ROW (and therefore an id). Aggregation exists to
+    // keep a per-step SKIP from flooding the log; suppressing a compact would mint an id
+    // the caller hands to a job whose parent row was never written, which is the same
+    // broken chain this id was added to close.
+    if (noted.log !== true && decision === "skip") return undefined;
     const decisionId = decision === "compact" ? this.nextDecisionId() : undefined;
     this.logCompaction(agent?.session, "compaction/pressure", "info",
       `pressure ${decision}: ${reason} (${noted.suppressed === 0 ? "first" : noted.suppressed + " repeated"})`,
@@ -2706,7 +2711,13 @@ export class LcmCompactionEngine extends CompactionEngine {
       // THE JOB'S DECISION ID: a background job outlives the boundary that started it,
       // so its leaves and commits carry the id of the decision that owed the floor.
       // Recorded here because this is the only place the job and the decision meet.
-      this.rememberDecision(session.id, this.nextDecisionId());
+      // REUSE THE DECISION THAT OWED THIS FLOOR. A deferred pressure crossing already
+      // wrote one; minting a second here silently overwrote it, so the pressure row could
+      // never be joined to the leaves and terminal it produced. An idle-origin job has no
+      // such decision and gets a fresh one; a re-triggered crossing writes a NEW id into
+      // the floor, so an old id is never recycled.
+      const inheritedDecision = typeof owed?.decisionId === "string" ? owed.decisionId : undefined;
+      this.rememberDecision(session.id, inheritedDecision ?? this.nextDecisionId());
       this.logCompaction(session, "compaction/job", "info", `background job started for floor ${sweepFloor}`,
         {
           decisionId: this.decisionFor(session.id),
@@ -3643,9 +3654,19 @@ export class LcmCompactionEngine extends CompactionEngine {
     // handed to the background job at the SAME floor this pass would have worked to.
     // The turn gets no model call; later boundaries fold what is ready.
     if (defer === true && sweep) {
+      // A job already in flight OWNS this debt: a second crossing while it runs must not
+      // relabel work that is already being paid for, so the floor keeps the id the running
+      // job reports. Only a crossing with no job behind it contributes its own new id.
+      const runningDecision = this.backgroundJobs?.get(agent.session.id) === undefined
+        ? undefined
+        : this.decisionFor(agent.session.id);
       this.pendingFloors?.set(agent.session.id, {
         floorTokens: sweepFloorTokens,
         at: Date.now(),
+        // THE DECISION THIS DEBT BELONGS TO. Without it the background job would mint its
+        // own id and the pressure row, the leaves it pays for and the terminal that closes
+        // it would sit in three unconnected chains (measured: d1 != d2).
+        decisionId: runningDecision ?? decisionId,
         routeIdentity: JSON.stringify({ request: targetKey, summary: resolveSummarizationTarget(this.config, agent).provider + "/" + resolveSummarizationTarget(this.config, agent).model }),
         stamp: this.backgroundStamp()
       });
@@ -3934,6 +3955,7 @@ export class LcmCompactionEngine extends CompactionEngine {
           } else {
             this.pendingFloors?.set(agent.session.id, {
               floorTokens: sweepFloorTokens,
+              decisionId,
               at: Date.now(),
               routeIdentity: JSON.stringify({ request: targetKey, summary: resolveSummarizationTarget(this.config, agent).provider + "/" + resolveSummarizationTarget(this.config, agent).model }),
               stamp: this.backgroundStamp()

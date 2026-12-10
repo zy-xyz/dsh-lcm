@@ -43,6 +43,10 @@ export function sessionTag(sessionId) {
  * needs: "the caller's expected engine" versus "the engine that answered". A WeakMap
  * keeps the tag off the object and lets it disappear with the instance.
  */
+
+/** Process-wide decision counter; see {@link nextDecisionId}. */
+let decisionSeq = 0;
+
 const OBJECT_TAGS = new WeakMap();
 let objectTagSeq = 0;
 export function objectTag(value) {
@@ -115,4 +119,18 @@ export class DecisionLedger {
   forget(key) {
     this.entries.delete(key);
   }
+}
+
+
+/**
+ * A fresh decision id, unique across EVERY engine in this process.
+ *
+ * The counter is module scope on purpose: a deployment mounts one engine per agent
+ * preset, and a per-instance counter let two of them emit the same id for two different
+ * decisions, which makes the log's main join key ambiguous exactly where it matters.
+ * @returns the id, e.g. `d1a`.
+ */
+export function nextDecisionId() {
+  decisionSeq = (decisionSeq % 0xffffff) + 1;
+  return "d" + decisionSeq.toString(36);
 }
