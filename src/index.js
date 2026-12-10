@@ -1128,6 +1128,15 @@ export class LcmCompactionEngine extends CompactionEngine {
     }
     this.flushLatch.set(session.id, { since: Date.now(), suppressed: 0 });
     engineDebug(this.config, `durability latch armed for ${session.id}: ${describeError(error)}`);
+    // Also a STRUCTURED row: without it the panel feed and the compaction/* chain have
+    // no explanation for a session that has silently stopped compacting, and "the
+    // engine went quiet" is exactly the state this latch creates.
+    this.logCompaction(session, "compaction/latch", "warn", `durability latch armed: ${describeError(error)}`, {
+      sessionTag: sessionTag(session.id),
+      phase: "armed",
+      suppressed: 0,
+      error: diagnosticField(describeError(error))
+    });
   }
 
   /**
@@ -1169,11 +1178,22 @@ export class LcmCompactionEngine extends CompactionEngine {
       // 1, 2, 4, 8 ...: the first failure speaks, then it doubles.
       if ((count & (count - 1)) === 0) {
         engineDebug(this.config, `durability probe failed (${count} suppressed attempt${count === 1 ? "" : "s"}): ${describeError(error)}; compaction stays off for this session until a flush completes`);
+        this.logCompaction(session, "compaction/latch", "warn", `durability probe failed: ${describeError(error)}`, {
+          sessionTag: sessionTag(session.id),
+          phase: "probe-failed",
+          suppressed: count,
+          error: diagnosticField(describeError(error))
+        });
       }
       return true;
     }
     this.flushLatch.delete(session.id);
     engineDebug(this.config, `durability latch released for ${session.id}: the probe flush completed; compaction resumes`);
+    this.logCompaction(session, "compaction/latch", "info", "durability latch released: the probe flush completed", {
+      sessionTag: sessionTag(session.id),
+      phase: "released",
+      suppressed: entry.suppressed
+    });
     return false;
   }
 
@@ -1961,6 +1981,7 @@ export class LcmCompactionEngine extends CompactionEngine {
             reason,
             terminal: true,
             reached,
+            decisionId: this.decisionFor(session.id),
             floorKept: options.keepFloor === true,
             floor: job.floorTokens,
             target: job.targetTokens,
@@ -2850,6 +2871,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       job.fail();
       this.logCompaction(session, "compaction/background", "warn", `background leaf failed: ${describeError(error)}`, {
         mode: "background", phase: "leaf-error", layer: leafTimedOut ? "leaf" : classifyCompactionFailure(error).layer,
+        decisionId: this.decisionFor(session.id),
         start: range.start, end: range.end, failures: job.failures, queued: job.entries.size
       });
       return false;

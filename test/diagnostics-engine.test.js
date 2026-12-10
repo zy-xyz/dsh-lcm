@@ -67,3 +67,30 @@ test("T70-6 the pressure chain reaches the structured log with or without a sess
   assert.equal(again[0].details.repeatCount, 2, "and it reports the repeat count");
   assert.equal(again[0].details.suppressed, 1);
 });
+test("T72-1 a durability latch is visible in the STRUCTURED chain, not only the debug line", { skip }, async () => {
+  const { Context, Session, TokenMeter, LcmCompactionEngine } = H;
+  const ctx = new Context();
+  ctx.provide("llm");
+  ctx.set("llm", { imageRequestPricing() { return undefined; }, async resolveModelInfo() { return { context: { contextWindow: 1048576 }, defaultMaxTokens: 65536 }; } });
+  let failing = true;
+  ctx.provide("sessions");
+  ctx.set("sessions", { flush: async () => { if (failing) throw new Error("simulated storage outage"); } });
+  new TokenMeter(ctx, {});
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, thresholdRatio: 0.55, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
+  const session = Session.create("t72-latch", [
+    { type: "system/message", seq: 0, time: 1, data: { turn: 1, step: 1, message: H.llm.createSystemMessage("sys") }, surfaceOp: "append" },
+    { type: "request/header", seq: 1, time: 2, data: { header: { config: { provider: "p", model: "m", maxTokens: 4096 } }, reason: "initial" } }
+  ]);
+  const agent = { session, ctx, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  engine._latchFlushFailure(session, new Error("boom"));
+  await engine._flushGate(agent);
+  failing = false;
+  await engine._flushGate(agent);
+  const { readLogs } = await import("../src/log-store.js");
+  const rows = readLogs({ scope: "session", sessionId: session.id, limit: 50 }).entries.filter((row) => row.event === "compaction/latch");
+  assert.equal(rows.length, 3, "armed, probe-failed and released each get a row, got " + rows.length);
+  const phases = rows.map((row) => row.details.phase).sort();
+  assert.deepEqual(phases, ["armed", "probe-failed", "released"]);
+  for (const row of rows) assert.match(String(row.details.sessionTag), /^[0-9a-f]{8}$/u);
+  assert.equal(rows[1].details.suppressed, 1, "the probe attempt count is recorded");
+});
