@@ -228,6 +228,40 @@ export function consume(state, key, now) {
   state.set(key, { armed: true, lastSent });
 }
 
+/**
+ * Rebuild the approach state from DURABLE V4 rows after a restart or plugin reload.
+ *
+ * The in-memory Map resets when the process does, which would let a session welded
+ * just under the threshold receive a SECOND reminder for the approach that already
+ * spoke (the wall-clock floor anchors on a lastSent that no longer exists). The
+ * durable record of every sent notice is its admitted user/message row carrying
+ * source.form = "pressure-notice"; the row's event time is the send instant.
+ *
+ * Only user/message rows with that exact form are read, and only their TIME is used
+ * — the notice body is never parsed, so the rebuild cannot import session content.
+ * The latest row per key wins, and the approach is marked armed: if the level has
+ * actually fallen below the release boundary, the next shouldNotice disarms it.
+ * @param state - per-engine notice state to hydrate into.
+ * @param key - the session + route identity the rows belong to.
+ * @param rows - durable session events (any superset shape is fine; only
+ *   user/message rows with the pressure-notice source form are read).
+ */
+export function hydrateFromDurableRows(state, key, rows) {
+  let latest = undefined;
+  for (const row of rows) {
+    if (row?.type !== "user/message") continue;
+    const source = row?.data?.source;
+    if (source?.form !== "pressure-notice") continue;
+    if (typeof row.time !== "number" || !Number.isFinite(row.time)) continue;
+    if (latest === undefined || row.time > latest) latest = row.time;
+  }
+  if (latest === undefined) return;
+  const current = state.get(key);
+  // A live state that already knows a LATER send must not go backwards.
+  if (current !== undefined && (current.lastSent ?? 0) >= latest) return;
+  state.set(key, { armed: true, lastSent: latest });
+}
+
 /** Whether one reminder was already armed for this key (test/diagnostic aid). */
 export function isArmed(state, key) {
   return state.get(key)?.armed === true;

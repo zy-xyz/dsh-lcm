@@ -38,7 +38,7 @@ import { assertNoActiveCompaction, compactSurfaceRegion, compileRegionLeaf, prep
 import { ProactiveCompaction, ProactiveError, proactiveRoot } from "./proactive.js";
 import { EmphasisError } from "./emphasis.js";
 import { defineCompactTool, renderJob, renderOffer } from "./proactive-tool.js";
-import { consume as consumeNotice, newNoticeState, noticeText, shouldNotice } from "./pressure-notice.js";
+import { consume as consumeNotice, hydrateFromDurableRows, newNoticeState, noticeText, shouldNotice } from "./pressure-notice.js";
 import { SUMMARY_SKELETON, isEngineNoticeMessage, summarizeLeaf } from "./summarize.js";
 import { HOT_KEYS, hotKeysFor, overlayFor, registerLiveConsumer } from "./live.js";
 import { sessionFiles } from "./insight.js";
@@ -808,6 +808,8 @@ export class LcmCompactionEngine extends CompactionEngine {
     this.flushLatch = new Map();
     /** Threshold-approach reminder state: key = session + route, value = fired-at ms. */
     this.pressureNotices = newNoticeState();
+    // Approach keys already hydrated from the durable V4 rows this process has seen.
+    this.pressureNoticesHydrated = new Set();
     /** session id → the `turn/end` instant whose idle gap was already swept. */
     this.idleSweptAt = new Map();
     /** Armed nightly timer; always scheduled so the panel toggle needs no restart. */
@@ -1200,6 +1202,14 @@ export class LcmCompactionEngine extends CompactionEngine {
         const route = target.provider + "/" + target.model;
         const key = agent.session.id + "\u0000" + route;
         const now = Date.now();
+        // t61: the notice state resets with the process, but the DURABLE record of a
+        // sent notice is its admitted user/message row. Hydrate once per key from the
+        // session log so a restarted engine does not re-fire for the approach that
+        // already spoke (the wall-clock floor anchors on the persisted send time).
+        if (!this.pressureNoticesHydrated.has(key)) {
+          this.pressureNoticesHydrated.add(key);
+          hydrateFromDurableRows(this.pressureNotices, key, agent.session.log);
+        }
         if (!shouldNotice(this.pressureNotices, key, measured, spec.thresholdTokens, now, this.config.pressureNoticeBand)) return decision;
         // TRUE copy: "scheduled" only when the engine really has work arranged
         // (active background job, owed floor). Otherwise the text says the sweep
