@@ -1133,6 +1133,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     // engine went quiet" is exactly the state this latch creates.
     this.logCompaction(session, "compaction/latch", "warn", `durability latch armed: ${describeError(error)}`, {
       sessionTag: sessionTag(session.id),
+      decisionId: this.decisionFor(session.id),
       phase: "armed",
       suppressed: 0,
       error: diagnosticField(describeError(error))
@@ -1180,6 +1181,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         engineDebug(this.config, `durability probe failed (${count} suppressed attempt${count === 1 ? "" : "s"}): ${describeError(error)}; compaction stays off for this session until a flush completes`);
         this.logCompaction(session, "compaction/latch", "warn", `durability probe failed: ${describeError(error)}`, {
           sessionTag: sessionTag(session.id),
+          decisionId: this.decisionFor(session.id),
           phase: "probe-failed",
           suppressed: count,
           error: diagnosticField(describeError(error))
@@ -1191,6 +1193,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     engineDebug(this.config, `durability latch released for ${session.id}: the probe flush completed; compaction resumes`);
     this.logCompaction(session, "compaction/latch", "info", "durability latch released: the probe flush completed", {
       sessionTag: sessionTag(session.id),
+      decisionId: this.decisionFor(session.id),
       phase: "released",
       suppressed: entry.suppressed
     });

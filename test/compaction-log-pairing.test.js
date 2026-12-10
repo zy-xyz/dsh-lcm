@@ -182,3 +182,35 @@ test("a manual /compact cancelled mid-pass settles as ABORTED", async () => {
   await assert.rejects(w.engine.compactNow(agent, undefined, "cmd-cancel"), (error) => error?.code === "cancelled" || /cancel/iu.test(String(error?.message)));
   assertPaired(w.entries(), "compaction/aborted");
 });
+
+// ── the diagnostic chain never impersonates a pass pair ────────────────────
+// t70/t74 added side-channel events (pressure, leaf, job, latch, tool-rejected). They
+// exist to explain a decision, not to open or close a compaction pass: if one of them
+// were ever counted as a start or a terminal, every reader that pairs events would
+// report two passes for one.
+const DIAGNOSTIC_EVENTS = [
+  "compaction/pressure",
+  "compaction/job",
+  "compaction/leaf",
+  "compaction/latch",
+  "compaction/tool-rejected"
+];
+
+test("the diagnostic events never count as a start or a terminal", async () => {
+  const w = world();
+  await w.auto();
+  const entries = w.entries();
+  assertPaired(entries, "compaction/finish");
+  for (const entry of entries) {
+    if (!String(entry.event).startsWith("compaction/")) continue;
+    assert.equal(
+      entry.event === "compaction/start" || TERMINALS.includes(entry.event) || DIAGNOSTIC_EVENTS.includes(entry.event),
+      true,
+      "unexpected session-scope event in the compaction vocabulary: " + entry.event
+    );
+  }
+  const sideChannel = entries.filter((entry) => DIAGNOSTIC_EVENTS.includes(entry.event));
+  for (const entry of sideChannel) {
+    assert.notEqual(entry.details?.terminal, true, "a side-channel row must never claim a terminal");
+  }
+});

@@ -94,3 +94,89 @@ test("T72-1 a durability latch is visible in the STRUCTURED chain, not only the 
   for (const row of rows) assert.match(String(row.details.sessionTag), /^[0-9a-f]{8}$/u);
   assert.equal(rows[1].details.suppressed, 1, "the probe attempt count is recorded");
 });
+test("T74-1 every terminal phase is joinable by decisionId", { skip }, async () => {
+  const { Context, Session, TokenMeter, LcmCompactionEngine } = H;
+  const ctx = new Context();
+  ctx.provide("llm");
+  ctx.set("llm", { imageRequestPricing() { return undefined; }, async resolveModelInfo() { return { context: { contextWindow: 1048576 }, defaultMaxTokens: 65536 }; } });
+  ctx.provide("sessions");
+  ctx.set("sessions", { flush: async () => {} });
+  new TokenMeter(ctx, {});
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, thresholdRatio: 0.55, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
+  const { readLogs } = await import("../src/log-store.js");
+  const phases = ["done", "yielded", "stalled", "no-range", "invalidated", "cancelled", "error"];
+  const seen = [];
+  for (const [index, phase] of phases.entries()) {
+    const session = Session.create("t74-term-" + index, [
+      { type: "system/message", seq: 0, time: 1, data: { turn: 1, step: 1, message: H.llm.createSystemMessage("sys") }, surfaceOp: "append" },
+      { type: "request/header", seq: 1, time: 2, data: { header: { config: { provider: "p", model: "m", maxTokens: 4096 } }, reason: "initial" } }
+    ]);
+    const decision = engine.nextDecisionId();
+    engine.rememberDecision(session.id, decision);
+    engine.backgroundJobs = engine.backgroundJobs ?? new Map();
+    engine.backgroundJobs.set(session.id, { floorTokens: 100, targetTokens: 50, reclaimed: 0, failures: 0, routeKey: "s/m", stamp: 1, epoch: 0, terminal: false, abort: new AbortController() });
+    engine._settleBackground(session, "test " + phase, { phase });
+    const rows = readLogs({ scope: "session", sessionId: session.id, limit: 20 }).entries.filter((row) => row.event === "compaction/background" && row.details.terminal === true);
+    assert.equal(rows.length, 1, phase + " writes exactly one terminal row");
+    assert.equal(rows[0].details.decisionId, decision, phase + " terminal carries the decision id");
+    assert.equal(rows[0].details.phase, phase);
+    assert.equal(JSON.stringify(rows[0].details).includes(session.id), false, phase + " details carry no raw session id");
+    seen.push(rows[0].details.decisionId);
+  }
+  assert.equal(new Set(seen).size, phases.length, "each terminal keeps its own decision, never a shared placeholder");
+});
+
+test("T74-2 a settled job with no decision is marked unavailable, not given a new id", { skip }, async () => {
+  const { Context, Session, TokenMeter, LcmCompactionEngine } = H;
+  const ctx = new Context();
+  ctx.provide("llm");
+  ctx.set("llm", { imageRequestPricing() { return undefined; }, async resolveModelInfo() { return { context: { contextWindow: 1048576 }, defaultMaxTokens: 65536 }; } });
+  ctx.provide("sessions");
+  ctx.set("sessions", { flush: async () => {} });
+  new TokenMeter(ctx, {});
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, thresholdRatio: 0.55, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
+  const session = Session.create("t74-nodecision", [
+    { type: "system/message", seq: 0, time: 1, data: { turn: 1, step: 1, message: H.llm.createSystemMessage("sys") }, surfaceOp: "append" },
+    { type: "request/header", seq: 1, time: 2, data: { header: { config: { provider: "p", model: "m", maxTokens: 4096 } }, reason: "initial" } }
+  ]);
+  engine.backgroundJobs = new Map([[session.id, { floorTokens: 1, targetTokens: 1, reclaimed: 0, failures: 0, routeKey: "s/m", stamp: 1, epoch: 0, terminal: false, abort: new AbortController() }]]);
+  engine._settleBackground(session, "nothing owed", { phase: "no-range" });
+  const { readLogs } = await import("../src/log-store.js");
+  const row = readLogs({ scope: "session", sessionId: session.id, limit: 20 }).entries.find((entry) => entry.event === "compaction/background");
+  assert.equal(row.details.decisionId, "unavailable", "an unknown decision is declared, never invented");
+  assert.match(String(row.details.decisionId), /^unavailable$/u);
+});
+test("T74-3 failed probes are bounded and every latch row joins a decision", { skip }, async () => {
+  const { Context, Session, TokenMeter, LcmCompactionEngine } = H;
+  const ctx = new Context();
+  ctx.provide("llm");
+  ctx.set("llm", { imageRequestPricing() { return undefined; }, async resolveModelInfo() { return { context: { contextWindow: 1048576 }, defaultMaxTokens: 65536 }; } });
+  let failing = true;
+  ctx.provide("sessions");
+  ctx.set("sessions", { flush: async () => { if (failing) throw new Error("outage: Authorization: Bearer abc123def456ghi789"); } });
+  new TokenMeter(ctx, {});
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, thresholdRatio: 0.55, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
+  const session = Session.create("t74-probe", [
+    { type: "system/message", seq: 0, time: 1, data: { turn: 1, step: 1, message: H.llm.createSystemMessage("sys") }, surfaceOp: "append" },
+    { type: "request/header", seq: 1, time: 2, data: { header: { config: { provider: "p", model: "m", maxTokens: 4096 } }, reason: "initial" } }
+  ]);
+  const agent = { session, ctx, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  engine.rememberDecision(session.id, "d-latch");
+  engine._latchFlushFailure(session, new Error("outage: Authorization: Bearer abc123def456ghi789"));
+  for (let attempt = 0; attempt < 7; attempt += 1) await engine._flushGate(agent);
+  failing = false;
+  await engine._flushGate(agent);
+  const { readLogs } = await import("../src/log-store.js");
+  const rows = readLogs({ scope: "session", sessionId: session.id, limit: 50 }).entries.filter((row) => row.event === "compaction/latch");
+  const probes = rows.filter((row) => row.details.phase === "probe-failed");
+  // readLogs returns newest first, so the schedule reads backwards here.
+  assert.deepEqual(probes.map((row) => row.details.suppressed).reverse(), [1, 2, 4], "seven failed probes speak on 1/2/4 only");
+  assert.equal(rows.filter((row) => row.details.phase === "armed").length, 1);
+  assert.equal(rows.filter((row) => row.details.phase === "released").length, 1);
+  for (const row of rows) {
+    assert.equal(row.details.decisionId, "d-latch", "every latch row joins the decision that was running");
+    assert.equal(JSON.stringify(row.details).includes(session.id), false, "no raw session id");
+    assert.equal(JSON.stringify(row.details).includes("abc123def456ghi789"), false, "the token is redacted by the shared sink rules");
+  }
+  assert.equal(rows.length, 5, "1 armed + 3 bounded probes + 1 released, got " + rows.length);
+});
