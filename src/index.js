@@ -222,12 +222,15 @@ export function classifyCompactionFailure(error) {
   }
   if (error instanceof TargetPressureConfigError) return { layer: "config", code: code ?? "config" };
   if (name === "ManualCompactionError") {
-    // The manual path labels its own exit: busy/changed are lifecycle+commit, a
-    // summary/cancelled exit is the leaf layer, persistence is the commit layer.
-    if (code === "persistence") return { layer: "commit", code };
-    if (code === "changed") return { layer: "commit", code };
+    // The manual path labels its own exit: the CODE carries the stage the region
+    // transaction recorded (throwManualFailure), so the layer follows it — a
+    // commit-stage failure must not read as a leaf failure (t48's logs showed the
+    // generic wrapper line with no stage, and the two production failures could not
+    // be told apart).
+    if (code === "persistence" || code === "commit" || code === "changed") return { layer: "commit", code };
     if (code === "busy") return { layer: "lifecycle", code };
     if (code === "cancelled") return { layer: "cancel", code };
+    // "summary": the body was produced but did not fold — a leaf-stage outcome.
     return { layer: "leaf", code: code ?? "manual" };
   }
   if (code === "busy") return { layer: "lifecycle", code };
@@ -245,6 +248,21 @@ export function classifyCompactionFailure(error) {
     return { layer: "leaf", code: code ?? "leaf" };
   }
   return { layer: "unknown", code: code ?? "unknown" };
+}
+
+/**
+ * Render one ManualCompactionError for an operator line: the stage code, the
+ * original error identity, and the bounded cause chain — the parts t48's
+ * production logs lost when the wrapper's generic message was printed alone.
+ * Bounded by errorChain (cycle-safe, no depth explosion) and by the two-line
+ * format; it never prints session or message content, only error identities.
+ * @param error - the thrown value, usually a ManualCompactionError.
+ * @returns the diagnostic line.
+ */
+function describeManualCause(error) {
+  const code = typeof error?.code === "string" ? error.code : "manual";
+  const identity = [error?.name, error?.message].filter((part) => typeof part === "string" && part.length > 0).join(": ");
+  return `stage=${code} ${identity} <= ${errorChain(error)}`;
 }
 
 // ── shrink-retry wording ───────────────────────────────────────────────────
@@ -1013,7 +1031,10 @@ export class LcmCompactionEngine extends CompactionEngine {
           }
           return next();
         }
-        const message = describeError(error);
+        // A ManualCompactionError wraps the real fault: printing its generic message
+        // alone is how t48's two production failures became indistinguishable. The
+        // cause-aware line keeps stage, original identity, and the bounded chain.
+        const message = error?.name === "ManualCompactionError" ? describeManualCause(error) : describeError(error);
         // LAYERED on purpose: a step that failed because the transport went quiet and a
         // step that failed because the model wrote nothing usable read identically
         // before this, and they call for different actions (wait/retry vs inspect the
@@ -4291,8 +4312,9 @@ export class LcmCompactionEngine extends CompactionEngine {
           trace?.settle(
             cancelled ? "compaction/aborted" : "compaction/error",
             cancelled ? "warn" : "error",
-            cancelled ? "manual cancelled" : "manual failed: " + describeError(error),
-            { mode: "manual", stop: cancelled ? "cancelled" : "error" }
+            cancelled ? "manual cancelled" : "manual failed: " + (error?.name === "ManualCompactionError" ? describeManualCause(error) : describeError(error)),
+            { mode: "manual", stop: cancelled ? "cancelled" : "error",
+              ...error?.name === "ManualCompactionError" && typeof error.code === "string" ? { stage: error.code } : {} }
           );
           if (cancelled) throw new ManualCompactionError("cancelled", "manual compaction was cancelled", { cause: error });
           operationSignal.throwIfAborted();
