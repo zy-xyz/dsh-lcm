@@ -758,6 +758,21 @@ export class LcmCompactionEngine extends CompactionEngine {
     // Per-session stall hold: { tokens, until }. See compactPressure for why a hold
     // exists at all rather than re-deciding every step.
     this.stallBySession = new Map();
+    /**
+     * Sessions whose last durability flush FAILED: session id -> { since, suppressed }.
+     *
+     * The host keeps the in-memory session authoritative and its JSONL write buffer
+     * ordered, so a failed sessions.flush loses nothing and commits nothing durable -
+     * but it also means the surface already folded in memory. The host's own checkpoint
+     * policy is fail-closed at the model and tool boundaries, and this engine matches
+     * it: once a flush fails, nothing else is priced, generated or committed for that
+     * session until a PROBE flush at a safe boundary succeeds.
+     *
+     * Why the probe and not "the next commit's flush": with the engine stopped, a commit
+     * never happens, so a latch cleared only by a commit flush would never clear. The
+     * probe is what breaks the deadlock.
+     */
+    this.flushLatch = new Map();
     /** Threshold-approach reminder state: key = session + route, value = fired-at ms. */
     this.pressureNotices = newNoticeState();
     /** session id → the `turn/end` instant whose idle gap was already swept. */
@@ -964,6 +979,78 @@ export class LcmCompactionEngine extends CompactionEngine {
   }
 
   /**
+   * Record a failed durability flush for one session.
+   *
+   * Called from every path that can observe code === "persistence". Recording is
+   * idempotent: the first failure starts the suppression count and later ones only
+   * refresh the timestamp, so the 1/2/4/8 line counts elapsed attempts rather than
+   * whichever of the three commit paths happened to see it first.
+   * @param session - the session whose flush failed.
+   * @param error - the error the transaction surfaced.
+   */
+  _latchFlushFailure(session, error) {
+    if (session === undefined || session === null) return;
+    // A prototype-only engine (the test harnesses build those, and so does any subclass
+    // that does not run this constructor body) has no map yet. Creating it on first use
+    // keeps the guard in one place instead of asking every harness to know about it.
+    if (this.flushLatch === undefined) this.flushLatch = new Map();
+    const existing = this.flushLatch.get(session.id);
+    if (existing !== undefined) {
+      existing.at = Date.now();
+      return;
+    }
+    this.flushLatch.set(session.id, { since: Date.now(), suppressed: 0 });
+    engineDebug(this.config, `durability latch armed for ${session.id}: ${describeError(error)}`);
+  }
+
+  /**
+   * Whether this session is latched (synchronous; no probe).
+   *
+   * Every scheduling decision consults it, so nothing new is started while the last
+   * checkpoint is still only in memory.
+   * @param agent - the agent at a boundary.
+   * @returns true when the caller must not price, generate or commit.
+   */
+  _flushLatched(agent) {
+    const id = agent?.session?.id;
+    // No map means no failure was recorded by this instance: nothing to honour, and a
+    // prototype-only engine must not be silently disabled.
+    if (id === undefined || this.flushLatch === undefined) return false;
+    return this.flushLatch.has(id);
+  }
+
+  /**
+   * The safe-boundary PROBE: retry the flush that was failing, and lift the latch
+   * only when it succeeds.
+   *
+   * A failed probe is a no-op with doubling suppression - the same 1/2/4/8 shape the
+   * misconfigured-route warning uses - because a storage outage hits every step and one
+   * line per step is the noise that hides the outage.
+   * @param agent - the agent at the boundary.
+   * @returns true when this boundary must be skipped entirely.
+   */
+  async _flushGate(agent) {
+    const session = agent?.session;
+    if (session === undefined || session === null) return false;
+    const entry = this.flushLatch?.get(session.id);
+    if (entry === undefined) return false;
+    try {
+      await this.ctx.sessions.flush(session);
+    } catch (error) {
+      entry.suppressed += 1;
+      const count = entry.suppressed;
+      // 1, 2, 4, 8 ...: the first failure speaks, then it doubles.
+      if ((count & (count - 1)) === 0) {
+        engineDebug(this.config, `durability probe failed (${count} suppressed attempt${count === 1 ? "" : "s"}): ${describeError(error)}; compaction stays off for this session until a flush completes`);
+      }
+      return true;
+    }
+    this.flushLatch.delete(session.id);
+    engineDebug(this.config, `durability latch released for ${session.id}: the probe flush completed; compaction resumes`);
+    return false;
+  }
+
+  /**
    * Register automatic between-step pressure, model-switch pressure, and
    * model-request overflow recovery. `compactIfNeeded` and `compactPressure`
    * stay dynamically dispatched so subclass overrides are honored at event time.
@@ -983,6 +1070,12 @@ export class LcmCompactionEngine extends CompactionEngine {
       // listener must be a pass-through. It still sits in the chain (Cordis delivers
       // by scope ancestry), it just has nothing to say about the step.
       if (!this.ownsAgent(agent)) return next();
+      // DURABILITY LATCH (fail-closed, host checkpoint-policy shape): if the last flush
+      // failed, this boundary probes FIRST and does nothing else while it still fails -
+      // no pricing, no generation, no commit, and no notice claiming a sweep is on its
+      // way. Fresh pricing against a surface whose last checkpoint is not durable would
+      // only add another fold nobody can recover from.
+      if (await this._flushGate(agent)) return next();
       if (!signal.aborted) try {
         // THE SAFE BOUNDARY for a model-requested checkpoint. A tool call is always
         // inside a tool-call/result pair, and replacing a span that straddles the pair
@@ -1045,6 +1138,10 @@ export class LcmCompactionEngine extends CompactionEngine {
         // run's stderr, and "compaction silently never fires" looked exactly
         // like "compaction fired and failed" until this line existed.
         engineDebug(this.config, `step compaction failed [${failure.layer}/${failure.code}]: ${message}`);
+        // The serial commit paths (manual /compact and a one-leaf sweep) surface their
+        // durability failure here rather than in a catch of their own, so the latch is
+        // armed from the same classification the log line uses.
+        if (failure.layer === "commit" && failure.code === "persistence") this._latchFlushFailure(agent.session, error);
       }
       // ── threshold-approach engine notice ────────────────────────────────
       // The sweep is already priced above; this is the model-visible heads-up.
@@ -1929,6 +2026,7 @@ export class LcmCompactionEngine extends CompactionEngine {
   async _commitBackgroundAtBoundary(agent, signal) {
     const session = agent?.session;
     if (session === undefined || session === null) return null;
+    if (this._flushLatched(agent)) return null;
     if (!this.ownsAgent(agent)) return null;
     const job = this.backgroundJobs?.get(session.id);
     if (job === undefined) return null;
@@ -1965,6 +2063,7 @@ export class LcmCompactionEngine extends CompactionEngine {
    */
   _schedulePressure(agent) {
     if (this.config.auto !== true) return;
+    if (this._flushLatched(agent)) return;
     if (!this.ownsAgent(agent)) return;
     const session = agent?.session;
     if (session === undefined || session === null) return;
@@ -2114,6 +2213,8 @@ export class LcmCompactionEngine extends CompactionEngine {
     // agent's scope, and the replaced instance must not write a surface that now
     // belongs to its successor.
     if (!this.ownsAgent(agent)) return null;
+    // Latched: the last checkpoint did not reach the disk, so this boundary adds nothing.
+    if (this._flushLatched(agent)) return null;
     const proactive = this.proactive;
     const jobs = proactive?.takeCommitRequests(agent.session.id) ?? [];
     if (jobs.length === 0) return null;
@@ -2166,7 +2267,11 @@ export class LcmCompactionEngine extends CompactionEngine {
             const committedSoFar = jobs.slice(0, index).length;
             return `自动压缩进度：已压 ${committedSoFar + 1}/约${jobs.length} 片；累计回收 ~${job.pendingHeuristic} tokens（估算）；剩余原文保留。`;
           },
-          ...owner === null ? { flush: async () => { await this.ctx.sessions.flush(agent.session); } } : {}
+          // ALWAYS flush, whichever owner shape this boundary uses. The idle gate used to
+          // be the only caller that flushed, so a body committed at the pre-step boundary
+          // could count as reclaim while no part of it was on disk; the durability latch
+          // below could then never arm for the common case.
+          flush: async () => { await this.ctx.sessions.flush(agent.session); }
         });
         const after = this.ctx.tokenMeter.measure(agent.session).totalTokens;
         const net = Math.max(0, before - after);
@@ -2178,6 +2283,16 @@ export class LcmCompactionEngine extends CompactionEngine {
         // spans are independent, so they still get their chance.
         proactive.settleCommit(agent.session.id, job.id, { error });
         engineDebug(this.config, `model-requested commit failed [${classifyCompactionFailure(error).layer}]: ${describeError(error)}`);
+        if (error?.code === "persistence" || error?.cause?.code === "persistence") {
+          // FAIL-CLOSED: this loop used to CONTINUE to the next body after a durability
+          // failure, so two checkpoint folds could pile up in memory with neither on disk.
+          // One failure now ends the boundary; the remaining bodies stay scheduled and are
+          // retried after the probe clears the latch (or closed as stale by their identity
+          // check).
+          this._latchFlushFailure(agent.session, error);
+          engineDebug(this.config, "model-requested commit loop stopped: the checkpoint was not durable");
+          break;
+        }
       }
     }
     return result;
@@ -2206,6 +2321,9 @@ export class LcmCompactionEngine extends CompactionEngine {
   _backgroundCompact(agent) {
     const session = agent?.session;
     if (session === undefined || session === null) return;
+    // Nothing new is priced while the last checkpoint is still memory-only. The probe in
+    // the pre-step path lifts this; idle is only a starvation valve, never a resume.
+    if (this._flushLatched(agent)) return;
     // A MODEL-REQUESTED commit outranks an automatic job, and it runs even with
     // `auto` off: the conversation's owner asked for this one explicitly. The idle
     // gate is the second safe boundary — no turn is open, so the commit takes the
@@ -2744,6 +2862,9 @@ export class LcmCompactionEngine extends CompactionEngine {
         return false;
       }
       if (error?.code === "persistence") {
+        // ARM THE LATCH: the transaction closed in memory but nothing reached the disk, so
+        // the rest of this session's compaction stops until a probe flush succeeds.
+        this._latchFlushFailure(session, error);
         // The region transaction closed in memory, but its durability flush failed. Do not
         // re-attempt this body or credit it as durable reclaim; the next engine/session pass
         // must remeasure from its recovered surface.
@@ -2844,6 +2965,10 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @returns the latest compaction result, or `null` when none ran.
    */
   async compactIfNeeded(agent, trigger, signal) {
+    // FAIL-CLOSED for every trigger at once: pressure, model switch and overflow all run
+    // a commit, and a commit is exactly what must not happen while the previous one is
+    // not durable.
+    if (this._flushLatched(agent)) return null;
     const target = routedTarget(agent.session);
     engineDebug(this.config, `compactIfNeeded trigger=${trigger} target=${target === undefined ? "none" : target.provider + "/" + target.model} auto=${String(this.config.auto)}`);
     if (target === undefined) return null;
@@ -3874,6 +3999,10 @@ export class LcmCompactionEngine extends CompactionEngine {
       // still a paid summary of a span that is still on the surface, so it is salvaged
       // BEFORE the error is rethrown. (This was the defect: the collect ran after the
       // try/finally, so every throw path skipped it and the siblings were dropped.)
+      // A durability failure inside the batch arms the fail-closed latch too: this batch
+      // stops here (the throw below), and no LATER batch may price against a surface whose
+      // last checkpoint is not on disk.
+      if (error?.code === "persistence" || error?.cause?.code === "persistence") this._latchFlushFailure(agent.session, error);
       failure = error;
     } finally {
       // No new calls start once the batch has stopped; the ones already in flight are
