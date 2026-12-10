@@ -81,7 +81,7 @@ function world({ turns = 12, id, flushBehavior = "ok", summaryShape = "ok", clos
     auto: false, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400,
     summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false,
   });
-  const agent = { session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { session, ctx, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   return { engine, session, agent, calls, sessionsMock: ctx.get("sessions") ?? ctx.sessions };
 }
 

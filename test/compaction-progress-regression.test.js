@@ -79,7 +79,7 @@ function world({ turns = 12, id, extraConfig = {} } = {}) {
     fullSweepMaxPasses: 12, fullSweepMaxSeconds: 1,
     ...extraConfig
   });
-  const agent = { session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { session, ctx, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   return { engine, session, agent, calls };
 }
 
