@@ -16,7 +16,7 @@
 import { symbols } from "@deepseek-ai/cordis";
 import z from "@deepseek-ai/schemastery";
 import { CompactionEngine, ManualCompactionError } from "@deepseek-ai/dsh-compaction";
-import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, LlmError, createUserMessage } from "@deepseek-ai/dsh-llm";
+import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, LlmError, createUserMessage, errorChain } from "@deepseek-ai/dsh-llm";
 import { assertNever } from "@deepseek-ai/dsh-util-values";
 import { COMPILER_REV, estimateEntryTokens, isCheckpointSource, renderEventBody } from "./compiler.js";
 import { resolveEventAt, sessionEvents } from "./events.js";
