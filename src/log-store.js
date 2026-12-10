@@ -30,6 +30,8 @@ import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, s
 import os from "node:os";
 import path from "node:path";
 
+import { redactSecrets } from "./redact.js";
+
 /** The process-wide scope: startup, route failures, config changes. */
 export const LOG_SCOPE_PLUGIN = "plugin";
 /** The per-session scope: compaction lifecycle. */
@@ -148,41 +150,7 @@ export function sessionLogPath(id, home) {
   return path.join(logRoot(home), "sessions", digest + ".jsonl");
 }
 
-/**
- * Text-level credential shapes, scrubbed from EVERY string the store writes.
- *
- * Key-based redaction (`isSecretKey`) only works on structured details. A message is
- * free text — a route failure quotes an error, and that error may have been built
- * from a request whose URL or header carried a credential — so the same guarantee
- * has to hold for the string itself.
- *
- * The list is deliberately narrow: provider key prefixes, Bearer, and name=value for
- * the names that actually carry credentials. A broad "looks random" rule would eat
- * the token COUNTS this log exists to report ("400000 tokens, threshold 100000").
- * The word boundary matters: token matches, tokens does not.
- */
-const CREDENTIAL_PATTERNS = [
-  // name=value FIRST, and the optional scheme stays in the kept prefix: one pass turns
-  // "Authorization: Bearer sk-..." into "Authorization: Bearer [redacted]" instead of
-  // leaving a bare "Bearer" behind for the next rule to eat.
-  [/((?:authorization|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|token|secret|client[_-]?secret|password|passwd|set-cookie|cookie|credential)\b\s*[:=]\s*(?:Bearer\s+|Basic\s+)?)[^\s"',;]{1,}/giu, "$1[redacted]"],
-  // Then the header shape anywhere else in prose or a URL.
-  [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/gu, "$1[redacted]"],
-  [/\bsk-[A-Za-z0-9._-]{8,}/gu, "sk-[redacted]"],
-  [/\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{8,}/gu, "gh_[redacted]"],
-  [/\bxox[baprs]-[A-Za-z0-9-]{8,}/gu, "xox-[redacted]"]
-];
 
-/**
- * Scrub credential-shaped text from one string.
- * @param text - any string bound for the log.
- * @returns the scrubbed text.
- */
-function redactText(text) {
-  let out = text;
-  for (const [pattern, replacement] of CREDENTIAL_PATTERNS) out = out.replace(pattern, replacement);
-  return out;
-}
 
 /**
  * Drop secrets, truncate prose, and keep the shape JSON-safe.
@@ -197,7 +165,7 @@ function sanitize(value, depth) {
   if (typeof value === "string") {
     // Strings inside details are scrubbed by the same rule as a message: a stack line
     // copied into details[] is still free text.
-    const clean = redactText(value);
+    const clean = redactSecrets(value);
     return clean.length > MAX_DETAIL_CHARS ? clean.slice(0, MAX_DETAIL_CHARS - 1) + "…" : clean;
   }
   if (typeof value !== "object") return undefined;
@@ -233,7 +201,7 @@ function normalize(entry) {
   const level = entry.level === "error" || entry.level === "warn" ? entry.level : "info";
   // Scrubbed BEFORE truncation: a credential cut in half by the length cap is still a
   // credential-shaped fragment, and the scrubber is the only thing that knows that.
-  const message = redactText(String(entry.message ?? ""));
+  const message = redactSecrets(String(entry.message ?? ""));
   sequence = (sequence + 1) % 0xffffff;
   const record = {
     // Sortable by construction, and unique across a restart because the random suffix
@@ -257,7 +225,7 @@ function normalize(entry) {
     record.sessionId = "unknown";
   }
   if (typeof entry.sessionTitle === "string" && entry.sessionTitle.length > 0) {
-    record.sessionTitle = redactText(entry.sessionTitle).slice(0, 120);
+    record.sessionTitle = redactSecrets(entry.sessionTitle).slice(0, 120);
   }
   const details = sanitize(entry.details, 0);
   if (details !== undefined && typeof details === "object" && Object.keys(details).length > 0) record.details = details;

@@ -15,6 +15,7 @@
 const SECRET_NAMES = [
   "api[_-]?key", "apikey", "access[_-]?key", "secret[_-]?key", "client[_-]?secret",
   "auth[_-]?token", "access[_-]?token", "refresh[_-]?token", "id[_-]?token", "token",
+  "set-cookie", "cookie", "credential", "credentials",
   "pass" + "word", "passwd", "pwd", "secret", "credential"
 ].join("|");
 
@@ -26,14 +27,14 @@ const SECRET_NAMES = [
  * and leave the token standing as a bare word. Then vendor prefixes, then name=value.
  */
 const SECRET_PATTERNS = Object.freeze([
-  [new RegExp("\\b(authorization)(\\s*[=:]\\s*)(?:[A-Za-z]+\\s+)?[^\\s\\x22\\x27&,;)\\x5D]{3,}", "giu"), "$1$2<redacted>"],
-  [new RegExp("\\b(bearer)\\s+[A-Za-z0-9._~+/=-]{6,}", "giu"), "$1 <redacted>"],
-  [/\b(sk|rk|pk)-[A-Za-z0-9_-]{8,}/gu, "$1-<redacted>"],
-  [/\b(gh[pousr]|github_pat)_[A-Za-z0-9_]{8,}/gu, "$1-<redacted>"],
-  [/\bxox[baprs]-[A-Za-z0-9-]{8,}/gu, "xox-<redacted>"],
-  [/\b(AKIA|ASIA)[0-9A-Z]{12,}/gu, "$1<redacted>"],
-  [new RegExp("\\b(" + SECRET_NAMES + ")(\\s*[=:]\\s*)[\\x22\\x27]?[^\\s\\x22\\x27&,;)\\x5D]{3,}", "giu"), "$1$2<redacted>"],
-  [/(\/\/)[^\s/:@]+:[^\s/@]+@/gu, "$1<redacted>@"]
+  [new RegExp("\\b(authorization)(\\s*[=:]\\s*)([A-Za-z]+\\s+)?[^\\s\\x22\\x27&,;)\\x5D]{3,}", "giu"), "$1$2$3[redacted]"],
+  [new RegExp("\\b(bearer)\\s+[A-Za-z0-9._~+/=-]{6,}", "giu"), "$1 [redacted]"],
+  [/\b(sk|rk|pk)-[A-Za-z0-9_-]{8,}/gu, "$1-[redacted]"],
+  [/\b(gh[pousr]|github_pat)_[A-Za-z0-9_]{8,}/gu, "$1-[redacted]"],
+  [/\bxox[baprs]-[A-Za-z0-9-]{8,}/gu, "xox-[redacted]"],
+  [/\b(AKIA|ASIA)[0-9A-Z]{12,}/gu, "$1[redacted]"],
+  [new RegExp("\\b(" + SECRET_NAMES + ")(\\s*[=:]\\s*)[\\x22\\x27]?[^\\s\\x22\\x27&,;)\\x5D]{3,}", "giu"), "$1$2[redacted]"],
+  [/(\/\/)[^\s/:@]+:[^\s/@]+@/gu, "$1[redacted]@"]
 ]);
 
 /**
