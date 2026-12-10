@@ -199,6 +199,8 @@ export class BackgroundCompactionJob {
     this.capacity = capacity;
     /** key → `{ key, start, end, shadowedTokens, compiled }`, oldest first. */
     this.entries = new Map();
+    /** Successful durable commits. Prepared-but-uncommitted leaves never count. */
+    this.commits = 0;
     /** Net tokens committed so far. */
     this.reclaimed = 0;
     /** Batches that produced no net reclaim, or threw: the spin guard. */
@@ -269,6 +271,7 @@ export class BackgroundCompactionJob {
    */
   credit(tokens) {
     this.reclaimed += Math.max(0, Math.trunc(tokens));
+    this.commits += 1;
   }
 
   /**

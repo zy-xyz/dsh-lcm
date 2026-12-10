@@ -2132,6 +2132,17 @@ export class LcmCompactionEngine extends CompactionEngine {
           // The body was written before this transaction; only ITS span must be
           // unchanged, exactly like the background commit and the parallel batch.
           stability: "selected-span",
+          // Same t50 wiring as the background commit: the marker renders this leaf as
+          // the one in flight, with the real meter figure measured just before the
+          // transaction — the settled net rides the ledger (settleCommit), and a
+          // failed transaction leaves no checkpoint (and no counter to roll back).
+          progress: (prepared) => {
+            // Same per-leaf accounting as the background commit: the meter difference
+            // the transaction is about to fold, plus the ledger's settled history.
+            const thisLeaf = Math.max(0, before - prepared.measurement.totalTokens)
+              + Math.max(0, (prepared.shadowedTokenCount ?? 0) - (prepared.compiled?.stats?.tokens ?? 0));
+            return `自动压缩进度：已压 1/约1 片；累计回收 ~${Math.max(0, thisLeaf)} tokens；剩余原文保留。`;
+          },
           ...owner === null ? { flush: async () => { await this.ctx.sessions.flush(agent.session); } } : {}
         });
         const after = this.ctx.tokenMeter.measure(agent.session).totalTokens;
@@ -2637,6 +2648,23 @@ export class LcmCompactionEngine extends CompactionEngine {
         // The body was generated before this transaction; only THIS span must be
         // unchanged, not the whole surface.
         stability: "selected-span",
+        // The t50 regression: without a progress callback the checkpoint carries no
+        // 自动压缩进度 marker and the panel's strip disappears. The line mirrors the
+        // sweep's shape, with the sweep's leaf estimate replaced by facts this path
+        // actually has: done counts SUCCESSFUL durable commits (this leaf is rendered
+        // as the one in flight; `job.credit` advances the counter only after this
+        // transaction resolves, so a failed or cancelled commit never grows it), and
+        // the prepared-but-uncommitted leaves ride separately — a prepared body is
+        // not a committed one. The reclaim is the meter-measured figure the sweep
+        // uses too; the per-leaf net lands in job.reclaimed after the transaction.
+        progress: (prepared) => {
+          // The sweep's accounting, one leaf at a time (index.js:4110-4112): the
+          // committed-so-far bank plus THIS leaf's meter-measured fold, read from the
+          // prepared measurement — never the span estimate.
+          const thisLeaf = Math.max(0, before - prepared.measurement.totalTokens)
+            + Math.max(0, (prepared.shadowedTokenCount ?? 0) - (prepared.compiled?.stats?.tokens ?? 0));
+          return `自动压缩进度：已压 ${job.commits + 1}/约${job.commits + 1 + job.entries.size} 片（另有 ${job.entries.size} 片已准备）；累计回收 ~${Math.max(0, job.reclaimed + thisLeaf)} tokens；剩余原文保留。`;
+        },
         // Persist before the job reports progress: a checkpoint that is not durable
         // must not count towards the target.
         flush: async () => {
