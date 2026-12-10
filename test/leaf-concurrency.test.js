@@ -123,7 +123,7 @@ function world({ turns = 24, leafConcurrency = 4, thresholdRatio = 0.05, gated =
     fullSweepMaxPasses: 12,
     ...extraConfig
   });
-  const agent = { session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   const releaseAll = () => {
     while (state.releases.length > 0) state.releases.shift()();
   };

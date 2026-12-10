@@ -13,6 +13,7 @@
  *
  * @module dsh-lcm
  */
+import { symbols } from "@deepseek-ai/cordis";
 import z from "@deepseek-ai/schemastery";
 import { CompactionEngine, ManualCompactionError } from "@deepseek-ai/dsh-compaction";
 import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, LlmError, createUserMessage } from "@deepseek-ai/dsh-llm";
@@ -910,6 +911,41 @@ export class LcmCompactionEngine extends CompactionEngine {
     return out;
   }
   /**
+   * Whether THIS engine is the compaction provider for `agent`.
+   *
+   * The host mounts one engine per agent preset — five `engine/start` lines in one
+   * second on a real profile — and Cordis delivers an event to every listener whose
+   * SCOPE ANCESTRY matches. Ancestry is not ownership: all five engines see the same
+   * agent, and without this check all five price it, fold it, and append their own
+   * threshold notice (measured: two identical notices 5 ms apart on one session).
+   *
+   * The answer comes from the agent's OWN scope: `agent.ctx.get("compaction")` is the
+   * provider the agent will actually use. That returns a traceable Proxy rather than
+   * the instance, so the comparison unwraps `symbols.original` — comparing the raw
+   * proxy is always false, which would quietly turn compaction off everywhere.
+   *
+   * FAILS CLOSED. An agent with no ctx, a scope with no provider, or a throwing
+   * lookup all mean "not mine". There is deliberately no "first engine wins" fallback:
+   * a wrong owner compacts a session nobody asked it to.
+   * @param agent - the agent the event names.
+   * @returns true only when this engine is that agent's compaction provider.
+   */
+  ownsAgent(agent) {
+    if (agent === undefined || agent === null) return false;
+    const scope = agent.ctx;
+    if (scope === undefined || scope === null || typeof scope.get !== "function") return false;
+    const unwrap = (value) => (value === undefined || value === null ? value : value[symbols.original] ?? value);
+    let provided;
+    try {
+      provided = scope.get("compaction");
+    } catch {
+      return false;
+    }
+    if (provided === undefined || provided === null) return false;
+    return unwrap(provided) === unwrap(this);
+  }
+
+  /**
    * Register automatic between-step pressure, model-switch pressure, and
    * model-request overflow recovery. `compactIfNeeded` and `compactPressure`
    * stay dynamically dispatched so subclass overrides are honored at event time.
@@ -925,6 +961,10 @@ export class LcmCompactionEngine extends CompactionEngine {
     };
     const disposers = [];
     disposers.push(ctx.on("agent/pre-step", async ({ agent, signal }, next) => {
+      // NOT MY AGENT: another engine row is the provider for this session, so this
+      // listener must be a pass-through. It still sits in the chain (Cordis delivers
+      // by scope ancestry), it just has nothing to say about the step.
+      if (!this.ownsAgent(agent)) return next();
       if (!signal.aborted) try {
         // THE SAFE BOUNDARY for a model-requested checkpoint. A tool call is always
         // inside a tool-call/result pair, and replacing a span that straddles the pair
@@ -1021,7 +1061,9 @@ export class LcmCompactionEngine extends CompactionEngine {
         const schedule = { scheduled, auto: this.config.auto === true };
         const notice = createUserMessage({
           content: [{ type: "text", text: noticeText(measured, spec.thresholdTokens, route, schedule) }],
-          source: { kind: "plugin", plugin: "compaction-lcm", form: "pressure-notice" }
+          // V4 producer kind: a retired plugin wrapper ("plugin") is rejected at
+          // session adoption, so the notice is attributed to this producer directly.
+          source: { kind: "plugin:compaction-lcm", form: "pressure-notice" }
         });
         consumeNotice(this.pressureNotices, key, now);
         engineDebug(this.config, `pressure notice attached: measured=${measured} threshold=${spec.thresholdTokens} route=${route} scheduled=${String(scheduled)}`);
@@ -1047,11 +1089,15 @@ export class LcmCompactionEngine extends CompactionEngine {
     // event is emitted synchronously right after the inbox change, which is exactly the
     // moment a summary nobody is waiting for must stop being paid for.
     disposers.push(ctx.on("agent/inbox/inserted", ({ agent }) => {
+      // A user message interrupts the OWNER's background job. Another engine has no
+      // job for this session to abort.
+      if (!this.ownsAgent(agent)) return;
       this._abortBackground(agent);
     }));
     disposers.push(ctx.on("agent/status", ({ agent, status }) => {
       if (status !== "idle") return;
       if (agent === undefined) return;
+      if (!this.ownsAgent(agent)) return;
       this.overflowRetries.delete(agent);
       // ── the idle continuation ───────────────────────────────────────────
       // A sweep that stops on its soft target leaves the session still over
@@ -1100,6 +1146,8 @@ export class LcmCompactionEngine extends CompactionEngine {
     // other consumer acts on it: it may still veto the switch.
     disposers.push(ctx.on("agent/request", async ({ agent, signal }, next) => {
       const config = await next();
+      // The downstream decision is already made; a non-owner only forwards it.
+      if (!this.ownsAgent(agent)) return config;
       const previous = agent.session.requestHeader();
       if (
         signal.aborted ||
@@ -1125,10 +1173,14 @@ export class LcmCompactionEngine extends CompactionEngine {
     disposers.push(ctx.on("session/event", (session, event) => {
       if (event.type !== "assistant/message") return;
       const agent = this.overflowAgents.get(session);
-      if (agent !== undefined) this.overflowRetries.delete(agent);
+      // The map is instance-local, so this normally cannot fire for a foreign agent —
+      // the check keeps the rule single: an engine only touches its own agents.
+      if (agent !== undefined && this.ownsAgent(agent)) this.overflowRetries.delete(agent);
     }));
     disposers.push(ctx.on("agent/request-error", async ({ agent, failure, signal }, next) => {
       if (failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next();
+      // Overflow recovery is a compaction, so only the owner may attempt it.
+      if (!this.ownsAgent(agent)) return next();
       this.overflowAgents.set(agent.session, agent);
       const target = routedTarget(agent.session);
       if (target === undefined) return next();
@@ -1856,6 +1908,7 @@ export class LcmCompactionEngine extends CompactionEngine {
   async _commitBackgroundAtBoundary(agent, signal) {
     const session = agent?.session;
     if (session === undefined || session === null) return null;
+    if (!this.ownsAgent(agent)) return null;
     const job = this.backgroundJobs?.get(session.id);
     if (job === undefined) return null;
     const entry = job.next();
@@ -1891,6 +1944,7 @@ export class LcmCompactionEngine extends CompactionEngine {
    */
   _schedulePressure(agent) {
     if (this.config.auto !== true) return;
+    if (!this.ownsAgent(agent)) return;
     const session = agent?.session;
     if (session === undefined || session === null) return;
     if (this.proactive?.hasActive(session.id) === true) return;
@@ -1960,6 +2014,12 @@ export class LcmCompactionEngine extends CompactionEngine {
     }
     const proactive = this.proactive;
     if (proactive === undefined) throw new ProactiveError("ENGINE_UNAVAILABLE", "This compaction engine has no model-requested ledger.");
+    // THE TOOL IS REGISTERED PER ENGINE ROW, and every row mounts this handler. A row
+    // that is not the agent's compaction provider would publish a SECOND candidate set
+    // and a second job for one session, so it refuses instead of answering.
+    if (!this.ownsAgent(agent)) {
+      throw new ProactiveError("ENGINE_NOT_OWNER", "This compaction engine does not serve this agent's session; the engine that owns it answers lcm_compact.");
+    }
     const action = typeof args?.action === "string" ? args.action : "";
     try {
       switch (action) {
@@ -2029,6 +2089,10 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @returns the compaction result, or null when nothing was scheduled or it failed.
    */
   async _commitProactive(agent, signal, owner) {
+    // OWNERSHIP AT THE BOUNDARY, not only at admission: a preset reload rebinds the
+    // agent's scope, and the replaced instance must not write a surface that now
+    // belongs to its successor.
+    if (!this.ownsAgent(agent)) return null;
     const proactive = this.proactive;
     const jobs = proactive?.takeCommitRequests(agent.session.id) ?? [];
     if (jobs.length === 0) return null;

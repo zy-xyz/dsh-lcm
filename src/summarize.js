@@ -190,6 +190,8 @@ function nodeMessage(session, seq) {
 export function isEngineNoticeMessage(message) {
   const source = message?.source;
   if (source === undefined || typeof source !== "object") return false;
+  if (source.kind === "plugin:compaction-lcm") return source.form === "pressure-notice";
+  // Rows written before V4 producer kinds kept the plugin identity in its own field.
   return source.kind === "plugin" && source.plugin === "compaction-lcm" && source.form === "pressure-notice";
 }
 

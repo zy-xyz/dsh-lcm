@@ -87,7 +87,8 @@ function harness(config) {
     listeners.set(event, handler);
     return () => listeners.delete(event);
   };
-  root.get = () => undefined;
+  // Ownership: the engine under test IS this scope's compaction provider.
+  root.get = (name) => (name === "compaction" ? engine : undefined);
   // The registry is NOT how the handler finds a session: the dispatcher injects
   // `agent` into the payload (`agentEvents` fuses `{ ...payload, agent }`). It is
   // wired here only so a handler that reaches for `roots()` gets an empty list.
@@ -100,7 +101,7 @@ function harness(config) {
   root.llm = ctx.llm;
   const engine = new LcmCompactionEngine(root, { auto: true, temporalRollups: true, ...config });
   engine.leafPrep = { hasCapacity: true, has: () => false, take: () => undefined, put: () => {}, describe: () => "" };
-  return { engine, listeners, calls, release, registry };
+  return { engine, listeners, calls, release, registry, ctx: root };
 }
 
 /**
@@ -116,13 +117,13 @@ function harness(config) {
 
 test("going idle starts the rollup pass", async () => {
   const dir = await scratch();
-  const { engine, listeners, calls, release } = harness({ rollupDir: dir });
+  const { engine, listeners, calls, release, ctx } = harness({ rollupDir: dir });
   const session = sessionShape();
   const handler = listeners.get("agent/status");
   assert.equal(typeof handler, "function", "apply() must subscribe to agent/status");
 
   // The real dispatcher fuses the subject in: `{ ...payload, agent }`.
-  handler({ status: "idle", agent: { session, options: {} } });
+  handler({ status: "idle", agent: { session, options: {}, ctx } });
   // The pass is detached, so the guard is the observable proof it started.
   assert.equal(engine.rollupPasses.size, 1, "the rollup guard was taken");
 
@@ -138,10 +139,10 @@ test("going idle starts the rollup pass", async () => {
 
 test("a non-idle status starts nothing", async () => {
   const dir = await scratch();
-  const { engine, listeners } = harness({ rollupDir: dir });
+  const { engine, listeners, ctx } = harness({ rollupDir: dir });
   const session = sessionShape();
   const handler = listeners.get("agent/status");
-  handler({ status: "running", agent: { session, options: {} } });
+  handler({ status: "running", agent: { session, options: {}, ctx } });
   assert.equal(engine.rollupPasses.size, 0, "running is not the trigger");
   assert.equal(engine.idlePasses.size, 0);
   assert.equal(engine.prepPasses.size, 0);
@@ -153,12 +154,12 @@ test("the assertion pass is wired too, and stays off by default", async () => {
   const off = harness({ assertionDir: dir });
   const session = sessionShape();
   off.registry.push({ session, options: {} });
-  off.listeners.get("agent/status")({ status: "idle", agent: { session: sessionShape(), options: {} } });
+  off.listeners.get("agent/status")({ status: "idle", agent: { session: sessionShape(), options: {}, ctx: off.ctx } });
   assert.equal(off.engine.assertionPasses.size, 0, "assertionExtraction defaults false: no pass");
 
   const on = harness({ assertionDir: dir, assertionExtraction: true });
   on.registry.push({ session: sessionShape(), options: {} });
-  on.listeners.get("agent/status")({ status: "idle", agent: { session: sessionShape(), options: {} } });
+  on.listeners.get("agent/status")({ status: "idle", agent: { session: sessionShape(), options: {}, ctx: on.ctx } });
   assert.equal(on.engine.assertionPasses.size, 1, "switched on, it runs");
   on.release();
   await rm(dir, { recursive: true, force: true });
@@ -167,7 +168,7 @@ test("the assertion pass is wired too, and stays off by default", async () => {
 test("the leaf-prep pass runs only under threshold and only when enabled", async () => {
   const dir = await scratch();
   const off = harness({ backgroundLeafPrep: false, rollupDir: dir, assertionDir: dir });
-  off.listeners.get("agent/status")({ status: "idle", agent: { session: sessionShape(), options: {} } });
+  off.listeners.get("agent/status")({ status: "idle", agent: { session: sessionShape(), options: {}, ctx: off.ctx } });
   assert.equal(off.engine.prepPasses.size, 0, "off by default");
 
   const on = harness({ backgroundLeafPrep: true, rollupDir: dir, assertionDir: dir });
@@ -175,7 +176,7 @@ test("the leaf-prep pass runs only under threshold and only when enabled", async
   // Isolate the independent prep dispatch: the continuation owns an idle session and
   // decides whether there is any under-threshold leaf worth handing off.
   on.engine._backgroundCompact = () => {};
-  on.listeners.get("agent/status")({ status: "idle", agent: { session: sessionShape(), options: {} } });
+  on.listeners.get("agent/status")({ status: "idle", agent: { session: sessionShape(), options: {}, ctx: on.ctx } });
   assert.equal(on.engine.prepPasses.size, 1, "enabled, it takes its prep guard");
   on.release();
   await rm(dir, { recursive: true, force: true });

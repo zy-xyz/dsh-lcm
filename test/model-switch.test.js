@@ -119,7 +119,7 @@ function buildWorld(windowOf, turns = 3) {
   // would have nothing compactable and the switch would be refused for the span
   // floor rather than for the window it is meant to test.
   const engine = new LcmCompactionEngine(ctx, { auto: true, headroomTokens: 128, summaryFloorTokens: 512 });
-  const agent = { session: session, options: {} };
+  const agent = { ctx: ctx, session: session, options: {} };
   return { session: session, ctx: ctx, meter: meter, engine: engine, agent: agent, llmCalls: llmCalls };
 }
 

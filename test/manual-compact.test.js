@@ -174,6 +174,7 @@ function buildWorld(seed, contextWindow, config = { auto: false, retainTokens: 1
   const meter = new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, config);
   const agent = {
+    ctx: ctx,
     session: session,
     options: {},
     // The idle-agent gate: run this one maintenance task under a live signal.

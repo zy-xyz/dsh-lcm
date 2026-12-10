@@ -228,7 +228,7 @@ function buildWorld(engineConfig) {
   ctx.set("sessions", { flush: async () => {} });
   const meter = new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, { auto: false, ...engineConfig });
-  const agent = { session, options: {}, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session, options: {}, runMaintenance: (task) => task(new AbortController().signal) };
   return { session, meter, engine, agent, llmCalls };
 }
 

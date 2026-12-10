@@ -431,7 +431,7 @@ function realWorld({ turns = 6 } = {}) {
     thresholdFullSweep: true,
     fullSweepTargetShare: 1
   });
-  const agent = { session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   const starts = () => session.log.filter((event) => event.type === "compaction/start").length;
   const checkpoints = () => session.log.filter((event) => event.type === "user/message" && event.data?.source?.kind === "compact-checkpoint").length;
   return { engine, session, agent, llmCalls, flushes, meter, starts, checkpoints };

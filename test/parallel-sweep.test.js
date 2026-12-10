@@ -206,7 +206,7 @@ function world(opts = {}) {
     ...(opts.config ?? {})
   });
   const engine = new LcmCompactionEngine(ctx, config);
-  const agent = { session, options: {}, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session, options: {}, runMaintenance: (task) => task(new AbortController().signal) };
   return { session, ctx, meter, engine, agent, calls, state, measurement, config };
 }
 

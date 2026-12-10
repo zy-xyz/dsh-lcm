@@ -103,6 +103,7 @@ function build({ turns = 30, open = false, config = {}, idle = true } = {}) {
     ...config
   });
   const agent = {
+    ctx: ctx,
     session,
     options: {},
     inbox: { hasPending: false },

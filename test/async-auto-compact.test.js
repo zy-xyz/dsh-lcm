@@ -86,7 +86,7 @@ function world({ turns = 12, id, events, extraConfig = {}, gated = true } = {}) 
     fullSweepMaxSeconds: 1,
     ...extraConfig
   });
-  const agent = { session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   /** Let every held call finish. */
   const release = () => { while (gates.length > 0) gates.shift()(); };
   return { engine, session, agent, calls, release, gates };
@@ -223,7 +223,7 @@ test("a leaf that overruns its hard deadline fails ALONE and its sibling still p
     summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false,
     thresholdFullSweep: true, fullSweepTargetShare: 1, fullSweepMaxSeconds: 1
   });
-  const agent = { session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   await engine._backgroundCompactPass(agent, session);
   const job = engine.backgroundJobs.get(session.id);
   assert.notEqual(job, undefined, "the job survives a slow leaf");

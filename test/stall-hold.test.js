@@ -86,13 +86,15 @@ function listenerEngine(fault) {
       warn: (line) => warns.push(line),
       info: () => {}
     },
-    get: () => undefined
+    get: (name) => (name === "compaction" ? engine : undefined)
   };
   engine.compactIfNeeded = async () => {
     throw fault();
   };
   const dispose = engine._registerAutomaticCompaction();
-  return { engine, warns, preStep: handlers.get("agent/pre-step"), dispose };
+  // The dispatcher fuses the agent into the payload; ownership needs its scope, so
+  // it is attached here exactly as the real loop attaches it.
+  return { engine, warns, preStep: (payload, next) => handlers.get("agent/pre-step")({ ...payload, agent: { ...payload.agent, ctx: engine.ctx } }, next), dispose };
 }
 
 test("a misconfigured route keeps warning instead of falling silent after one line", async () => {
@@ -143,7 +145,7 @@ test("a route that prices correctly again clears its suppression count", async (
   const header = { config: { provider: "p", model: "m", maxTokens: 1024 } };
   engine.ctx = {
     tokenMeter: { measure: () => ({ nodes: [], totalTokens: 0 }) },
-    get: () => undefined,
+    get: (name) => (name === "compaction" ? engine : undefined),
     llm: { async resolveModelInfo() { return { context: { contextWindow: 200_000 }, defaultMaxTokens: 4096 }; } }
   };
   const agent = { session: { id: "s1", events: [], requestHeader: () => header }, options: {} };

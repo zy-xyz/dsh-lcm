@@ -63,7 +63,7 @@ function world({ turns = 8, id = "t17-" + Math.random().toString(36).slice(2, 8)
   new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false, ...config });
   if (typeof compile === "function") engine.proactive.compile = compile;
-  const agent = { session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   return { engine, session, agent, ctx };
 }
 
@@ -189,7 +189,7 @@ test("T7-06 a real tool execution returns before the boundary writes the surface
   tools.setExecutor(new NativeToolExecutor(ctx, () => 10));
   const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false });
   const session = H.Session.create("t17-tools", seed(8));
-  const agent = { session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   for (let index = 0; index < 60 && !tools.definitions().some((entry) => entry.name === "lcm_compact"); index += 1) {
     await new Promise((resolve) => setImmediate(resolve));
   }

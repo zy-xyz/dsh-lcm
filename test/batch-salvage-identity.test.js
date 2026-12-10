@@ -79,7 +79,7 @@ function world({ turns = 20, failIndex = () => false } = {}) {
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
   const engine = new Engine(ctx, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false, leafConcurrency: 2 });
-  const agent = { session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   const releaseOne = () => { const next = state.gates.shift(); if (next !== undefined) next(); };
   const releaseAll = () => { while (state.gates.length > 0) state.gates.shift()(); };
   return { engine, session, agent, state, releaseOne, releaseAll };

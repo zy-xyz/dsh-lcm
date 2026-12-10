@@ -78,7 +78,7 @@ function world({ turns = 12, contextWindow = 200000, config = {} } = {}) {
     idleCompact: false, thresholdFullSweep: false,
     ...config
   });
-  const agent = { session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   return { engine, session, agent, ctx };
 }
 
@@ -314,7 +314,7 @@ test("T38-01: after real admission the surface gains exactly ONE labelled node",
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: ratio, idleCompact: false, thresholdFullSweep: false, pressureNotice: true });
-  const agent = { session: w.session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session: w.session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   const ww = { engine, session: w.session, agent, ctx };
   const before = w.session.surface.nodes.length;
   const decision = await drivePreStep(ww);
@@ -330,7 +330,7 @@ test("T38-01: after real admission the surface gains exactly ONE labelled node",
 
 test("T38-01: the checkpoint input filter skips the notice node", { skip }, () => {
   const { createUserMessage, isEngineNoticeMessage } = H;
-  const notice = createUserMessage({ content: [{ type: "text", text: "Engine notice (dsh-lcm, automatic; not user speech): test" }], source: { kind: "plugin", plugin: "compaction-lcm", form: "pressure-notice" } });
+  const notice = createUserMessage({ content: [{ type: "text", text: "Engine notice (dsh-lcm, automatic; not user speech): test" }], source: { kind: "plugin:compaction-lcm", form: "pressure-notice" } });
   assert.equal(isEngineNoticeMessage(notice), true);
   const realUser = createUserMessage({ content: [{ type: "text", text: "hello" }], source: { kind: "user" } });
   assert.equal(isEngineNoticeMessage(realUser), false, "real user speech is never filtered");
@@ -357,7 +357,7 @@ test("the default (unset) is ON: an advisory rides an in-band decision", { skip 
   new TokenMeter(ctx, {});
   // No pressureNotice key: the approved default (true) must apply.
   const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: ratio, idleCompact: false, thresholdFullSweep: false });
-  const agent = { session: w.session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session: w.session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   const ww = { engine, session: w.session, agent, ctx };
   const decision = await drivePreStep(ww);
   assert.equal(countNotices(decision), 1, "the approved default carries the advisory");
@@ -376,7 +376,7 @@ test("the notice fires once per approach, not once per step", { skip }, async ()
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: ratio, idleCompact: false, thresholdFullSweep: false, pressureNotice: true });
-  const agent = { session: w.session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session: w.session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   const ww = { engine, session: w.session, agent, ctx };
   const first = await drivePreStep(ww);
   if (countNotices(first) === 1) {

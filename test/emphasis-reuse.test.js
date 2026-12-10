@@ -84,7 +84,7 @@ function world({ turns = 8 } = {}) {
     leafConcurrency: 2,
     backgroundLeafPrep: true
   });
-  const agent = { session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   return { engine, session, agent, seen, id };
 }
 

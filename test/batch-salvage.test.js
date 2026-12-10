@@ -80,7 +80,7 @@ function world({ turns = 20, config = {}, failIndex = () => false } = {}) {
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
   const engine = new Engine(ctx, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false, leafConcurrency: 4, ...config });
-  const agent = { session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   return { engine, session, agent, state };
 }
 test("a batch that fails mid-plan keeps the bodies it already paid for", { skip }, async () => {

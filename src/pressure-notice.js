@@ -10,9 +10,11 @@
  * (docs/architecture.md: "Model-visible means logged"). So the notice IS
  * persisted, and instead of pretending otherwise it is made safe:
  *
- *   - the message source is { kind: "plugin", plugin: "compaction-lcm",
- *     form: "pressure-notice" } - a machine-checkable label that says "this is
- *     an automatic engine notice, not something the user said";
+ *   - the message source is { kind: "plugin:compaction-lcm",
+ *     form: "pressure-notice" } - a machine-checkable, PRODUCER-OWNED label that
+ *     says "this is an automatic engine notice, not something the user said".
+ *     The retired V3 wrapper (kind "plugin" + a separate plugin field) is refused
+ *     at V4 session adoption, so the identity lives in the kind itself;
  *   - the TEXT repeats that label in prose, so a model reading a replayed
  *     history without source metadata still sees it;
  *   - the text states only facts the engine has verified (level, threshold,

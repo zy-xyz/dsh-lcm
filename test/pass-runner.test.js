@@ -114,6 +114,7 @@ function buildWorld(turns, config) {
   const meter = new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, { ...config, debug: true, debugLogPath });
   const agent = {
+    ctx: ctx,
     session: session,
     options: {},
     runMaintenance: (task) => task(new AbortController().signal)
