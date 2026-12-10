@@ -22,6 +22,7 @@ import { COMPILER_REV, estimateEntryTokens, isCheckpointSource, renderEventBody 
 import { resolveEventAt, sessionEvents } from "./events.js";
 import { describeError, engineDebug, engineLog, sinkLine } from "./debug.js";
 import { boundText, redactSecrets } from "./redact.js";
+import { DecisionLedger, diagnosticField, objectTag, sessionTag } from "./diagnostics.js";
 import {
   TargetPressureConfigError,
   resolveCompactSpec,
@@ -806,6 +807,16 @@ export class LcmCompactionEngine extends CompactionEngine {
      * probe is what breaks the deadlock.
      */
     this.flushLatch = new Map();
+    /**
+     * Diagnostic chain state (t70): a per-session decision ledger that suppresses
+     * repeated identical evaluations, plus the counter behind decision ids.
+     *
+     * Observability only - nothing below reads it to make a decision.
+     */
+    this.diagnostics = new DecisionLedger();
+    this.decisionSeq = 0;
+    /** session id -> the decision id its background job was started under. */
+    this.decisionByJob = new Map();
     /** Threshold-approach reminder state: key = session + route, value = fired-at ms. */
     this.pressureNotices = newNoticeState();
     // Approach keys already hydrated from the durable V4 rows this process has seen.
@@ -878,6 +889,87 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param message - one human line; the store truncates it.
    * @param details - structured numbers and names.
    */
+  /**
+   * A fresh decision id for one compaction decision.
+   *
+   * Short, monotonic within the process, and never derived from the session id: the
+   * point of the id is that a reader can follow ONE decision through its leaf, its
+   * commit and its terminal, without the log carrying the identity of the conversation.
+   * @returns the id, e.g. `d1a`.
+   */
+  nextDecisionId() {
+    this.decisionSeq = (this.decisionSeq ?? 0) + 1;
+    return "d" + this.decisionSeq.toString(36);
+  }
+
+  /**
+   * The decision id a session's background job was started under.
+   *
+   * Lazy by design: a prototype-only engine (the test harnesses build those, and a
+   * subclass may not run this constructor body) has no map, and a diagnostic field must
+   * never be the reason an engine throws.
+   * @param sessionId - the session id, if there is one.
+   * @returns the id, or `unavailable` when this instance never started a job for it.
+   */
+  decisionFor(sessionId) {
+    return this.decisionByJob?.get(sessionId) ?? "unavailable";
+  }
+
+  /**
+   * Record the decision id a session's background job is being started under.
+   * @param sessionId - the session id.
+   * @param decisionId - from {@link nextDecisionId}.
+   */
+  rememberDecision(sessionId, decisionId) {
+    if (this.decisionByJob === undefined) this.decisionByJob = new Map();
+    this.decisionByJob.set(sessionId, decisionId);
+  }
+
+  /**
+   * Record ONE pressure evaluation in the structured log, with skip aggregation.
+   *
+   * The gate runs every step, so the interesting information is not the individual row
+   * but the transition: what changed, and how many identical rows preceded it. A
+   * transition always speaks; a repeat speaks on the 1/2/4/8 schedule.
+   *
+   * Every field the host does not expose is written as `unavailable` rather than
+   * guessed - a fabricated number in a diagnostic log reads as evidence.
+   * @param agent - the agent whose session is being priced.
+   * @param trigger - the trigger that asked (pressure / context-overflow / model-switch).
+   * @param input - `{ target, context, spec, measurement, required, decision, reason }`.
+   * @returns the decision id when a row was written, otherwise undefined.
+   */
+  logPressureDecision(agent, trigger, input) {
+    const sessionId = agent?.session?.id;
+    const route = input?.target === undefined ? UNAVAILABLE : diagnosticField(input.target.provider + "/" + input.target.model);
+    const key = sessionTag(sessionId) + "|" + route + "|" + diagnosticField(trigger);
+    const decision = input?.decision === "compact" ? "compact" : "skip";
+    const reason = diagnosticField(input?.reason);
+    if (this.diagnostics === undefined) this.diagnostics = new DecisionLedger();
+    const noted = this.diagnostics.note(key, decision, reason);
+    if (noted.log !== true) return undefined;
+    const decisionId = decision === "compact" ? this.nextDecisionId() : undefined;
+    this.logCompaction(agent?.session, "compaction/pressure", "info",
+      `pressure ${decision}: ${reason} (${noted.suppressed === 0 ? "first" : noted.suppressed + " repeated"})`,
+      {
+        decisionId,
+        sessionTag: sessionTag(sessionId),
+        trigger: diagnosticField(trigger),
+        route,
+        window: diagnosticField(input?.context?.contextWindow),
+        measured: diagnosticField(input?.measurement?.totalTokens),
+        threshold: diagnosticField(input?.spec?.thresholdTokens),
+        retain: diagnosticField(input?.spec?.retainTokens),
+        required: input?.required === true,
+        decision,
+        reason,
+        transition: noted.transition,
+        suppressed: noted.suppressed,
+        repeatCount: noted.count
+      });
+    return decisionId;
+  }
+
   logCompaction(session, event, level, message, details) {
     engineLog({ scope: "session", sessionId: session?.id ?? "unknown", level, event, message, details });
   }
@@ -2180,10 +2272,23 @@ export class LcmCompactionEngine extends CompactionEngine {
     // THE TOOL IS REGISTERED PER ENGINE ROW, and every row mounts this handler. A row
     // that is not the agent's compaction provider would publish a SECOND candidate set
     // and a second job for one session, so it refuses instead of answering.
+    const action = typeof args?.action === "string" ? args.action : "";
+    // THE OWNER GATE REFUSED A CALL: record enough to tell WHICH engine answered and
+    // which one the caller's scope pointed at, without the tool arguments, the token or
+    // the raw session id. Tags are per-process only, which is all this comparison needs.
     if (!this.ownsAgent(agent)) {
+      const expected = agent?.ctx?.get?.("compaction");
+      this.logCompaction(agent?.session, "compaction/tool-rejected", "warn", `lcm_compact refused for a foreign agent: ${action}`,
+        {
+          sessionTag: sessionTag(agent?.session?.id),
+          action: diagnosticField(action),
+          agentPreset: diagnosticField(agent?.options?.preset ?? agent?.preset),
+          expectedEngine: objectTag(expected?.[symbols?.original] ?? expected),
+          handlerEngine: objectTag(this),
+          rejectionCode: "ENGINE_NOT_OWNER"
+        });
       throw new ProactiveError("ENGINE_NOT_OWNER", "This compaction engine does not serve this agent's session; the engine that owns it answers lcm_compact.");
     }
-    const action = typeof args?.action === "string" ? args.action : "";
     try {
       switch (action) {
         case "offer": {
@@ -2574,6 +2679,20 @@ export class LcmCompactionEngine extends CompactionEngine {
         stamp
       });
       job.observe(measurement.totalTokens);
+      // THE JOB'S DECISION ID: a background job outlives the boundary that started it,
+      // so its leaves and commits carry the id of the decision that owed the floor.
+      // Recorded here because this is the only place the job and the decision meet.
+      this.rememberDecision(session.id, this.nextDecisionId());
+      this.logCompaction(session, "compaction/job", "info", `background job started for floor ${sweepFloor}`,
+        {
+          decisionId: this.decisionFor(session.id),
+          sessionTag: sessionTag(session.id),
+          phase: "prepare",
+          floorTokens: sweepFloor,
+          targetTokens: measurement.totalTokens - sweepFloor,
+          route: diagnosticField(routeKey),
+          maxFailures: (this.config.compactionRetries ?? 0) + 1
+        });
       // ADOPT what a previous process already paid for. Each body is re-verified
       // against the span as it is NOW (its key hashes the message bodies), so a body
       // whose span moved is dropped while its siblings survive.
@@ -2704,6 +2823,21 @@ export class LcmCompactionEngine extends CompactionEngine {
       leafController.abort(new Error("leaf hard deadline exceeded"));
     }, leafDeadlineMs);
     if (typeof timer.unref === "function") timer.unref();
+    // OBSERVABILITY ONLY: the span is described by its seq range and node count - the
+    // content stays out of the log - and the decision id ties this leaf to the pass or
+    // job that asked for it.
+    this.logCompaction(session, "compaction/leaf", "info", "leaf preparation started: " + range.start + "-" + range.end,
+      {
+        decisionId: this.decisionFor(session.id) ?? "unavailable",
+        sessionTag: sessionTag(session.id),
+        phase: "prepare-start",
+        spanStart: range.start,
+        spanEnd: range.end,
+        spanNodes: Math.max(0, range.end - range.start + 1),
+        spanTokens,
+        preparedLeaves: job.entries.size + 1,
+        route: diagnosticField(job.routeKey)
+      });
     let ahead;
     try {
       ahead = await this.summarizeLeafAhead(agent, range.start, range.end, leafController.signal);
@@ -2813,6 +2947,8 @@ export class LcmCompactionEngine extends CompactionEngine {
       });
       return false;
     }
+
+
     const trace = this.beginCompactionLog(
       session,
       `background commit: seqs ${entry.start}-${entry.end}`,
@@ -2872,6 +3008,24 @@ export class LcmCompactionEngine extends CompactionEngine {
         : (typeof agent.runMaintenance === "function" ? await agent.runMaintenance(commit) : await commit());
       const after = this.ctx.tokenMeter.measure(session).totalTokens;
       const net = Math.max(0, before - after);
+      // THE COMMIT'S OWN ROW: the real meter delta and the framing-time estimate are two
+      // different numbers in two different units, so they get two fields. Collapsing them
+      // is how an estimate gets read as a measurement.
+      this.logCompaction(session, "compaction/leaf", "info", `leaf committed durable: ${entry.start}-${entry.end}`,
+        {
+          decisionId: this.decisionFor(session.id) ?? "unavailable",
+          sessionTag: sessionTag(session.id),
+          phase: "commit-success",
+          spanStart: entry.start,
+          spanEnd: entry.end,
+          tokensAfterCommit: after,
+          reclaimedActualTokens: net,
+          reclaimedEstimateTokens: job.reclaimedHeuristic + (job.pendingHeuristic ?? 0),
+          targetTokens: job.targetTokens,
+          floorTokens: job.floorTokens,
+          commits: job.commits + 1,
+          preparedLeaves: Math.max(0, job.entries.size - 1)
+        });
       // The marker unit banked at ITS OWN framing arithmetic (shadowed - framed),
       // once per durable leaf - independent of net, the meter whole-surface truth
       // that feeds the target/floor accounting.
@@ -3237,7 +3391,10 @@ export class LcmCompactionEngine extends CompactionEngine {
       this.config,
       `pressure: measured=${measurement.totalTokens} threshold=${spec.thresholdTokens} window=${context.contextWindow} retain=${spec.retainTokens} required=${String(requireBelowThreshold)}`
     );
-    if (!force && measurement.totalTokens < spec.thresholdTokens) return null;
+    if (!force && measurement.totalTokens < spec.thresholdTokens) {
+      this.logPressureDecision(agent, requireBelowThreshold ? "model-switch" : "pressure", { target, context, spec, measurement, required: requireBelowThreshold, decision: "skip", reason: force ? "below-threshold-force-skipped" : "below-threshold" });
+      return null;
+    }
     if (prune !== undefined) {
       prune.pruneSession(agent.session);
       measurement = meter.measure(agent.session);
@@ -3246,6 +3403,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       // Below the gate: whatever stalled is irrelevant now, and the next crossing
       // must be evaluated fresh.
       this.stallBySession.delete(agent.session.id);
+      this.logPressureDecision(agent, requireBelowThreshold ? "model-switch" : "pressure", { target, context, spec, measurement, required: requireBelowThreshold, decision: "skip", reason: "below-threshold-after-prune" });
       return null;
     }
     // lcm-x holds a stalled session instead of re-deciding it on every step:
@@ -3261,7 +3419,10 @@ export class LcmCompactionEngine extends CompactionEngine {
     const stall = this.stallBySession.get(agent.session.id);
     if (stall !== undefined && !requireBelowThreshold && !force) {
       const grew = measurement.totalTokens >= stall.tokens + this.config.leafSpanTokens;
-      if (!grew && Date.now() < stall.until) return null;
+      if (!grew && Date.now() < stall.until) {
+        this.logPressureDecision(agent, "pressure", { target, context, spec, measurement, required: requireBelowThreshold, decision: "skip", reason: "stall-hold" });
+        return null;
+      }
       this.stallBySession.delete(agent.session.id);
     }
     // ── lcm-x's threshold full sweep ──────────────────────────────────────
@@ -3417,6 +3578,13 @@ export class LcmCompactionEngine extends CompactionEngine {
         + (prepared.shadowedTokenCount - replacement);
       return `自动压缩进度：已压 ${done}/约${Math.max(done, sweepEstimate)} 片；累计用时 ${Math.round((Date.now() - sweepStart) / 1000)}s；累计回收 ~${Math.max(0, reclaimed)} tokens；剩余原文保留。`;
     };
+    // THE DECISION THAT PRODUCED THIS PASS, recorded before the surface can change:
+    // every later row (leaf prepared, commit landed, terminal) carries the same id, so
+    // one decision can be followed end to end.
+    const decisionTrigger = force ? "pressure-force" : requireBelowThreshold ? "model-switch" : "pressure";
+    const decisionId = this.logPressureDecision(agent, decisionTrigger, {
+      target, context, spec, measurement, required: requireBelowThreshold, decision: "compact", reason: force ? "forced-sweep" : "threshold-crossed"
+    });
     // Opened BEFORE the loop: an entry describing a pass that is about to rewrite the
     // surface must be durable even if the process dies mid-pass, or the log's last word
     // about that session would be an older pass. The settler it returns is what makes
@@ -3435,7 +3603,14 @@ export class LcmCompactionEngine extends CompactionEngine {
         passBudget,
         hardSeconds: this.config.fullSweepMaxSeconds,
         reserveSeconds: this.config.fullSweepReserveSeconds,
-        softSeconds: this.config.fullSweepSoftSeconds
+        softSeconds: this.config.fullSweepSoftSeconds,
+        decisionId,
+        sessionTag: sessionTag(agent.session.id),
+        trigger: decisionTrigger,
+        route: diagnosticField(targetKey),
+        window: diagnosticField(context.contextWindow),
+        measured: measurement.totalTokens,
+        retain: spec.retainTokens
       }
     );
     // DEFERRED (the ordinary soft crossing): every guard above has run - the route is
