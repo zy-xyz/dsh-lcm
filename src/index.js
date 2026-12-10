@@ -16,11 +16,12 @@
 import { symbols } from "@deepseek-ai/cordis";
 import z from "@deepseek-ai/schemastery";
 import { CompactionEngine, ManualCompactionError } from "@deepseek-ai/dsh-compaction";
-import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, LlmError, createUserMessage, errorChain } from "@deepseek-ai/dsh-llm";
+import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, LlmError, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { assertNever } from "@deepseek-ai/dsh-util-values";
 import { COMPILER_REV, estimateEntryTokens, isCheckpointSource, renderEventBody } from "./compiler.js";
 import { resolveEventAt, sessionEvents } from "./events.js";
-import { describeError, engineDebug, engineLog } from "./debug.js";
+import { describeError, engineDebug, engineLog, sinkLine } from "./debug.js";
+import { boundText, redactSecrets } from "./redact.js";
 import {
   TargetPressureConfigError,
   resolveCompactSpec,
@@ -250,19 +251,51 @@ export function classifyCompactionFailure(error) {
   return { layer: "unknown", code: code ?? "unknown" };
 }
 
+/** Most characters one rendered diagnostic may occupy, marker included. */
+const MANUAL_CAUSE_MAX_CHARS = 700;
+/** Characters allowed for the wrapper's own identity, and for one cause level. */
+const MANUAL_CAUSE_IDENTITY_CHARS = 220;
+const MANUAL_CAUSE_LEVEL_CHARS = 160;
+/** Levels of the cause chain printed before the rest is summarised by count. */
+const MANUAL_CAUSE_MAX_LEVELS = 5;
+
 /**
  * Render one ManualCompactionError for an operator line: the stage code, the
- * original error identity, and the bounded cause chain — the parts t48's
- * production logs lost when the wrapper's generic message was printed alone.
- * Bounded by errorChain (cycle-safe, no depth explosion) and by the two-line
- * format; it never prints session or message content, only error identities.
+ * original error identity, and a bounded cause chain - the parts t48's production
+ * logs lost when the wrapper's generic message was printed alone.
+ *
+ * Two guarantees, both load-bearing on the failure path:
+ *   - REDACTED. The chain is other people's text, and it reaches two durable sinks.
+ *   - BOUNDED. Each message and the whole line have a character budget, and the chain
+ *     stops after a handful of levels with a count of what was left out.
+ * It never prints session or message content, only error identities.
  * @param error - the thrown value, usually a ManualCompactionError.
  * @returns the diagnostic line.
  */
-function describeManualCause(error) {
+export function describeManualCause(error) {
   const code = typeof error?.code === "string" ? error.code : "manual";
-  const identity = [error?.name, error?.message].filter((part) => typeof part === "string" && part.length > 0).join(": ");
-  return `stage=${code} ${identity} <= ${errorChain(error)}`;
+  const identity = boundText(redactSecrets([error?.name, error?.message].filter((part) => typeof part === "string" && part.length > 0).join(": ")), MANUAL_CAUSE_IDENTITY_CHARS);
+  const levels = [];
+  let omitted = 0;
+  let current = error?.cause;
+  // Walked by hand rather than through errorChain: the depth has to be bounded, and a
+  // chain of forty nested wrappers says nothing an operator can act on past the fifth.
+  while (current !== undefined && current !== null) {
+    const next = current instanceof Error ? current.cause : undefined;
+    if (levels.length >= MANUAL_CAUSE_MAX_LEVELS) {
+      omitted += 1;
+      current = next;
+      continue;
+    }
+    const text = current instanceof Error
+      ? (current.message === "" ? current.name : `${current.name}: ${current.message}`)
+      : describeError(current);
+    levels.push(boundText(redactSecrets(text), MANUAL_CAUSE_LEVEL_CHARS));
+    current = next;
+  }
+  const chain = levels.length === 0 ? "<no cause>" : levels.join(" <= ") + (omitted > 0 ? ` <= (+${omitted} more)` : "");
+  const line = `stage=${code} ${identity} <= ${chain}`;
+  return line.length <= MANUAL_CAUSE_MAX_CHARS ? line : boundText(line, MANUAL_CAUSE_MAX_CHARS);
 }
 
 // ── shrink-retry wording ───────────────────────────────────────────────────
@@ -1133,7 +1166,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         // before this, and they call for different actions (wait/retry vs inspect the
         // span). The layer name is the whole report — behaviour is unchanged.
         const failure = classifyCompactionFailure(error);
-        ctx.logger.warn(`step compaction failed [${failure.layer}/${failure.code}]: ${message}; continuing the turn`);
+        ctx.logger.warn(sinkLine(`step compaction failed [${failure.layer}/${failure.code}]: ${message}; continuing the turn`));
         // Also to the debug log: ctx.logger.warn is invisible from a headless
         // run's stderr, and "compaction silently never fires" looked exactly
         // like "compaction fired and failed" until this line existed.
@@ -1312,11 +1345,11 @@ export class LcmCompactionEngine extends CompactionEngine {
       } catch (recoveryError) {
         const message = recoveryError instanceof Error ? recoveryError.message : String(recoveryError);
         if (!signal.aborted && agent.session.surface.replaceGeneration > generation) {
-          ctx.logger.warn(`context-overflow compaction failed after durable surface progress: ${message}; retrying from the replacement surface`);
+          ctx.logger.warn(sinkLine(`context-overflow compaction failed after durable surface progress: ${message}; retrying from the replacement surface`));
           this.overflowRetries.set(agent, retries + 1);
           return { kind: "retry" };
         }
-        ctx.logger.warn(`context-overflow compaction failed: ${message}; ${signal.aborted ? "cancellation prevents retry" : "preserving the original request error"}`);
+        ctx.logger.warn(sinkLine(`context-overflow compaction failed: ${message}; ${signal.aborted ? "cancellation prevents retry" : "preserving the original request error"}`));
         return next();
       }
       if (signal.aborted || agent.session.surface.replaceGeneration <= generation) return next();

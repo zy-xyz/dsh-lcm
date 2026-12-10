@@ -13,6 +13,22 @@
 import { appendFileSync } from "node:fs";
 
 import { appendLog } from "./log-store.js";
+import { SINK_LINE_MAX_CHARS, boundText, redactSecrets } from "./redact.js";
+
+/**
+ * Prepare one line for a sink: credentials removed, length bounded.
+ *
+ * Applied at the SINK rather than at each producer, because the producers are error
+ * objects from providers, adapters and this engine, and their text is not ours to
+ * trust. A secret that reaches an operator console or a debug file has left the
+ * process; a 40 000-character HTML error page makes the file unreadable in exactly
+ * the place someone is looking for a cause.
+ * @param text - the rendered line.
+ * @returns the line a sink may write.
+ */
+export function sinkLine(text) {
+  return boundText(redactSecrets(text), SINK_LINE_MAX_CHARS);
+}
 
 /**
  * Render any thrown value as text.
@@ -70,7 +86,7 @@ export function engineLog(entry) {
 
 export function engineDebug(config, line) {
   if (config.debug !== true) return;
-  const text = `[dsh-lcm] engine: ${line}`;
+  const text = sinkLine(`[dsh-lcm] engine: ${line}`);
   try {
     console.error(text);
   } catch {
