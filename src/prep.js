@@ -201,8 +201,13 @@ export class BackgroundCompactionJob {
     this.entries = new Map();
     /** Successful durable commits. Prepared-but-uncommitted leaves never count. */
     this.commits = 0;
-    /** Net tokens committed so far. */
+    /** Net tokens committed so far (whole-surface meter delta, the real ledger). */
     this.reclaimed = 0;
+    /** Cumulative per-leaf HEURISTIC reclaim (shadowed minus framed replacement), the
+     *  same unit family the progress marker and the sweep/manual lines use. Kept
+     *  separate from reclaimed on purpose: one is the meter whole-surface truth, the
+     *  other is the display unit - summing them would mix units. */
+    this.reclaimedHeuristic = 0;
     /** Batches that produced no net reclaim, or threw: the spin guard. */
     this.failures = 0;
     /** Bumped whenever the job has to give up (see `stalled`). */
@@ -272,6 +277,18 @@ export class BackgroundCompactionJob {
   credit(tokens) {
     this.reclaimed += Math.max(0, Math.trunc(tokens));
     this.commits += 1;
+  }
+
+  /**
+   * Bank one leaf HEURISTIC reclaim for the progress marker: shadowed minus the
+   * FRAMED replacement (header, intro, footer and the marker line itself included),
+   * computed at framing time. Independent of the meter whole-surface delta, so
+   * concurrent commits cannot double-count or miss - each leaf banks exactly its own
+   * span arithmetic once, when it is framed.
+   * @param heuristicReclaim - this leaf shadowedTokenCount minus framed replacement.
+   */
+  bankHeuristic(heuristicReclaim) {
+    this.reclaimedHeuristic += Math.max(0, Math.trunc(heuristicReclaim));
   }
 
   /**
