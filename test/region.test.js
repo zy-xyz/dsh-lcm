@@ -393,7 +393,18 @@ test("overflow recovery bounded by leafSpanTokens like pressure", { skip }, asyn
     // A batch pays for its leaf bodies through summarizeLeafAhead and commits them
     // through compactRegion; this fixture performs both in the commit stub, so the
     // generation half is a no-op that only has to carry the plan identity.
-    engine.summarizeLeafAhead = async (_agent, start, end) => ({ start, end, shadowedSeqs: [start], compiled: {} });
+    // The atomic batch re-checks every body against its prepared snapshot: the stub
+    // must carry the FULL span seq list from the CURRENT surface, not [start].
+    engine.summarizeLeafAhead = async (stubAgent, start, end) => ({
+      start, end,
+      shadowedSeqs: session.surface.nodes.filter((q) => q >= start && q <= end),
+      compiled: {}
+    });
+    // This fixture's commit is a CAPTURE stub, not a real transaction; the pressure
+    // path's plan width/cap is what is under test, so the sweep runs through the
+    // serial runner against the stub (the atomic batch's turn-enclosed commit needs a
+    // real turn that this fixture deliberately does not model).
+    engine.sweepAtomicBatch = engine.sweepLeafBatch.bind(engine);
     engine.ctx = {
       tokenMeter: { measure: () => measurement, estimateMessage: () => 10 },
       get: () => undefined,
@@ -425,6 +436,7 @@ test("overflow recovery bounded by leafSpanTokens like pressure", { skip }, asyn
     llm: { async resolveModelInfo() { return { context: { contextWindow: 200_000 }, defaultMaxTokens: 4096 }; } }
   });
   await assert.rejects(pressure.compactPressure(agent, agent.session.requestHeader(), undefined, false), (error) => {
+    if (JSON.stringify(error.range) !== JSON.stringify(capped)) console.error("OVF DBG:", JSON.stringify({ got: error.range, capped, msg: String(error.message).slice(0, 120) }));
     assert.deepEqual(error.range, capped, "the pressure path keeps the leaf cap it has today");
     return true;
   });

@@ -62,12 +62,18 @@ function sessionOf(nodeCount, each) {
       return { nodes, totalTokens: nodes.reduce((a, b) => a + b.tokens, 0), baseline: { kind: "estimated", tokens: 0 }, surfaceDeltaTokens: 0 };
     }
   };
-  return { session, meter, removeNextLeaf: () => {
-    // Drop the oldest non-system nodes, the way a leaf would.
-    const keep = events_.filter((e) => e.type === "system/message");
-    const rest = events_.filter((e) => e.type !== "system/message");
-    const drop = Math.min(4, rest.length);
-    events_ = [...keep, ...rest.slice(drop)];
+  return { session, meter, removePlan: (plan) => {
+    const nodes = session.surface.nodes;
+    const drop = new Set();
+    let previousEnd = 0;
+    for (const range of plan) {
+      const start = nodes.indexOf(range.start);
+      const end = nodes.indexOf(range.end);
+      assert.ok(start > previousEnd && end >= start, "selected ranges are ordered and do not touch the system head");
+      nodes.slice(start, end + 1).forEach((seq) => drop.add(seq));
+      previousEnd = end;
+    }
+    events_ = events_.filter((event) => !drop.has(event.seq));
     generation += 1;
   } };
 }
@@ -79,7 +85,7 @@ function sessionOf(nodeCount, each) {
  */
 function sweepEngine(opts = {}) {
   const each = opts.each ?? 1000;
-  const { session, meter, removeNextLeaf } = sessionOf(opts.nodeCount ?? 200, each);
+  const { session, meter, removePlan } = sessionOf(opts.nodeCount ?? 200, each);
   const config = resolveConfig({
     leafSpanTokens: 4000,
     retainTokens: 1000,
@@ -109,13 +115,26 @@ function sweepEngine(opts = {}) {
   };
   engine.compactRegion = async (start, end) => {
     calls.push({ start, end });
-    removeNextLeaf();
+    removePlan([{ start, end }]);
     return { shadowedSeqs: [start], shadowedTokenCount: each * 4 };
   };
-  // A batch pays for its leaf bodies through summarizeLeafAhead and commits them
-  // through compactRegion; this fixture performs both in the commit stub, so the
-  // generation half is a no-op that only has to carry the plan identity.
-  engine.summarizeLeafAhead = async (_agent, start, end) => ({ start, end, shadowedSeqs: [start], compiled: {} });
+  // This policy fixture applies all prepared ranges as one indivisible batch. The
+  // selected ranges are validated as real seq spans before the fake publication.
+  engine.summarizeLeafAhead = async (_agent, start, end) => {
+    const live = session.surface.nodes;
+    return { start, end, shadowedSeqs: live.slice(live.indexOf(start), live.indexOf(end) + 1), compiled: {} };
+  };
+  engine.sweepAtomicBatch = async (agent, plan, signal) => {
+    const prepared = await Promise.all(plan.map((range) => engine.summarizeLeafAhead(agent, range.start, range.end, signal)));
+    assert.equal(prepared.length, plan.length, "every planned sibling is prepared before publication");
+    signal?.throwIfAborted();
+    // One fake surface adoption after ALL preparation, not a loop of mutations.
+    removePlan(plan);
+    calls.push(...plan);
+    const last = prepared.at(-1);
+    const result = { shadowedSeqs: last.shadowedSeqs, shadowedRange: plan.at(-1), shadowedTokenCount: each * last.shadowedSeqs.length };
+    return { committed: plan.length, result, stopReason: "", measurement: meter.measure(), salvaged: [] };
+  };
   return { engine, calls, session };
 }
 
@@ -183,13 +202,13 @@ test("when the sweep is off, the retry budget is what runs out, and it fails lou
 
 test("the sweep's time budget stops it even with passes left", async () => {
   const { engine, session } = sweepEngine({ nodeCount: 400, window: 400000, config: { fullSweepMaxPasses: 12, fullSweepMaxSeconds: 1 } });
-  const original = engine.compactRegion;
+  const original = engine.summarizeLeafAhead;
   let released = 0;
-  engine.compactRegion = async (start, end) => {
+  engine.summarizeLeafAhead = async (...args) => {
     released += 1;
     const until = Date.now() + 400;
     while (Date.now() < until) { /* burn 400ms per pass */ }
-    return original(start, end);
+    return original(...args);
   };
   const result = await engine.compactPressure(agentOf(session), HEADER, undefined, false);
   assert.ok(result !== null, "a time-budget stop is partial progress");
@@ -287,14 +306,22 @@ function idleEngine(opts = {}) {
     get: () => undefined,
     llm: { resolveModelInfo: async () => ({ context: { contextWindow: 1000000 }, defaultMaxTokens: 65536 }) }
   };
-  // A batch pays for its leaf bodies through summarizeLeafAhead and commits them
-  // through compactRegion; this fixture performs both in the commit stub, so the
-  // generation half is a no-op that only has to carry the plan identity.
-  engine.summarizeLeafAhead = async (_agent, start, end) => ({ start, end, shadowedSeqs: [start], compiled: {} });
-  engine.compactRegion = async () => {
-    state.leaves += 1;
-    await new Promise((resolve) => setTimeout(resolve, opts.leafMs ?? 200));
-    // Drop the nodes the leaf consumed, and the tokens they carried, so the next
+  engine.summarizeLeafAhead = async (_agent, start, end) => {
+    const seqs = session.surface.nodes;
+    return { start, end, shadowedSeqs: seqs.slice(seqs.indexOf(start), seqs.indexOf(end) + 1), compiled: {} };
+  };
+  engine.sweepAtomicBatch = async (agent, plan, signal) => {
+    const before = state.leaves;
+    const prepared = await Promise.all(plan.map((range) => engine.summarizeLeafAhead(agent, range.start, range.end, signal)));
+    assert.equal(prepared.length, plan.length);
+    // A slow complete preparation is still published once; reserve is enforced
+    // against admitting a later plan, never against a leaf halfway through one.
+    await new Promise((resolve) => setTimeout(resolve, (opts.leafMs ?? 200) * plan.length));
+    signal?.throwIfAborted();
+    assert.equal(state.leaves, before, "nothing published during preparation");
+    state.leaves += plan.length;
+    const result = { shadowedSeqs: prepared.at(-1).shadowedSeqs, shadowedRange: plan.at(-1), shadowedTokenCount: 1 };
+    return { committed: plan.length, result, stopReason: "", measurement: engine.ctx.tokenMeter.measure(), salvaged: [] };
   };
   return { engine, session, state };
 }

@@ -69,8 +69,9 @@ function world({ nodes = 20, each = 1000, config = {}, abortDuring = false, fail
     // The cancellation point: a real abort lands while a body is being generated.
     if (abortDuring) controller.abort();
     if (failDuring) throw new Error("upstream exploded");
-    return { start, end, shadowedSeqs: [start], compiled: {} };
+    return { start, end, shadowedSeqs: state.live.filter((q) => q >= start && q <= end), prepared: undefined, compiled: {} };
   };
+  engine.sweepAtomicBatch = engine.sweepLeafBatch.bind(engine);
   engine.compactRegion = async (start, end) => {
     if (abortDuring) controller.abort();
     const cut = state.live.findIndex((seq) => seq === start);

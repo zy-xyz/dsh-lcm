@@ -171,6 +171,7 @@ window.__ModuleLoader__.load({
         paramSweepBudget: 'sweep budget',
         paramSweepShare: 'reclaim target',
         paramLeafSpan: 'leaf span',
+        paramLeafConcurrency: 'leaf concurrency',
         paramSummaryCap: 'summary cap',
         paramRetries: 'retry budget',
         paramModel: 'summary model',
@@ -315,6 +316,7 @@ window.__ModuleLoader__.load({
         paramSweepBudget: '整轮预算',
         paramSweepShare: '回收目标',
         paramLeafSpan: '单叶跨度',
+        paramLeafConcurrency: '并行叶数',
         paramSummaryCap: '摘要上限',
         paramRetries: '重试预算',
         paramModel: '摘要模型',
@@ -2485,6 +2487,7 @@ window.__ModuleLoader__.load({
       const liveChips = v === null ? [] : [
         [t('paramThreshold'), v.thresholdRatio],
         [t('paramLeafSpan'), v.leafSpanTokens],
+        [t('paramLeafConcurrency'), v.leafConcurrency],
         [t('paramSummaryCap'), v.checkpointCap],
         [t('paramSweepBudget'), v.fullSweepMaxSeconds === undefined ? undefined : v.fullSweepMaxSeconds + 's'],
         [t('paramSweepShare'), v.fullSweepTargetShare],

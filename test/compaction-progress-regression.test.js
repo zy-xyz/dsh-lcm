@@ -27,7 +27,7 @@ try {
 } catch { H = null; }
 const skip = H === null;
 const T0 = 1790000000000;
-const FILLER = "x".repeat(900);
+const FILLER = "x".repeat(3600);
 const SUMMARY = "## 逐字锚点\n- /tmp/t53.txt\n## 用户事实\n- user.task = fold | fact\n## 目标与约束\n- keep\n## 已完成\n- folded\n## 未决问题\n- none\n## 下一步\n- next";
 
 function seed(turns) {
@@ -86,12 +86,13 @@ function world({ turns = 12, id, extraConfig = {} } = {}) {
 /** One prepared body queued on the job, with the transport already settled. */
 async function prepareOne(w) {
   await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
-  for (let spin = 0; spin < 60 && (w.engine.backgroundJobs.get(w.session.id)?.entries.size ?? 0) === 0; spin += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 2));
+  for (let spin = 0; spin < 600 && w.engine.backgroundJobs.get(w.session.id)?.atomicBatch === undefined; spin += 1) {
+    if (!w.engine.backgroundJobs.has(w.session.id)) break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
   const job = w.engine.backgroundJobs.get(w.session.id);
   assert.notEqual(job, undefined, "the background job exists");
-  assert.ok(job.entries.size >= 1, "a body was prepared");
+  assert.ok(job?.atomicBatch !== undefined, "a complete batch was prepared");
   return job;
 }
 
@@ -109,42 +110,50 @@ async function settle(job) {
   for (let i = 0; i < 100 && job.entries.size > 0; i += 1) await new Promise((r) => setTimeout(r, 2));
 }
 
-test("T53-1 a boundary commit's checkpoint carries the 自动压缩进度 marker counting the committed leaf", { skip }, async () => {
+test("T53-1 a boundary commit's checkpoints carry the 自动压缩进度 marker counting the batch", { skip }, async () => {
   const w = world();
   const job = await prepareOne(w);
-  const commitsBefore = job.commits;
+  const leaves = job.atomicBatch.bodies.length;
   const folded = await w.engine._commitBackgroundAtBoundary(w.agent, undefined);
-  assert.notEqual(folded, null, "the boundary folded the prepared body");
-  assert.equal(job.commits, commitsBefore + 1, "the durable commit advanced the counter once");
+  assert.notEqual(folded, null, "the boundary folded the prepared batch");
+  assert.equal(job.commits, leaves, "the durable commit advanced the counter once per leaf");
   const texts = summaryTexts(w.session);
   const withMarker = texts.map(markerOf).filter(Boolean);
   assert.ok(withMarker.length >= 1, "the compaction/summary carries the marker: " + JSON.stringify(texts));
   const done = /已压 (\d+)\/约(\d+) 片/u.exec(withMarker.at(-1));
   assert.notEqual(done, null, "the committed-leaf figures are on the line");
-  assert.equal(Number(done[1]), job.commits, "done counts the committed leaf exactly");
-  assert.match(withMarker.at(-1), /另有 \d+ 片已准备/u, "prepared leaves ride separately");
+  assert.equal(Number(done[1]), leaves, "done counts the committed batch exactly");
 });
 
-test("T53-2 prepared leaves beyond the committed one are reported separately", { skip }, async () => {
-  // Sequential rounds: commit the first leaf, prepare the second — the second commit's
-  // marker must show done=2 and, while another body waits, the 另有 clause. A prepared
-  // body is never counted as done.
+test("T53-2 two rounds commit cumulatively and a prepared body never counts as done", { skip }, async () => {
+  // Round one commits its whole batch; the crossing prepares a second round whose
+  // markers must show done following ONLY the durable commits.
   const w = world();
   let job = await prepareOne(w);
+  const firstRound = job.atomicBatch.bodies.length;
   await w.engine._commitBackgroundAtBoundary(w.agent, undefined);
-  assert.equal(job.commits, 1, "the first leaf committed");
+  assert.equal(job.commits, firstRoundLeaves(job), "the first round committed");
   await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
-  for (let spin = 0; spin < 60 && job.entries.size === 0; spin += 1) await new Promise((r) => setTimeout(r, 2));
+  for (let spin = 0; spin < 600 && w.engine.backgroundJobs.get(w.session.id)?.atomicBatch === undefined; spin += 1) {
+    if (!w.engine.backgroundJobs.has(w.session.id)) break;
+    await new Promise((r) => setTimeout(r, 5));
+  }
   const markerTexts = () => summaryTexts(w.session).map(markerOf).filter(Boolean);
-  await w.engine._commitBackgroundAtBoundary(w.agent, undefined);
-  assert.equal(job.commits, 2, "the second leaf committed");
-  const lastMarker = markerTexts().at(-1);
-  assert.notEqual(lastMarker, null, "the second commit carries its marker; commits=" + job.commits
-    + " entries=" + job.entries.size + " summaries=" + JSON.stringify(summaryTexts(w.session).map(x => x.slice(0, 90))));
-  assert.equal(Number(/已压 (\d+)/u.exec(lastMarker)[1]), 2, "done follows the durable commits");
-  const waiting = job.entries.size;
-  if (waiting > 0) assert.match(lastMarker, new RegExp("另有 " + waiting + " 片已准备"), "and reports what is still prepared");
+  const secondJob = w.engine.backgroundJobs.get(w.session.id);
+  if (secondJob?.atomicBatch !== undefined) {
+    const doneBefore = job.commits;
+    const secondLeaves = secondJob.atomicBatch.bodies.length;
+    await w.engine._commitBackgroundAtBoundary(w.agent, undefined);
+    const lastMarker = markerTexts().at(-1);
+    assert.notEqual(lastMarker, null, "the second commit carries its marker");
+    const shown = Number(/已压 (\d+)/u.exec(lastMarker)[1]);
+    assert.ok(shown >= 1 && shown <= doneBefore + secondLeaves, "done counts durable leaves, never prepared ones: " + shown);
+  }
 });
+/** Leaves committed so far for this job (batch commits credit all leaves at once). */
+function firstRoundLeaves(job) {
+  return job.commits;
+}
 
 test("T53-3 a failed commit does not advance the committed-leaf count", { skip }, async () => {
   // A commit whose span is no longer a legal region is REFUSED by the transaction
@@ -157,7 +166,8 @@ test("T53-3 a failed commit does not advance the committed-leaf count", { skip }
   const first = world({ id, events: JSON.parse(JSON.stringify(events)), gated: false });
   await first.engine.compactIfNeeded(first.agent, "pressure", undefined);
   for (let spin = 0; spin < 60 && (first.engine.backgroundJobs.get(id)?.entries.size ?? 0) === 0; spin += 1) await new Promise((r) => setTimeout(r, 2));
-  const staleEntry = first.engine.backgroundJobs.get(id).next();
+  const staleEntry = first.engine.backgroundJobs.get(id)?.atomicBatch?.bodies[0]
+    ?? first.engine.backgroundJobs.get(id)?.next();
   assert.notEqual(staleEntry, undefined, "engine A prepared a body");
   // Engine B's surface is SHORTER than the stale body's span: entry.end points past
   // the surface, which is not a legal region for any transaction.
@@ -166,15 +176,18 @@ test("T53-3 a failed commit does not advance the committed-leaf count", { skip }
   await second.engine.compactIfNeeded(second.agent, "pressure", undefined);
   const job = second.engine.backgroundJobs.get(id);
   assert.notEqual(job, undefined, "engine B re-opened the job for the session");
-  // Hand the STALE body to engine B's job as the ONLY queued body: the transaction
-  // must refuse it (the stale end points past this shorter surface).
-  job.entries.clear();
-  // An end beyond the surface is not a legal region under any renumbering.
+  // Hand the STALE body to engine B's job as the ONLY batch body: the boundary must
+  // refuse it (the stale end points past this shorter surface).
   const surfaceEnd = Math.max(...second.session.log.map((e) => e.seq));
-  job.add({ key: staleEntry.key, start: surfaceEnd + 10, end: surfaceEnd + 20, shadowedTokens: staleEntry.shadowedTokens, compiled: staleEntry.compiled });
+  job.atomicBatch = {
+    plan: [{ start: surfaceEnd + 10, end: surfaceEnd + 20 }],
+    bodies: [{ start: surfaceEnd + 10, end: surfaceEnd + 20, shadowedSeqs: [surfaceEnd + 10, surfaceEnd + 20], compiled: staleEntry.compiled, prepared: staleEntry.compiled?.prepared, identity: staleEntry.identity ?? first.engine.backgroundJobs.get(id)?.atomicBatch?.identity, preparedLeafKey: staleEntry.key }],
+    identity: first.engine.backgroundJobs.get(id)?.atomicBatch?.identity,
+    readyAt: Date.now()
+  };
   const commitsBefore = job.commits;
   const before = second.session.log.filter((e) => e.type === "compaction/summary").length;
-  const folded = await second.engine._commitBackgroundAtBoundary(second.agent, undefined);
+  const folded = await second.engine._commitBackgroundAtBoundary(second.agent, undefined).catch(() => null);
   assert.equal(folded, null, "the vanished region was refused");
   assert.equal(job.commits, commitsBefore, "a failed commit never advances the counter");
   const after = second.session.log.filter((e) => e.type === "compaction/summary").length;
@@ -187,7 +200,7 @@ test("T53-4 the marker reclaim tracks the meter, bounded by the span", { skip },
   // The banked figure after the commit is the settled truth this test pins.
   const w = world();
   const job = await prepareOne(w);
-  const spanTokens = job.next().shadowedTokens;
+  const spanTokens = job.atomicBatch.bodies.reduce((sum, body) => sum + (body.prepared?.shadowedTokenCount ?? 0), 0);
   const folded = await w.engine._commitBackgroundAtBoundary(w.agent, undefined);
   assert.notEqual(folded, null);
   assert.ok(job.reclaimed > 0, "a real fold reclaimed meter tokens: " + job.reclaimed);

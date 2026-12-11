@@ -37,6 +37,7 @@ function world({ nodeCount = 400, each = 1000, reclaim = 22000, config = {} } = 
     summaryFloorTokens: 512,
     leafSpanTokens: 20000,
     thresholdFullSweep: true,
+    fullSweepTargetShare: 0.25,
     fullSweepMaxPasses: 40,
     fullSweepMaxSeconds: 600,
     fullSweepSoftSeconds: 600,
@@ -47,6 +48,7 @@ function world({ nodeCount = 400, each = 1000, reclaim = 22000, config = {} } = 
   engine.overflowRetries = new WeakMap();
   engine.overflowAgents = new WeakMap();
   const calls = [];
+  let atomicBatches = 0;
   engine.ctx = {
     tokenMeter: {
       measure: () => ({
@@ -61,32 +63,59 @@ function world({ nodeCount = 400, each = 1000, reclaim = 22000, config = {} } = 
     get: () => undefined,
     logger: { info: () => {}, warn: () => {} }
   };
-  // A batch pays for its leaf bodies through summarizeLeafAhead and commits them
-  // through compactRegion; this fixture performs both in the commit stub, so the
-  // generation half is a no-op that only has to carry the plan identity.
-  engine.summarizeLeafAhead = async (_agent, start, end) => ({ start, end, shadowedSeqs: [start], compiled: {} });
-  engine.compactRegion = async (start, end) => {
-    calls.push({ start, end });
-    // Drop the compacted nodes from the surface, which is what a real commit does.
-    const cut = state.live.findIndex((seq) => seq === start);
-    const stop = state.live.findIndex((seq) => seq === end);
-    if (cut >= 0 && stop >= cut) state.live = [...state.live.slice(0, cut), ...state.live.slice(stop + 1)];
-    state.total = Math.max(0, state.total - reclaim);
-    return { shadowedSeqs: [start], shadowedRange: { start, end }, shadowedTokenCount: reclaim };
+  // These are policy tests: the transport and surface are arithmetic fakes.
+  // Stage every range against the same surface and publish the fake state once,
+  // with no per-leaf await or target check inside an admitted atomic plan.
+  const publishPlan = (plan) => {
+    const before = state.live;
+    const dropped = new Set();
+    const results = [];
+    let priorEnd = -1;
+    for (const range of plan) {
+      const start = before.indexOf(range.start);
+      const end = before.indexOf(range.end);
+      assert.ok(start > priorEnd && end >= start, "ranges are present, disjoint and ordered");
+      const seqs = before.slice(start, end + 1);
+      for (const seq of seqs) dropped.add(seq);
+      priorEnd = end;
+      results.push({ shadowedSeqs: seqs, shadowedRange: range, shadowedTokenCount: reclaim });
+    }
+    state.live = before.filter((seq) => !dropped.has(seq));
+    state.total = Math.max(0, state.total - reclaim * plan.length);
+    calls.push(...plan);
+    return results.at(-1);
   };
-  return { engine, session, calls, state, agent: { session, options: {} } };
+  engine.summarizeLeafAhead = async (_agent, start, end) => {
+    const live = session.surface.nodes;
+    return { start, end, shadowedSeqs: live.slice(live.indexOf(start), live.indexOf(end) + 1), compiled: {} };
+  };
+  engine.sweepAtomicBatch = async (agent, plan, signal) => {
+    const before = [...state.live];
+    const beforeCalls = calls.length;
+    const bodies = await Promise.all(plan.map((range) => engine.summarizeLeafAhead(agent, range.start, range.end, signal)));
+    assert.equal(bodies.length, plan.length);
+    assert.deepEqual(state.live, before, "preparing a complete plan cannot mutate the surface");
+    assert.equal(calls.length, beforeCalls, "no leaf publishes before every body is ready");
+    signal?.throwIfAborted();
+    const result = publishPlan(plan);
+    atomicBatches += 1;
+    return { committed: plan.length, result, stopReason: "", measurement: engine.ctx.tokenMeter.measure(session), salvaged: [] };
+  };
+  engine.compactRegion = async (start, end) => publishPlan([{ start, end }]);
+  return { engine, session, calls, state, get atomicBatches() { return atomicBatches; }, agent: { session, options: {} } };
 }
 
 test("a sweep stops when it has reclaimed its target share, not only on the clock", async () => {
-  // threshold = min(200000*0.5, 200000-1000) = 99500; share 0.25 -> target 24875
-  // start 400000; one leaf reclaims 22000, so the target needs 2 leaves.
+  // A 100k threshold and 0.25 share owe 25k tokens. Two serial leaves would
+  // suffice, but an admitted four-leaf atomic plan must publish all four.
   const w = world();
   await w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false);
 
   assert.ok(w.calls.length >= 1, "at least one leaf");
-  assert.ok(w.calls.length <= 3, `the target should stop it early, not run all 40 passes (got ${w.calls.length})`);
+  assert.equal(w.calls.length, 4, "the complete four-leaf plan publishes as one unit");
+  assert.equal(w.atomicBatches, 1);
   const reclaimed = 400000 - w.state.total;
-  assert.ok(reclaimed >= 24875 - 22000, `reclaimed ${reclaimed} should reach the 24 875 target within one leaf`);
+  assert.ok(reclaimed >= 25000, "the full batch reaches at least the fixed floor");
 });
 
 test("the target is a SHARE of the threshold, so it scales with the window", async () => {
@@ -95,7 +124,8 @@ test("the target is a SHARE of the threshold, so it scales with the window", asy
   const small = world({ nodeCount: 200, each: 1000 });
   small.engine.config = resolveConfig({ ...small.engine.config, thresholdRatio: 0.5 });
   await small.engine.compactPressure(small.agent, small.session.requestHeader(), undefined, false);
-  assert.ok(small.calls.length >= 1, "a small backlog still compacts");
+  assert.equal(small.calls.length, 4, "small target still publishes its complete planned batch");
+  assert.equal(small.atomicBatches, 1);
 });
 
 test("with the target unreachable, the clock is what stops it and the stop is reported as partial", async () => {
@@ -107,8 +137,9 @@ test("with the target unreachable, the clock is what stops it and the stop is re
   // four bodies are generated and committed, and the next admission is refused.
   // The batch ceiling is part of the assertion on purpose — a batch that admitted
   // more than the plan asked for would be paying for leaves nobody planned.
-  assert.equal(w.calls.length, 4, "one batch runs, and the soft clock refuses the next one");
-  assert.ok(400000 - w.state.total < 24875, "and the target was not met");
+  assert.equal(w.calls.length, 4, "one complete batch runs, then the soft clock refuses another");
+  assert.equal(w.atomicBatches, 1);
+  assert.ok(400000 - w.state.total < 25000, "and the target was not met");
 });
 
 test("fullSweepTargetShare is sized from the budget, not copied from lcm-x", () => {

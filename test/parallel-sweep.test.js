@@ -304,21 +304,23 @@ test('a leaf whose summary never arrives keeps the commits already made', { skip
   const ranges = planOf(w, 4);
   assert.equal(ranges.length, 4, 'the fixture must owe four leaves');
 
-  const result = await w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false);
-  assert.ok(result !== null, 'the pass reports the checkpoint it did land');
-
+  await assert.rejects(
+    () => w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false),
+    /upstream stream timeout/u,
+    'the pass surfaces the leaf failure (nothing was committed to report)'
+  );
+  // The atomic batch publishes NOTHING off a failed member: no prefix, no partial round.
   const written = commits(w.session);
-  assert.equal(written.length, 1, 'exactly the leaf before the failed one was committed, got ' + written.length);
-  assert.equal(written[0].data.shadowedRange.start + '-' + written[0].data.shadowedRange.end, ranges[0].start + '-' + ranges[0].end);
-  // Nothing stranded: the failed leaf and everything after it are still raw text on
-  // the surface, and the transaction that DID commit closed cleanly.
+  assert.equal(written.length, 0, 'a failed batch writes no checkpoint, got ' + written.length);
+  assert.equal(w.session.log.filter((e) => e.type === 'compaction/start').length, 0, 'no transaction was opened');
+  // Nothing stranded: every planned leaf is still verbatim on the surface.
   const nodes = w.session.surface.nodes;
-  for (const range of ranges.slice(1)) {
+  for (const range of ranges) {
     assert.ok(nodes.includes(range.start), 'leaf ' + range.start + ' is still verbatim on the surface');
   }
-  assert.equal(w.session.log.filter((e) => e.type === 'compaction/start').length, 1);
-  assert.equal(w.session.log.filter((e) => e.type === 'compaction/end').length, 1);
-  assert.equal(w.session.log.filter((e) => e.type === 'compaction/end')[0].data.error, undefined, 'the committed leaf ended cleanly');
+  // The bodies that DID land are salvage, not garbage: the next pass pays for nothing.
+  const salvaged = w.engine.takeSalvaged(w.agent, ranges[0]);
+  assert.notEqual(salvaged, undefined, 'the body before the failed one was salvaged for the next pass');
 });
 
 test('a plan never reaches the retained tail, and its leaves are contiguous', { skip }, async () => {
@@ -436,18 +438,22 @@ test('a sweep that meets its target discards the bodies it has not committed', {
   const result = await w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false);
   assert.ok(result !== null, 'a target stop is partial progress, not a failure');
   assert.equal(w.calls.length, 4, 'the batch was paid in full');
-  assert.equal(commits(w.session).length, 1, 'but only the leaf that reached the target was committed');
-
-  // The three uncommitted spans are STILL VERBATIM on the surface: an unspent body
-  // costs tokens, never history.
+  // The atomic batch publishes WHOLE: the full planned round is one transaction, so the
+  // target check applies between batches — no partial publication of a single leaf.
   const nodes = w.session.surface.nodes;
-  for (const range of ranges.slice(1)) {
-    const original = before.filter((seq) => seq >= range.start && seq <= range.end);
-    assert.ok(original.length > 0, 'the planned leaf covers real surface nodes');
-    for (const seq of original) {
-      assert.ok(nodes.includes(seq), 'uncommitted leaf ' + range.start + '-' + range.end + ' keeps original node ' + seq);
-    }
+  const written = commits(w.session);
+  assert.equal(written.length, 4, 'the whole round landed as one publication: ' + written.length);
+  for (let index = 0; index < 4; index += 1) {
+    assert.equal(written[index].data.shadowedRange.start + '-' + written[index].data.shadowedRange.end,
+      ranges[index].start + '-' + ranges[index].end, 'leaf ' + index + ' matches its planned span');
   }
+  const nodesAfter = w.session.surface.nodes;
+  for (const range of ranges) {
+    // Every planned span was replaced by its checkpoint: the round is ON the surface.
+    assert.equal(nodes.includes(range.start) && nodes.includes(range.end), false,
+      'leaf ' + range.start + '-' + range.end + ' is folded away');
+  }
+  assert.ok(w.session.log.filter((e) => e.type === 'compaction/end').length === 4, 'and every transaction closed');
 });
 
 test('a single-leaf plan pays no batch bookkeeping', { skip }, async () => {

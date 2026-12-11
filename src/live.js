@@ -102,7 +102,7 @@ export const HOT_KEYS = Object.freeze([
     type: "integer",
     min: 1,
     label: "并行准备叶数",
-    desc: "同时准备多少个互不依赖的叶摘要。默认 4（历史值，可按路由承受能力调整）。它只决定「同时准备几片」，不决定凝聚：上层合并看同深度连续 checkpoint 是否达到凝聚扇入，两者无关。提交仍按 surface 顺序逐个进行。"
+    desc: "同时准备多少个互不依赖的叶摘要。默认 4（历史值，可按路由承受能力调整）。它只决定「同时准备几片」，不决定凝聚：上层合并看同深度连续 checkpoint 是否达到凝聚扇入，两者无关。整轮备齐并校验后在安全边界一次原子批量提交（顺序仍是 surface 顺序最老在前）。"
   },
   {
     key: "condensationFanin",

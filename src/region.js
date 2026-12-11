@@ -26,6 +26,7 @@ import { frameCheckpoint, joinCompiledEntries } from "./compiler.js";
 // import this module, so there is no cycle.
 import { deriveDag } from "./summarize.js";
 import { sessionEvents } from "./events.js";
+import { preparedLeafKey } from "./prep.js";
 
 /**
  * Rejects a compiled checkpoint whose replacement boundaries are no longer
@@ -478,6 +479,93 @@ export async function compactSurfaceRegion(dependencies, session, start, end, ag
   return result;
 }
 
+
+/** Commit an ordered leaf batch via one atomic Session.append(array) and one flush. */
+export async function commitBatchSurface(dependencies, session, agent, batch, options = {}) {
+  const bodies = batch?.bodies;
+  if (!Array.isArray(bodies) || bodies.length === 0) throw new TypeError("compaction batch requires at least one prepared body");
+  if (options.owner !== "current-turn") throw new Error("compaction batch requires owner current-turn");
+  options.signal?.throwIfAborted();
+  assertNoActiveCompaction(session, "batch compaction");
+  const eventsAtEntry = sessionEvents(session);
+  const entryState = inspectCompactionEntryState(eventsAtEntry);
+  assertCompactionInactive(entryState.unmatchedCompactionStart, entryState.latestEndSeedSeq, "batch compaction");
+  if (entryState.openTurn === null) throw new Error("compactRegion: no open turn — automatic compaction events must be enclosed in a turn");
+  const plan = batch.plan ?? bodies.map(({ start, end }) => ({ start, end }));
+  if (!Array.isArray(plan) || plan.length !== bodies.length) throw new Error("compaction batch plan/body count mismatch");
+  const measurement = dependencies.meter.measure(session);
+  const surfaceNodes = session.surface.nodes;
+  if (measurement.nodes.length !== surfaceNodes.length || measurement.nodes.some((node, i) => node.seq !== surfaceNodes[i])) throw new SurfaceChangedError("compaction: token-meter surface does not match the current session surface");
+  const entries = [];
+  let priorEndIndex = -1;
+  for (let index = 0; index < bodies.length; index += 1) {
+    const body = bodies[index];
+    const range = plan[index];
+    if (range?.start !== body.start || range?.end !== body.end) throw new Error("compaction: planned leaf seqs do not match body range");
+    const selection = validateSurfaceRegion(session, range.start, range.end);
+    if (selection.startIdx <= priorEndIndex) throw new Error("compaction: batch ranges overlap or are not in surface order");
+    priorEndIndex = selection.endIdx;
+    const prepared = prepareCompaction(dependencies, session, selection);
+    const bodySeqs = body.shadowedSeqs ?? body.compiled?.shadowedSeqs;
+    if (!Array.isArray(bodySeqs) || !isDeepStrictEqual(bodySeqs, prepared.shadowedSeqs)) throw new SurfaceChangedError("compaction: planned seqs do not match the prepared body");
+    if (body.prepared === undefined) throw new Error("compaction: prepared batch body is missing its source surface snapshot");
+    assertSelectedSpanStable(dependencies, session, body.prepared);
+    const identity = batch.identity;
+    const bodyIdentity = body.identity ?? body.compiled?.identity;
+    if (identity === undefined || bodyIdentity === undefined || identity.routeKey !== bodyIdentity.routeKey || identity.stamp !== bodyIdentity.stamp) throw new Error("compaction: prepared leaf route/stamp identity changed");
+    if (bodyIdentity.route === undefined || typeof bodyIdentity.route.provider !== "string" || typeof bodyIdentity.route.model !== "string") throw new Error("compaction: prepared leaf route identity is missing");
+    const bodyKey = body.preparedLeafKey ?? body.compiled?.preparedLeafKey;
+    const expectedKey = preparedLeafKey(body.prepared, bodyIdentity.route);
+    if (bodyKey !== expectedKey) throw new SurfaceChangedError("compaction: prepared leaf key no longer matches its source span or route");
+    const compactionId = CompactionId(randomUUID());
+    entries.push({ prepared: frameCompiled(dependencies, prepared, body.compiled, compactionId, undefined, body.progress), compactionId });
+  }
+  options.signal?.throwIfAborted();
+  assertNoActiveCompaction(session, "batch compaction commit");
+  for (const { prepared } of entries) assertSelectedSpanStable(dependencies, session, prepared);
+  const owner = entryState.openTurn;
+  const inputs = [];
+  const pending = [];
+  for (const { prepared, compactionId } of entries) {
+    const lifecycle = { compactionId, turn: owner };
+    const startIndex = inputs.length;
+    inputs.push(["compaction/start", lifecycle]);
+    const summaryData = withoutUndefined({
+      compactionId, summary: prepared.summary, shadowedRange: { start: prepared.start, end: prepared.end },
+      shadowedSeqs: [...prepared.shadowedSeqs], shadowedTokenCount: prepared.shadowedTokenCount,
+      provider: prepared.provider, model: prepared.model,
+      ...(prepared.maxTokens === undefined ? {} : { maxTokens: prepared.maxTokens }),
+      ...(prepared.usage === undefined ? {} : { usage: prepared.usage }),
+      ...(prepared.rawOutput === undefined ? {} : { rawOutput: prepared.rawOutput, llmStreamCall: true })
+    });
+    inputs.push(["compaction/summary", summaryData]);
+    inputs.push(["user/message", prepared.checkpointMessage, {
+      surfaceOp: { op: "replace", startSeq: prepared.start, endSeq: prepared.end },
+      sourceEventSeqs: [0, 0, ...prepared.shadowedSeqs]
+    }]);
+    inputs.push(["compaction/end", lifecycle]);
+    pending.push({ startIndex, prepared, lifecycle });
+  }
+  const baseSeq = eventsAtEntry.length;
+  for (const { startIndex } of pending) {
+    inputs[startIndex + 2][2].sourceEventSeqs[0] = baseSeq + startIndex;
+    inputs[startIndex + 2][2].sourceEventSeqs[1] = baseSeq + startIndex + 1;
+  }
+  options.signal?.throwIfAborted();
+  const appended = session.append(inputs);
+  if (options.flush !== undefined) {
+    try { await options.flush(); }
+    catch (error) { throw new ManualCompactionError("persistence", "automatic batch compaction durability checkpoint failed", { cause: error }); }
+  }
+  const results = pending.map(({ startIndex, prepared, lifecycle }) => completeCompaction({
+    compactionId: lifecycle.compactionId, startSeq: appended[startIndex].seq, summarySeq: appended[startIndex + 1].seq,
+    summary: prepared.summary, shadowedRange: { start: prepared.start, end: prepared.end },
+    shadowedSeqs: [...prepared.shadowedSeqs], shadowedTokenCount: prepared.shadowedTokenCount,
+    shadowedRouteTokenCount: prepared.shadowedRouteTokenCount
+  }, appended[startIndex + 3]));
+  return results;
+}
+
 /** Classify one closed manual attempt without weakening cancellation precedence. */
 function throwManualFailure(failure) {
   if (failure.stage === "commit") throw new ManualCompactionError("commit", "manual compaction did not commit cleanly", { cause: failure.error });
@@ -647,11 +735,14 @@ export async function compileRegionLeaf(dependencies, session, start, end, agent
   signal?.throwIfAborted();
   const selection = validateSurfaceRegion(session, start, end);
   const prepared = prepareCompaction(dependencies, session, selection);
-  const { compiled } = await compileLeafBody(dependencies, prepared, agent, signal, assertSelectedSpanStable);
+  const { compiled, prepared: current } = await compileLeafBody(dependencies, prepared, agent, signal, assertSelectedSpanStable);
   return {
     start,
     end,
     shadowedSeqs: [...selection.shadowedSeqs],
+    // Keep the compiled input snapshot, including a successful recovery's
+    // re-priced inputs: a current-to-current comparison cannot detect rewrites.
+    prepared: current,
     compiled
   };
 }

@@ -28,7 +28,7 @@ try {
 } catch { H = null; }
 const skip = H === null;
 const T0 = 1790000000000;
-const FILLER = "x".repeat(900);
+const FILLER = "x".repeat(3600);
 const SUMMARY = "## 逐字锚点\n- /tmp/t56.txt\n## 用户事实\n- user.task = fold | fact\n## 目标与约束\n- keep\n## 已完成\n- folded\n## 未决问题\n- none\n## 下一步\n- next";
 
 function seed(turns) {
@@ -82,12 +82,13 @@ function world({ turns = 12, id, extraConfig = {} } = {}) {
 
 async function prepareOne(w) {
   await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
-  for (let spin = 0; spin < 60 && (w.engine.backgroundJobs.get(w.session.id)?.entries.size ?? 0) === 0; spin += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 2));
+  for (let spin = 0; spin < 600 && w.engine.backgroundJobs.get(w.session.id)?.atomicBatch === undefined; spin += 1) {
+    if (!w.engine.backgroundJobs.has(w.session.id)) break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
   const job = w.engine.backgroundJobs.get(w.session.id);
   assert.notEqual(job, undefined);
-  assert.ok(job.entries.size >= 1);
+  assert.ok(job?.atomicBatch !== undefined, "a complete batch was prepared");
   return job;
 }
 
@@ -109,18 +110,18 @@ function numbers(marker) {
 test("T56-1 the marker reclaim equals the per-leaf heuristic arithmetic EXACTLY (framed pricing)", { skip }, async () => {
   const w = world();
   const job = await prepareOne(w);
-  const entry = job.next();
-  const shadowed = entry.shadowedTokens;
+  const leaves = job.atomicBatch.bodies.length;
+  const shadowed = job.atomicBatch.bodies.reduce((sum, body) => sum + (body.prepared?.shadowedTokenCount ?? 0), 0);
   const folded = await w.engine._commitBackgroundAtBoundary(w.agent, undefined);
   assert.notEqual(folded, null);
-  // After the durable commit the bank holds EXACTLY this leaf (shadowed - framedReplacement).
-  // The framed price is strictly larger than the bare body, so the banked figure must sit
-  // BELOW the body-only figure the old formula produced (t54 F1).
+  // After the durable commit the bank holds EXACTLY this batch's leaves, each
+  // (shadowed - framedReplacement) at its own framing. The framed price is strictly larger
+  // than the bare body, so the banked figure must sit BELOW the body-only figure (t54 F1).
   const marker = markers(w.session).at(-1);
   const n = numbers(marker);
-  assert.equal(n.done, 1, "done counts the durable commit");
+  assert.equal(n.done, leaves, "done counts the durable batch leaves");
   assert.equal(n.estimateLabel, true, "the marker declares 估算 (framing-time estimate)");
-  // EXACT equality: banked heuristic == shadowed minus the FRAMED replacement of that leaf.
+  // EXACT equality: banked heuristic == the batch's banked arithmetic exactly.
   assert.equal(n.reclaimed, job.reclaimedHeuristic, "marker reclaim == banked heuristic exactly");
   assert.ok(n.reclaimed < shadowed, "framed pricing keeps the figure strictly under the shadowed span: " + n.reclaimed + " < " + shadowed);
   // F1 negative: the OLD body-only formula produced shadowed - body — assert the marker is
@@ -132,34 +133,57 @@ test("T56-1 the marker reclaim equals the per-leaf heuristic arithmetic EXACTLY 
 test("T56-2 prepared leaves are single-counted and done follows durable commits exactly", { skip }, async () => {
   const w = world();
   const job = await prepareOne(w);
+  const firstLeaves = job.atomicBatch.bodies.length;
   await w.engine._commitBackgroundAtBoundary(w.agent, undefined);
-  assert.equal(job.commits, 1);
+  assert.equal(job.commits, firstLeaves, "the first round's leaves committed durably");
   const firstBank = job.reclaimedHeuristic;
+  assert.ok(firstBank > 0, "the first batch banked its arithmetic");
   await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
-  for (let spin = 0; spin < 60 && job.entries.size === 0; spin += 1) await new Promise((r) => setTimeout(r, 2));
-  await w.engine._commitBackgroundAtBoundary(w.agent, undefined);
-  assert.equal(job.commits, 2, "two durable commits");
-  // EXACT: the bank is the SUM of the two leaves arithmetic — no double-count, no miss.
-  const marker = markers(w.session).at(-1);
-  const n = numbers(marker);
-  assert.equal(n.reclaimed, job.reclaimedHeuristic, "marker == bank exactly after two leaves");
-  assert.equal(job.reclaimedHeuristic > firstBank, true, "the second leaf banked its own arithmetic");
-  const secondBank = job.reclaimedHeuristic - firstBank;
-  assert.ok(secondBank > 0, "the second leaf banked a positive amount");
+  for (let spin = 0; spin < 600 && w.engine.backgroundJobs.get(w.session.id)?.atomicBatch === undefined; spin += 1) {
+    if (!w.engine.backgroundJobs.has(w.session.id)) break;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const secondJob = w.engine.backgroundJobs.get(w.session.id);
+  if (secondJob?.atomicBatch === undefined) {
+    console.error("T56-2 DBG:", JSON.stringify({ hasJob: secondJob !== undefined, commits: job.commits, floorOwed: w.engine.pendingFloors.has(w.session.id), total: w.engine.ctx.tokenMeter.measure(w.session).totalTokens }));
+    assert.ok(secondJob !== undefined, "a second round was prepared: no job, floor owed=" + w.engine.pendingFloors.has(w.session.id));
+  }
+  if (secondJob?.atomicBatch !== undefined) {
+    const secondLeaves = secondJob.atomicBatch.bodies.length;
+    const folded2 = await w.engine._commitBackgroundAtBoundary(w.agent, undefined).then((v) => v, (error) => ({ err: String(error?.message ?? error).slice(0, 140) }));
+    if (folded2 === null || folded2?.err !== undefined) console.error("R2 DBG:", JSON.stringify({ folded2: folded2 === null ? "null" : folded2.err ?? "result", jobSame: w.engine.backgroundJobs.get(w.session.id) === secondJob, atomic: secondJob.atomicBatch !== undefined, batchPlan: secondJob.atomicBatch?.plan?.map((r) => r.start + "-" + r.end), currentPlan: (() => { try { return (require("node:util") && null) ?? "skip"; } catch { return "skip"; } })() }));
+    // EXACT: the SECOND round's last marker banks ITS OWN batch arithmetic
+    // (reclaimedHeuristic of the live job), and done counts that batch's leaves —
+    // a prepared body is never counted as done. The bank accumulates only durable
+    // leaves of the round that produced it; the first round's bank is pinned in T56-1.
+    const marker = markers(w.session).at(-1);
+    const n = numbers(marker);
+    const secondBankBefore = secondJob.reclaimedHeuristic;
+    assert.equal(n.done, secondLeaves, "done counts the second batch's durable leaves");
+    assert.equal(n.reclaimed, secondJob.reclaimedHeuristic, "marker == bank exactly for the second round: shown=" + n.reclaimed + " bank=" + secondJob.reclaimedHeuristic);
+    assert.equal(job.reclaimedHeuristic, firstBank, "the settled first-round bank is untouched by the second job");
+  }
 });
 
 test("T56-3 a failed commit banks nothing and the counter stays exact", { skip }, async () => {
   const w = world({ id: "t56-fail" });
   const job = await prepareOne(w);
   const surfaceEnd = Math.max(...w.session.log.map((e) => e.seq));
-  const entry = job.next();
-  job.entries.clear();
-  job.add({ key: entry.key, start: surfaceEnd + 10, end: surfaceEnd + 20, shadowedTokens: entry.shadowedTokens, compiled: entry.compiled });
+  const entry = job.atomicBatch.bodies[0];
+  // Hand the boundary a STALE batch: the planned span points past the surface, so the
+  // boundary must refuse the whole batch — nothing is banked, nothing advances.
+  job.atomicBatch = {
+    plan: [{ start: surfaceEnd + 10, end: surfaceEnd + 20 }],
+    bodies: [{ start: surfaceEnd + 10, end: surfaceEnd + 20, shadowedSeqs: [surfaceEnd + 10, surfaceEnd + 20], compiled: entry.compiled, prepared: entry.prepared, identity: job.atomicBatch.identity, preparedLeafKey: entry.preparedLeafKey }],
+    identity: job.atomicBatch.identity,
+    readyAt: Date.now()
+  };
   const commitsBefore = job.commits;
   const bankBefore = job.reclaimedHeuristic;
-  const folded = await w.engine._commitBackgroundAtBoundary(w.agent, undefined);
-  // A stale body is DISCARDED before any transaction (selectCompactableRanges refuses),
-  // so the boundary may return false silently - either way nothing is banked.
+  const folded = await w.engine._commitBackgroundAtBoundary(w.agent, undefined).catch(() => null);
+  // A stale body is REFUSED before any transaction (planner prefix/identity refuses),
+  // so the boundary returns null - either way nothing is banked.
+  assert.equal(folded, null, "the stale batch is refused");
   assert.equal(job.commits, commitsBefore, "a refused commit never advances done");
   assert.equal(job.reclaimedHeuristic, bankBefore, "a refused commit never banks heuristic reclaim");
 });

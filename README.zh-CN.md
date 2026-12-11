@@ -69,6 +69,15 @@
     summaryFloorTokens: 2000   # lcm-x leaf_target_min_tokens
     checkpointCap: 2000        # lcm-x leaf_target_max_tokens（相等是有意的）
     leafSpanTokens: 24000      # 一次压缩最多吃这么多；48000 可把调用次数减半
+    leafConcurrency: 4         # 一轮同时「准备」多少个叶摘要（默认 4；只是生成窗口，与 fan-in/提交宽度无关）
+    # 自动阈值 sweep 在会话空闲时按 leafConcurrency（默认 4）并发准备同层叶摘要，
+    # 整轮全部备齐并校验后，才在安全边界（当前 turn 的 pre-step）一次性原子提交：单次日志追加，含
+    # 每叶的 start/summary/替换/end 四事件组，按表面顺序最老在前。任一叶失败则整批
+    # 零提交、已生成的体留给下轮回收；提交后只做一次落盘 flush，flush 失败时新
+    # checkpoint 仅在内存中（不算 durable），fail-closed 闩停止该会话后续压缩直到
+    # 探测 flush 成功。崩溃后的磁盘恢复是 JSONL 写入方的尽力 torn-tail 截断，不是
+    # 绝对的原子回滚。手动 /compact、overflow 恢复、nightly 与 idle 强制 pass 保持
+    # 逐叶串行。
     condensationFanin: 4       # 同深度 checkpoint 凑够这个数就合并成上一层的一个节点
     anchorPointers: true       # 事后给每条逐字锚点补 (seq N)
     emptySummaryRetries: 2     # 无文本块的响应重试；有文本但被截断的从不重试
@@ -190,6 +199,7 @@ dsh --profile web --dump-config | grep -A1 -E 'id: compaction-basic|id: compacti
 - **日志是真相，checkpoint 是视图。** checkpoint 从不销毁 agent 再也够不到的信息——正因如此本后端能比纯摘要式压得更狠。
 - **锚点是一张枚举清单，不是一句请求。** 让模型在写散文时“保留重要字符串”能留住约 40%；让它一行一条地列出每个标识符能留住约 74%。实测，见 [bench/REPORT.md](bench/REPORT.md)。
 - **指针密度胜过摘要密度。** 业界的测量收敛到同一点（Anthropic 的 just-in-time context、Letta 的 filesystem-as-memory、memory-bench 的 agentic grep）：让模型能重读原文的收益，大于把原文塞进摘要里的收益。
+- **一轮一次原子提交。** 自动阈值路径在会话空闲时按 leafConcurrency 并发准备叶摘要，整轮备齐并校验后在安全边界（当前 turn 的 pre-step）单次批量提交；准备不碰表面，任一叶失败零前缀，flush 失败按 fail-closed 闩处理。侧栏运行值卡显示配置的并行叶数。
 - **两个时钟，不是一个。** 软目标决定何时不再**开**新叶，硬上限约束已经在跑的那一个——没有任何预算能中断它。缺了软层，一个在剩 5 秒时被批准、要跑 17 秒的叶会把上限顶穿 12 秒。
 - **手动预算按剩余工作滚动估算。** `/compact` 每批用真实墙钟耗时（含等待、重试与提交）更新吞吐，以「已耗时间＋剩余叶估时＋收尾预留」推导剩余额度；后续快批不会把截止时间倒推到过去。已准入的手动批次完成有序提交，不因旧估时丢弃已生成体；这是一份动态工作量估算，不是强制中断在飞请求的总时长上限。自动 sweep 的时钟语义不变。每片展示累计进度、用时与回收估值，分母明确标为「约」，因为凝聚会新增处理片数；这些展示字段不进入模型上下文。
 - **空闲续跑。** 一次 sweep 在软目标上停下时，会话仍在阈值之上；以前只有下一次 `agent/pre-step`（也就是操作者再敲一句）会接上它。现在 `idle` 时也会跑一轮同样受全部闸门约束的 pass。

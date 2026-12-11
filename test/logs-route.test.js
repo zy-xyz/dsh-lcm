@@ -234,7 +234,13 @@ test("a compaction pass records its start and its stop reason, with no prose", a
       get: () => undefined,
       logger: { info() {}, warn() {} }
     };
-    engine.summarizeLeafAhead = async (_agent, start, end) => ({ start, end, shadowedSeqs: [start], compiled: {} });
+    engine.summarizeLeafAhead = async (agent2, start, end) => {
+      const seqs = agent2.session.surface.nodes.filter((q) => q >= start && q <= end);
+      return { start, end, shadowedSeqs: seqs, prepared: undefined, compiled: {} };
+    };
+    // The log-pairing contract is the sweep's exit vocabulary, shared by both runners;
+    // this fixture's commit stub has no turn enclosure, so the serial runner carries it.
+    engine.sweepAtomicBatch = engine.sweepLeafBatch.bind(engine);
     const realNow = Date.now;
     let now = realNow();
     engine.compactRegion = async (start, end) => {

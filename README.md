@@ -120,11 +120,20 @@ Full annotated file: [`config.example.yaml`](config.example.yaml).
     summaryFloorTokens: 2000   # lcm-x leaf_target_min_tokens
     checkpointCap: 2000        # lcm-x leaf_target_max_tokens (equal on purpose)
     leafSpanTokens: 24000      # one compaction summarises at most this much; 48000 halves the call count
-    # An automatic sweep generates up to PARALLEL_LEAF_LIMIT (4) of these leaves
-    # CONCURRENTLY, then commits them oldest first: the leaves are independent
-    # spans, but a commit rewrites the surface, so exactly one runs at a time and
-    # the order is the surface's. Measured on one seed and a stubbed 2.5 s leaf:
-    # serial 15 046 ms, four-wide 5 028 ms (2.99x), same tokens reclaimed.
+    leafConcurrency: 4         # how many independent leaf summaries one round may PREPARE
+                               # at once (default 4; a generation window only — not fan-in, not commit width)
+    # An automatic threshold sweep PREPARES up to leafConcurrency (4) of these leaves
+    # CONCURRENTLY while the session is idle, and only when the WHOLE round is prepared
+    # and validated does it
+    # commit it in ONE atomic batch append at a safe boundary (the current turn's
+    # pre-step), oldest first in surface order. If any leaf fails, nothing is
+    # committed — no prefix lands — and already-generated bodies are salvaged for
+    # the next round. The commit is followed by exactly one durability flush; a
+    # failed flush leaves the new checkpoints in memory only (not durable) and
+    # arms the fail-closed latch until a probe flush succeeds. On-disk recovery
+    # is the JSONL writer's best-effort torn-tail truncation, not absolute atomic
+    # disk rollback. Measured on one seed and a stubbed 2.5 s leaf: serial
+    # 15 046 ms, four-wide 5 028 ms (2.99x), same tokens reclaimed.
     # Manual /compact, overflow recovery, the nightly pass and the idle force pass
     # stay serial.
     condensationFanin: 4       # same-depth checkpoints merge into one higher node at this fanin
@@ -255,6 +264,30 @@ Compaction records contain route-independent metadata such as trigger mode, pass
 
 The Logs tab polls only while open, shows local time with the original ISO timestamp on hover, and separates plugin scope from the active session.
 
+## Concurrency and atomic batch commits
+
+The automatic threshold path prepares leaf summaries while the session is idle
+through a bounded concurrent window (`leafConcurrency`, default 4 — a
+generation knob, unrelated to `condensationFanin`), then commits the fully
+prepared round as ONE atomic batch at a safe boundary: a single log append
+holding every leaf's
+`compaction/start|summary|replacement|end` group, oldest first. Failure rules:
+
+- a leaf that fails to prepare commits nothing for the round; bodies that did
+  land are salvaged for the next round;
+- the batch is re-validated at the boundary (route, config stamp, span, source
+  keys, per-leaf shrink gate) and a failed check commits nothing;
+- the commit is followed by exactly one durability flush. A failed flush leaves
+  the batch visible in memory only and arms the fail-closed latch — no further
+  compaction is priced or committed for that session until a probe flush
+  succeeds;
+- on-disk recovery after a crash is the JSONL writer's best-effort torn-tail
+  truncation, not absolute atomic disk rollback.
+
+The LCM panel's run-values card shows the configured parallel-leaf width;
+`leafConcurrency` is hot-configurable and only re-prices future rounds. Manual /compact, overflow recovery, the nightly pass
+and the idle force pass keep the serial one-leaf transaction.
+
 ## Tools
 
 | tool | purpose |
@@ -338,6 +371,9 @@ verified in a live profile.
 - **The DAG is derived, not stored.** `deriveDag()` reconstructs checkpoint
   depth from `compaction/summary` events plus their replacement message. No side
   store, no migration, rebuildable after any restart.
+- **One atomic batch per round.** The automatic threshold path prepares the
+  whole round concurrently and commits it once; the surface never shows a
+  half-committed round.
 - **Fail closed.** A transport failure, a rate limit or an abort raises; the
   transaction writes one `compaction/end` with the error and the original history
   is untouched. A model-side outcome does not raise: an empty body and an

@@ -41,6 +41,9 @@ function sweepWorld({ nodeCount, each, window, reclaim = 22000, config = {} }) {
     fullSweepMaxPasses: 60,
     fullSweepMaxSeconds: 600,
     fullSweepSoftSeconds: 0,
+    // Two-wide batches keep window/share targets distinguishable while testing
+    // indivisible multi-leaf publication (round-up, never a committed prefix).
+    leafConcurrency: 2,
     summaryFloorTokens: 2000,
     leafSpanTokens: 24000,
     ...config
@@ -64,18 +67,44 @@ function sweepWorld({ nodeCount, each, window, reclaim = 22000, config = {} }) {
     get: () => undefined,
     logger: { info: () => {}, warn: () => {} }
   };
-  // A batch pays for its leaf bodies through summarizeLeafAhead and commits them
-  // through compactRegion; this fixture performs both in the commit stub, so the
-  // generation half is a no-op that only has to carry the plan identity.
-  engine.summarizeLeafAhead = async (_agent, start, end) => ({ start, end, shadowedSeqs: [start], compiled: {} });
-  engine.compactRegion = async (start, end) => {
-    calls.push({ start, end });
-    const cut = state.live.indexOf(start);
-    const stop = state.live.indexOf(end);
-    if (cut >= 0 && stop >= cut) state.live = [...state.live.slice(0, cut), ...state.live.slice(stop + 1)];
-    state.total = Math.max(0, state.total - reclaim);
-    return { shadowedSeqs: [start], shadowedRange: { start, end }, shadowedTokenCount: reclaim };
+  // These are policy tests: the transport and surface are arithmetic fakes.
+  // Stage every range against the same surface and publish the fake state once,
+  // with no per-leaf await or target check inside an admitted atomic plan.
+  const publishPlan = (plan) => {
+    const before = state.live;
+    const dropped = new Set();
+    const results = [];
+    let priorEnd = -1;
+    for (const range of plan) {
+      const start = before.indexOf(range.start);
+      const end = before.indexOf(range.end);
+      assert.ok(start > priorEnd && end >= start, "ranges are present, disjoint and ordered");
+      const seqs = before.slice(start, end + 1);
+      for (const seq of seqs) dropped.add(seq);
+      priorEnd = end;
+      results.push({ shadowedSeqs: seqs, shadowedRange: range, shadowedTokenCount: reclaim });
+    }
+    state.live = before.filter((seq) => !dropped.has(seq));
+    state.total = Math.max(0, state.total - reclaim * plan.length);
+    calls.push(...plan);
+    return results.at(-1);
   };
+  engine.summarizeLeafAhead = async (_agent, start, end) => {
+    const live = session.surface.nodes;
+    return { start, end, shadowedSeqs: live.slice(live.indexOf(start), live.indexOf(end) + 1), compiled: {} };
+  };
+  engine.sweepAtomicBatch = async (agent, plan, signal) => {
+    const before = [...state.live];
+    const beforeCalls = calls.length;
+    const bodies = await Promise.all(plan.map((range) => engine.summarizeLeafAhead(agent, range.start, range.end, signal)));
+    assert.equal(bodies.length, plan.length);
+    assert.deepEqual(state.live, before, "preparing a complete plan cannot mutate the surface");
+    assert.equal(calls.length, beforeCalls, "no leaf publishes before every body is ready");
+    signal?.throwIfAborted();
+    const result = publishPlan(plan);
+    return { committed: plan.length, result, stopReason: "", measurement: engine.ctx.tokenMeter.measure(session), salvaged: [] };
+  };
+  engine.compactRegion = async (start, end) => publishPlan([{ start, end }]);
   return { engine, session, calls, config: engine.config };
 }
 
@@ -91,7 +120,9 @@ function expectedLeaves(config, window, reclaim) {
     headroomTokens: config.headroomTokens
   }, window, 8000);
   const target = Math.floor(spec.thresholdTokens * config.fullSweepTargetShare);
-  return { leaves: Math.ceil(target / reclaim), threshold: spec.thresholdTokens, target };
+  const requiredLeaves = Math.ceil(target / reclaim);
+  const width = config.leafConcurrency;
+  return { leaves: Math.ceil(requiredLeaves / width) * width, threshold: spec.thresholdTokens, target };
 }
 
 const HEADER = { config: { provider: "p", model: "m" }, tools: [] };

@@ -23,7 +23,7 @@ try {
 } catch { H = null; }
 const skip = H === null;
 const T0 = 1790000000000;
-const FILLER = "x".repeat(900);
+const FILLER = "x".repeat(3600);
 const SUMMARY = "## 逐字锚点\n- /tmp/t75.txt\n## 目标与约束\n- keep\n## 已完成\n- folded\n## 未决问题\n- none\n## 下一步\n- continue";
 
 function seed(turns) {
@@ -68,10 +68,11 @@ function world({ turns = 12, id } = {}) {
   return { engine, session, agent, entries };
 }
 
-async function waitForBody(w, spins = 60) {
+async function waitForBody(w, spins = 600) {
   for (let spin = 0; spin < spins; spin += 1) {
-    if ((w.engine.backgroundJobs.get(w.session.id)?.entries.size ?? 0) > 0) return true;
-    await new Promise((resolve) => setTimeout(resolve, 2));
+    if (w.engine.backgroundJobs.get(w.session.id)?.atomicBatch !== undefined) return true;
+    if (!w.engine.backgroundJobs.has(w.session.id)) return false;
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
   return false;
 }
@@ -88,24 +89,24 @@ test("T75-1 pressure defer -> job -> leaf -> commit -> terminal share ONE decisi
   assert.notEqual(job, undefined, "the background job started");
   assert.equal(w.engine.decisionFor(w.session.id), d1, "the job reuses the decision instead of minting a second one");
 
-  assert.equal(await waitForBody(w), true, "a leaf body was prepared");
+  assert.equal(await waitForBody(w), true, "a complete leaf batch was prepared");
   const folded = await w.engine._commitBackgroundAtBoundary(w.agent, undefined);
-  assert.notEqual(folded, null, "the prepared body committed");
+  assert.notEqual(folded, null, "the prepared batch committed");
   w.engine._settleBackground(w.session, "floor reached", { phase: "done" });
 
   const rows = w.entries();
   const byEvent = (event, phase) => rows.filter((row) => row.event === event && (phase === undefined || row.details?.phase === phase));
   const pressure = byEvent("compaction/pressure").filter((row) => row.details.decision === "compact");
   const jobRow = byEvent("compaction/job", "prepare");
-  const prepared = byEvent("compaction/leaf", "prepare-start");
-  const committed = byEvent("compaction/leaf", "commit-success");
+  const prepared = byEvent("compaction/background", "batch-ready");
+  const committed = byEvent("compaction/batch", "batch-commit");
   const terminal = byEvent("compaction/background").filter((row) => row.details.terminal === true);
   assert.equal(pressure.length, 1, "one pressure decision row");
   assert.equal(jobRow.length, 1, "one job row");
-  assert.ok(prepared.length >= 1, "at least one leaf preparation row");
-  assert.equal(committed.length, 1, "one commit row");
+  assert.ok(prepared.length >= 1, "the batch-ready row joins the decision");
+  assert.equal(committed.length, 1, "one batch-commit row");
   assert.equal(terminal.length, 1, "one terminal row");
-  for (const [label, row] of [["pressure", pressure[0]], ["job", jobRow[0]], ["prepare", prepared[0]], ["commit", committed[0]], ["terminal", terminal[0]]]) {
+  for (const [label, row] of [["pressure", pressure[0]], ["job", jobRow[0]], ["commit", committed[0]], ["terminal", terminal[0]]]) {
     assert.equal(row.details.decisionId, d1, label + " row joins the same decision, got " + row.details.decisionId);
   }
 });

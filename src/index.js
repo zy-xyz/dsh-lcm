@@ -35,7 +35,7 @@ import { PreparedBodyStore, preparedRoot } from "./prepared-store.js";
 import { manualBudget } from "./manual-budget.js";
 import { appendAssertions, buildAssertionInstruction, markMined, parseAssertions, readMined, unminedCheckpoints } from "./assertion.js";
 import { appendRollup, buildRollupInstruction, buildRollupRecord, isChronology, pendingRollups, planDayRollups, readRollups } from "./rollup.js";
-import { assertNoActiveCompaction, compactSurfaceRegion, compileRegionLeaf, prepareCompaction, selectCompactableRange, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
+import { SurfaceChangedError, buildCheckpointMessage, assertNoActiveCompaction, commitBatchSurface, compactSurfaceRegion, compileRegionLeaf, prepareCompaction, selectCompactableRange, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
 import { ProactiveCompaction, ProactiveError, proactiveRoot } from "./proactive.js";
 import { EmphasisError } from "./emphasis.js";
 import { defineCompactTool, renderJob, renderOffer } from "./proactive-tool.js";
@@ -2011,6 +2011,25 @@ export class LcmCompactionEngine extends CompactionEngine {
     if (id === undefined) return;
     const job = this.backgroundJobs?.get(id);
     if (job === undefined) return;
+    const batch = job.atomicBatch;
+    // Only the complete, live ready handoff survives a wake. Optional-chain
+    // lengths compare equal when BOTH are absent; empty/sparse plans likewise
+    // are not evidence that any preparation has completed.
+    const ready = batch !== undefined && batch !== null
+      && job.terminal !== true && job.abort?.signal?.aborted !== true
+      && Number.isFinite(batch.readyAt)
+      && Array.isArray(batch.plan) && batch.plan.length > 0
+      && Array.isArray(batch.bodies) && batch.bodies.length === batch.plan.length
+      && Array.from(batch.plan).every((range, index) => {
+        const body = batch.bodies[index];
+        return range !== undefined && range !== null && body !== undefined && body !== null
+          && body.compiled !== undefined && body.compiled !== null
+          && body.start === range.start && body.end === range.end;
+      });
+    if (ready) {
+      engineDebug(this.config, "complete prepared atomic batch retained for the next current-turn boundary");
+      return;
+    }
     // A YIELD: the job goes, the floor stays. The user is back, and the sweep that runs
     // for them must aim at the same floor rather than pricing a fresh share on top.
     this._settleBackground(agent?.session, "inbox has new work", {
@@ -2189,29 +2208,71 @@ export class LcmCompactionEngine extends CompactionEngine {
    */
   async _commitBackgroundAtBoundary(agent, signal) {
     const session = agent?.session;
-    if (session === undefined || session === null) return null;
-    if (this._flushLatched(agent)) return null;
-    if (!this.ownsAgent(agent)) return null;
+    if (session === undefined || session === null || this._flushLatched(agent) || !this.ownsAgent(agent)) return null;
     const job = this.backgroundJobs?.get(session.id);
-    if (job === undefined) return null;
-    const entry = job.next();
-    if (entry === undefined) return null;
+    const batch = job?.atomicBatch;
+    if (batch === undefined || batch.bodies.length !== batch.plan.length) return null;
+    if (signal?.aborted === true || agent?.inbox?.hasPending === true) return null;
     const spec = await this._proactiveSpec(agent);
     if (spec === undefined) return null;
-    const committed = await this._commitBackgroundBody(agent, session, entry, job, spec, "current-turn", signal);
-    if (committed === true) {
-      const measured = this.ctx.tokenMeter.measure(session).totalTokens;
-      job.observe(measured);
-      this.preparedBodies?.forget(session.id, entry.key);
-      if (job.done) {
-        this._settleBackground(session, "floor reached", {
-          phase: "done",
-          message: `background job finished: reclaimed ${job.reclaimed}/${job.targetTokens} tokens`,
-          details: { tokens: measured }
-        });
+    const before = this.ctx.tokenMeter.measure(session).totalTokens;
+    try {
+      if (this.backgroundJobs?.get(session.id) !== job) return null;
+      const requestTarget = routedTarget(session);
+      if (requestTarget === undefined || requestTarget.provider + "/" + requestTarget.model !== job.requestRouteKey) throw new SurfaceChangedError("atomic batch: request route changed");
+      const currentPlan = selectCompactableRanges(session, this.ctx.tokenMeter.measure(session), spec.retainTokens,
+        this.config.summaryFloorTokens, this.config.leafSpanTokens, this.config.condensationFanin, Number.MAX_SAFE_INTEGER);
+      if (!batch.plan.every((range, index) => range.start === currentPlan[index]?.start && range.end === currentPlan[index]?.end)) throw new SurfaceChangedError("atomic batch: retention or source plan changed");
+      // This is the ONLY publish point for the ordinary pressure job. It is a
+      // current-turn boundary; idle preparation never calls a commit API.
+      this._assertAtomicBatchIdentity(agent, batch.plan, batch.identity, batch.bodies);
+      const heuristic = new Array(batch.bodies.length).fill(0);
+      const progressBodies = batch.bodies.map((body, index) => ({
+        ...body,
+        progress: (prepared, compiled, framedTokens) => {
+          const framed = framedTokens ?? compiled?.stats?.tokens ?? 0;
+          heuristic[index] = Math.max(0, (prepared.shadowedTokenCount ?? 0) - framed);
+          const running = heuristic.slice(0, index + 1).reduce((sum, value) => sum + value, 0);
+          return "自动压缩进度：已压 " + (job.commits + index + 1) + "/约" + (job.commits + batch.bodies.length) + " 片；累计回收 ~" + (job.reclaimedHeuristic + running) + " tokens（估算）；剩余原文保留。";
+        }
+      }));
+      const results = await commitBatchSurface(this.regionDependencies(), session, agent, {
+        plan: batch.plan, bodies: progressBodies, identity: batch.identity
+      }, {
+        owner: "current-turn", signal,
+        flush: async () => { await this.ctx.sessions.flush(session); }
+      });
+      const after = this.ctx.tokenMeter.measure(session).totalTokens;
+      const net = Math.max(0, before - after);
+      for (let index = 0; index < results.length; index += 1) {
+        job.credit(index === 0 ? net : 0);
+        job.bankHeuristic(heuristic[index]);
+        this.preparedBodies?.forget(session.id, batch.bodies[index].preparedLeafKey);
+        for (const entry of job.entries.values()) if (entry.start === batch.plan[index].start && entry.end === batch.plan[index].end) job.drop(entry.key);
       }
+      job.atomicBatch = undefined;
+      job.observe(after);
+      this.stallBySession?.delete(session.id);
+      this.logCompaction(session, "compaction/batch", "info", "background atomic batch committed " + results.length + " leaves in one boundary", {
+        mode: "background", phase: "batch-commit", decisionId: this.decisionFor(session.id),
+        leaves: results.length, reclaimedActualTokens: net, floorTokens: job.floorTokens,
+        spans: batch.plan.map((range) => range.start + "-" + range.end)
+      });
+      if (job.done) {
+        this._settleBackground(session, "floor reached", { phase: "done", message: "background job finished: reclaimed " + job.reclaimed + "/" + job.targetTokens + " tokens", details: { tokens: after } });
+      }
+      return results.at(-1) ?? null;
+    } catch (error) {
+      if (error?.code === "persistence" || error?.cause?.code === "persistence") {
+        this._latchFlushFailure(session, error);
+        // append(array) already published the complete in-memory batch. Never retry
+        // those bodies; after the latch probe, the next plan starts from that surface.
+        job.atomicBatch = undefined;
+      } else if (error instanceof SurfaceChangedError || /identity|route|configuration/iu.test(String(error?.message ?? ""))) {
+        job.atomicBatch = undefined;
+      }
+      throw error;
     }
-    return committed === true ? entry : null;
   }
 
   /**
@@ -2708,6 +2769,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         stamp
       });
       job.observe(measurement.totalTokens);
+      job.capacity = Math.max(job.capacity, session.surface.nodes.length);
       // THE JOB'S DECISION ID: a background job outlives the boundary that started it,
       // so its leaves and commits carry the id of the decision that owed the floor.
       // Recorded here because this is the only place the job and the decision meet.
@@ -2750,53 +2812,109 @@ export class LcmCompactionEngine extends CompactionEngine {
         threshold: spec.thresholdTokens
       });
     }
-    // ── commit ────────────────────────────────────────────────────────────
-    let progressed = false;
-    const queued = job.next();
-    if (queued !== undefined) {
-      const committed = await this._commitBackgroundBody(agent, session, queued, job, spec);
-      if (committed === false) {
-        // The span moved under the body: it can never be used, and the job must not
-        // count it as evidence that the plan is wrong. Dropping it is progress enough to
-        // try again with a fresh plan rather than ending the job.
-        job.drop(queued.key);
-        progressed = true;
-      }
-      if (committed === true) progressed = true;
-      if (committed !== undefined) {
-        measurement = this.ctx.tokenMeter.measure(session, header);
-        job.observe(measurement.totalTokens);
-      } else if (job.stalled !== true) {
-        // Busy is a yield and an ordinary commit error consumes retry budget, but neither
-        // is evidence that the surface reached the floor. Do not credit its in-memory size.
-        return false;
-      }
-    }
-    // ── the target, which is what ends a job ──────────────────────────────
-    if (job.done) {
-      this._settleBackground(session, "floor reached", {
-        phase: "done",
-        message: `background job finished: reclaimed ${job.reclaimed}/${job.targetTokens} tokens`,
+    // READY HANDOFF: the full floor batch is immutable once prepared. Idle never
+    // publishes it; the next current-turn pre-step consumes it through one append.
+    if (job.atomicBatch !== undefined) return false;
+
+    const remaining = Math.max(1, measurement.totalTokens - job.floorTokens);
+    // Plan independently of the preparation width. A floor owing twelve leaves
+    // must not turn into three four-leaf surface publications.
+    const candidates = selectCompactableRanges(
+      session, measurement, spec.retainTokens, this.config.summaryFloorTokens,
+      this.config.leafSpanTokens, this.config.condensationFanin, Number.MAX_SAFE_INTEGER
+    );
+    if (candidates.length === 0) {
+      this._settleBackground(session, "no compactable ranges for the owed floor", {
+        phase: "no-range", message: "background job stopped: no compactable ranges for its floor",
         details: { tokens: measurement.totalTokens }
       });
       return false;
     }
-    if (job.stalled) {
-      // Exhausted: job AND floor go. A kept floor would build a NEW job on the next
-      // idle tick with a reset retry budget, so the same unworkable leaf would be paid
-      // for forever — the unbounded retry this budget exists to stop.
-      this._settleBackground(session, "exhausted after " + job.failures + " attempt(s)", {
-        phase: "stalled",
-        message: `background job stopped after ${job.failures} fruitless attempt(s)`
+    const width = this.leafConcurrency();
+    const plan = [];
+    const bodies = [];
+    const arrived = new Map();
+    let batch;
+    let projectedReclaim = 0;
+    let identity;
+    for (let offset = 0; offset < candidates.length && projectedReclaim < remaining; offset += width) {
+      const window = candidates.slice(offset, offset + width);
+      const prepared = await this.prepareAtomicBatch(agent, window, job.abort?.signal, {
+        concurrency: width, deadline: Number.POSITIVE_INFINITY,
+        takePrepared: (range) => this._takeBackgroundBody(agent, range) ?? this.takeSalvaged(agent, range),
+        // Paid bodies survive the owner yielding the idle task. The store validates
+        // their per-leaf route/stamp/content digest before any future adoption.
+        onBody: (body) => this.preparedBodies?.save(session.id, {
+          key: body.preparedLeafKey, start: body.start, end: body.end,
+          shadowedTokens: body.prepared.shadowedRouteTokenCount,
+          compiled: body.compiled, routeKey: body.identity.routeKey, stamp: body.identity.stamp
+        })
       });
+      identity ??= prepared.identity;
+      for (let index = 0; index < window.length; index += 1) {
+        const outcome = prepared.arrived.get(index);
+        const nextIndex = plan.length;
+        plan.push(window[index]);
+        bodies.push(prepared.bodies[index]);
+        if (outcome !== undefined) arrived.set(nextIndex, outcome);
+        const body = prepared.bodies[index];
+        if (body !== undefined) {
+          const framed = buildCheckpointMessage(this.regionDependencies(), body.prepared, body.compiled,
+            "00000000-0000-4000-8000-000000000000");
+          if (framed.framedTokenCount >= body.prepared.shadowedRouteTokenCount) {
+            prepared.error ??= new Error("compiled checkpoint is not smaller than the shadowed content");
+          }
+          // progress metadata is attached only at the commit boundary; leave a
+          // conservative allowance for it so the selected prefix still reaches the
+          // fixed floor after the real frame is repriced.
+          projectedReclaim += Math.max(0, body.prepared.shadowedRouteTokenCount - framed.framedTokenCount - 256);
+        }
+      }
+      batch = { plan, bodies, identity, arrived, width, error: prepared.error, stopReason: prepared.stopReason };
+      if (prepared.error !== undefined || prepared.stopReason !== "" || job.abort?.signal?.aborted === true) break;
+    }
+    if (this.backgroundJobs?.get(session.id) !== job || job.abort?.signal?.aborted === true) return false;
+    if (batch.error !== undefined || batch.stopReason !== "" || batch.bodies.some((body) => body === undefined)) {
+      const salvaged = this._collectSalvage(agent, plan, batch.arrived, new Set(), measurement, batch.identity, job.abort?.signal);
+      job.fail();
+      this.logCompaction(session, "compaction/background", "warn", "atomic batch preparation failed; no surface update", {
+        mode: "background", phase: "batch-prepare-error", decisionId: this.decisionFor(session.id),
+        leaves: plan.length, prepared: salvaged.length, error: diagnosticField(describeError(batch.error ?? batch.stopReason))
+      });
+      if (job.stalled) this._settleBackground(session, "atomic batch preparation exhausted", { phase: "stalled", message: "background job stopped after repeated batch preparation failures" });
       return false;
     }
-    // ── generate ──────────────────────────────────────────────────────────
-    if (!job.hasCapacity) return progressed;
-    const generated = await this._generateBackgroundLeaf(agent, session, job, spec);
-    // A generate that produced nothing ends this tick: the loop above only continues
-    // while the job is moving, so a dead plan cannot spin.
-    return progressed || generated === true;
+    try {
+      this._assertAtomicBatchIdentity(agent, plan, batch.identity, batch.bodies);
+    } catch (error) {
+      const salvaged = this._collectSalvage(agent, plan, batch.arrived, new Set(), measurement, batch.identity, job.abort?.signal);
+      job.fail();
+      this.logCompaction(session, "compaction/background", "warn", "atomic batch refused before ready; no surface update", {
+        mode: "background", phase: "batch-boundary-refused", decisionId: this.decisionFor(session.id),
+        leaves: plan.length, prepared: salvaged.length, error: diagnosticField(describeError(error))
+      });
+      if (job.stalled) this._settleBackground(session, "atomic batch validation exhausted", { phase: "stalled", message: "background job stopped after repeated batch validation failures" });
+      return false;
+    }
+    // Store each paid body independently for process recovery, then retain the complete
+    // in-memory plan as the only eligible commit unit. A restored subset can never be
+    // mistaken for a complete batch: the next prepare fills every remaining span.
+    for (const body of batch.bodies) {
+      this.preparedBodies?.save(session.id, {
+        key: body.preparedLeafKey, start: body.start, end: body.end,
+        shadowedTokens: body.prepared.shadowedRouteTokenCount,
+        compiled: body.compiled, routeKey: body.identity.routeKey,
+        stamp: body.identity.stamp
+      });
+    }
+    job.atomicBatch = { plan: batch.plan, bodies: batch.bodies, identity: batch.identity, readyAt: Date.now() };
+    job.failures = 0;
+    this.logCompaction(session, "compaction/background", "info", "complete atomic batch ready for next current-turn boundary", {
+      mode: "background", phase: "batch-ready", decisionId: this.decisionFor(session.id),
+      leaves: batch.bodies.length, width: batch.width, floor: job.floorTokens,
+      spans: batch.plan.map((range) => range.start + "-" + range.end)
+    });
+    return true;
   }
 
   /**
@@ -3607,11 +3725,15 @@ export class LcmCompactionEngine extends CompactionEngine {
       if (!preparedLeases.delete(preparedRangeKey(range))) return;
       this._consumeBackgroundBody(agent.session, range);
     };
-    const progressFor = (done) => (prepared, compiled, framedTokens) => {
+    // Atomic frames share one unchanged measurement. Bank only each successful
+    // batch's heuristic sum, never its whole-surface meter delta, for display.
+    let committedReclaimEstimate = 0;
+    let pendingSerialEstimate = 0;
+    const progressFor = (done) => (prepared, compiled, framedTokens, atomicPrefixEstimate) => {
       const replacement = framedTokens ?? compiled?.stats?.tokens ?? 0;
-      const reclaimed = reclaimedBeforePass
-        + Math.max(0, passBaseline - prepared.measurement.totalTokens)
-        + (prepared.shadowedTokenCount - replacement);
+      const leafEstimate = Math.max(0, prepared.shadowedTokenCount - replacement);
+      if (atomicPrefixEstimate === undefined) pendingSerialEstimate = leafEstimate;
+      const reclaimed = committedReclaimEstimate + (atomicPrefixEstimate ?? leafEstimate);
       return `自动压缩进度：已压 ${done}/约${Math.max(done, sweepEstimate)} 片；累计用时 ${Math.round((Date.now() - sweepStart) / 1000)}s；累计回收 ~${Math.max(0, reclaimed)} tokens；剩余原文保留。`;
     };
     // THE DECISION THAT PRODUCED THIS PASS, recorded before the surface can change:
@@ -3685,7 +3807,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       this._schedulePressure(agent);
       return null;
     }
-    return await this.runCompactionPasses(agent, signal, {
+    const result = await this.runCompactionPasses(agent, signal, {
       mode: "sweep",
       // The one-shot terminal writer for this pass.
       trace,
@@ -3710,6 +3832,14 @@ export class LcmCompactionEngine extends CompactionEngine {
       // wider window is a resource decision, and a pass with two leaves left never
       // plans eight. Nothing here reads the number as a DAG fan-in.
       planWidth: (passes) => (wantsBatch ? Math.max(1, Math.min(this.leafConcurrency(), passBudget - passes)) : 1),
+      // WHICH runner commits what that width planned. The automatic threshold path is
+      // the one that commits a whole plan at one safe boundary: every body is prepared,
+      // cross-checked against the surface, and then appended as ONE transaction, so a
+      // crossing either folds the round it planned or writes nothing at all. Manual
+      // /compact, overflow recovery, a model switch and a forced idle/nightly pass keep
+      // the serial runner and its ordered per-leaf commits: their semantics are
+      // unchanged by this path.
+      batchMode: wantsBatch ? "atomic" : undefined,
       // ── the three admission tests, in lcm-x's order ──────────────────────
       // `admit()` (escalation.py:159) refuses to START a call when
       //   1. the hard clock has no usable time left,
@@ -3765,6 +3895,8 @@ export class LcmCompactionEngine extends CompactionEngine {
         );
       },
       batchLimits: (snapshot) => ({
+        // Credit display estimates only after the entire append and flush succeed.
+        onCommittedEstimate: (estimate) => { committedReclaimEstimate += estimate; },
         deadline: sweepDeadline,
         floorTokens: sweepFloorTokens,
         takePrepared,
@@ -3893,7 +4025,15 @@ export class LcmCompactionEngine extends CompactionEngine {
       // A retry-budget pass (a model switch, a forced single pass) is done the moment
       // it re-clears the threshold. A SWEEP does not stop there — that is exactly the
       // tick it exists to remove — so this answers nothing and the loop plans again.
-      afterCommit: ({ measurement, result }) => (!sweep && measurement.totalTokens < spec.thresholdTokens ? { value: result } : undefined),
+      afterCommit: ({ measurement, result }) => {
+        // Serial leaves/condensation share the display bank with atomic batches.
+        // This hook runs only after a successful commit, never during framing.
+        if (sweep) {
+          committedReclaimEstimate += pendingSerialEstimate;
+          pendingSerialEstimate = 0;
+        }
+        return !sweep && measurement.totalTokens < spec.thresholdTokens ? { value: result } : undefined;
+      },
       onExhausted: ({ passes, measurement, result, stopReason }) => {
         // Still above threshold after the allowed attempts. Before calling that a
         // failure, ask whether any further compaction is even possible: when the
@@ -3943,16 +4083,8 @@ export class LcmCompactionEngine extends CompactionEngine {
           // HANDOFF: a sweep that stopped short owes exactly this floor, and the job
           // continues to THIS number rather than pricing its own. A met sweep clears it,
           // so the next crossing starts from a fresh promise.
-          if (met) {
-            // The floor is met, so nothing of the background attempt survives it: the
-            // residual prepared bodies were priced for spans that are now folded, and a
-            // kept job would be read by the next sweep as work still owed.
-            this._settleBackground(agent.session, "foreground reached the floor", {
-              phase: "done",
-              message: "background job finished: the foreground sweep reached its floor",
-              details: { layer: "lifecycle", supersededBy: "foreground" }
-            });
-          } else {
+          // Met handoffs are retired by the common success finalizer below.
+          if (!met) {
             this.pendingFloors?.set(agent.session.id, {
               floorTokens: sweepFloorTokens,
               decisionId,
@@ -4015,6 +4147,18 @@ export class LcmCompactionEngine extends CompactionEngine {
         throw new Error(`compaction still above threshold after ${spec.compactionRetries + 1} compaction attempts (${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`);
       }
     });
+    // All successful exits (including drained/no-range returns) retire a met
+    // handoff. Logging floorKept:false is not enough to clear the actual debt.
+    // A rejected commit/flush never reaches this success boundary, and an unmet
+    // floor remains available for the next preparation attempt.
+    if (sweep && meter.measure(agent.session).totalTokens <= sweepFloorTokens) {
+      this._settleBackground(agent.session, "foreground reached the floor", {
+        phase: "done",
+        message: "background job finished: the foreground sweep reached its floor",
+        details: { layer: "lifecycle", supersededBy: "foreground" }
+      });
+    }
+    return result;
   }
   /**
    * Compact one inclusive positional range from the agent-owned surface using
@@ -4284,6 +4428,253 @@ export class LcmCompactionEngine extends CompactionEngine {
     return { committed, result, stopReason, measurement, salvaged };
   }
   /**
+   * Prepare an entire ordered plan without publishing any session events.
+   * The window is fixed when the job starts; refills never exceed it. A failed
+   * member stops admission, drains already paid calls, and returns those bodies
+   * for salvage rather than allowing a committed prefix.
+   */
+  async prepareAtomicBatch(agent, plan, signal, limits = {}) {
+    if (!Array.isArray(plan) || plan.length === 0) throw new Error("atomic batch: empty preparation plan");
+    const controller = new AbortController();
+    const relayAbort = () => controller.abort(signal?.reason);
+    if (signal?.aborted) relayAbort();
+    else signal?.addEventListener?.("abort", relayAbort, { once: true });
+    const captureIdentity = () => {
+      const target = resolveSummarizationTarget(this.config, agent);
+      return { routeKey: target === undefined ? undefined : target.provider + "/" + target.model,
+        route: target ?? { provider: "", model: "" }, stamp: this.backgroundStamp() };
+    };
+    const identity = captureIdentity();
+    const configured = limits.concurrency ?? this.leafConcurrency();
+    const width = Math.max(1, Math.min(Number.isSafeInteger(configured) && configured > 0 ? configured : 1, plan.length));
+    const bodies = Array(plan.length).fill(undefined);
+    const arrived = new Map();
+    let cursor = 0;
+    let failure;
+    let stopReason = "";
+    const worker = async () => {
+      while (cursor < plan.length && failure === undefined && stopReason === "") {
+        if (signal?.aborted) { failure = signal.reason ?? new Error("atomic batch aborted"); break; }
+        // The first wave is admitted together. The clock only prevents refills;
+        // a completely prepared plan is never refused after its final model call.
+        if (cursor >= width && Date.now() >= limits.deadline) { stopReason = "time_budget_exhausted"; break; }
+        const index = cursor++;
+        const range = plan[index];
+        const requestIdentity = captureIdentity();
+        try {
+          const snapshot = this._atomicLeafSnapshot(agent, range);
+          if (snapshot === undefined) throw new Error("atomic batch: planned input disappeared before preparation");
+          // Capture before the request, not on return: session-backed prepared
+          // snapshots retain a live Session reference, so hashing after await
+          // would relabel stale summaries with the new content's fingerprint.
+          const sourceKey = preparedLeafKey(snapshot.prepared, requestIdentity.route);
+          const ready = limits.takePrepared?.(range);
+          const ahead = ready === undefined
+            ? await this.summarizeLeafAhead(agent, range.start, range.end, controller.signal)
+            : { start: range.start, end: range.end, shadowedSeqs: snapshot.shadowedSeqs, prepared: snapshot.prepared, compiled: ready };
+          if (ahead.start !== range.start || ahead.end !== range.end || !Array.isArray(ahead.shadowedSeqs)
+            || ahead.shadowedSeqs.length !== snapshot.shadowedSeqs.length
+            || ahead.shadowedSeqs.some((seq, i) => seq !== snapshot.shadowedSeqs[i])) throw new Error("atomic batch: planned leaf seqs do not match the prepared body");
+          const body = { ...ahead, prepared: ahead.prepared ?? snapshot.prepared,
+            identity: requestIdentity, preparedLeafKey: sourceKey, progress: limits.progress?.(index + 1) };
+          arrived.set(index, { ok: true, ahead: body, identity: requestIdentity });
+          bodies[index] = body;
+          limits.onBody?.(body, index);
+        } catch (error) {
+          failure ??= error;
+        }
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: width }, () => worker()));
+      signal?.throwIfAborted();
+    } catch (error) {
+      failure = error;
+    } finally {
+      signal?.removeEventListener?.("abort", relayAbort);
+    }
+    if (failure === undefined && bodies.some((body) => body === undefined) && stopReason === "") stopReason = "time_budget_exhausted";
+    return { plan, bodies, identity, arrived, stopReason, error: failure, width };
+  }
+
+  /** Prepare first; publish the complete round only at the safe boundary. */
+  async sweepAtomicBatch(agent, plan, signal, limits) {
+    const batch = await this.prepareAtomicBatch(agent, plan, signal, limits);
+    const { bodies, identity, arrived } = batch;
+    let failure = batch.error;
+    let stopReason = batch.stopReason;
+    let committedInMemory = false;
+    if (failure === undefined && stopReason.length === 0) {
+      // THE SAFE BOUNDARY.
+      // Synchronous from here to the region transaction's session.append(array): no
+      // await, no yield, so the surface this preflight reads IS the surface the append
+      // rewrites. Anything that could move between the two is checked here.
+      try {
+        this._assertAtomicBatchIdentity(agent, plan, identity, bodies);
+      } catch (error) {
+        failure = error;
+      }
+      if (failure === undefined) {
+        const flush = limits.commitOptions?.flush ?? (typeof this.ctx.sessions?.flush === "function"
+          ? async () => { await this.ctx.sessions.flush(agent.session); }
+          : undefined);
+        const before = this.ctx.tokenMeter.measure(agent.session).totalTokens;
+        // commitBatchSurface frames in plan/surface order before its one append.
+        // These per-leaf values are display-only HEURISTIC estimates, and no
+        // bank is advanced while preparing, validating, or on a failed flush.
+        const estimates = new Array(bodies.length).fill(0);
+        const framedBodies = bodies.map((body, index) => ({
+          ...body,
+          progress: (prepared, compiled, framedTokens) => {
+            const replacement = framedTokens ?? compiled?.stats?.tokens ?? 0;
+            estimates[index] = Math.max(0, prepared.shadowedTokenCount - replacement);
+            const prefix = estimates.slice(0, index + 1).reduce((sum, value) => sum + value, 0);
+            return body.progress?.(prepared, compiled, framedTokens, prefix);
+          }
+        }));
+        try {
+          const results = await commitBatchSurface(this.regionDependencies(), agent.session, agent, { plan, bodies: framedBodies, identity }, {
+            owner: "current-turn",
+            signal,
+            ...flush === undefined ? {} : { flush }
+          });
+          committedInMemory = true;
+          const reclaimedEstimateTokens = estimates.reduce((sum, value) => sum + value, 0);
+          limits.onCommittedEstimate?.(reclaimedEstimateTokens);
+          const measurement = this.ctx.tokenMeter.measure(agent.session);
+          for (const range of plan) limits.consumePrepared?.(range);
+          this.stallBySession?.delete(agent.session.id);
+          engineDebug(this.config, "atomic batch: committed " + results.length + " leaf/leaves in one transaction");
+          this.logCompaction(agent.session, "compaction/batch", "info", "atomic batch: " + results.length + " leaf/leaves committed at one boundary", {
+            mode: "sweep",
+            phase: "atomic",
+            leaves: results.length,
+            reclaimedEstimateTokens,
+            reclaimedActualTokens: Math.max(0, before - measurement.totalTokens),
+            spans: plan.map((range) => range.start + "-" + range.end)
+          });
+          return {
+            committed: results.length,
+            result: results[results.length - 1] ?? null,
+            stopReason: "",
+            measurement,
+            salvaged: []
+          };
+        } catch (error) {
+          // A durability failure means the round IS on the surface while its last
+          // checkpoint may not be on disk: arm the fail-closed latch, exactly as every
+          // other commit path does, and let the caller see the failure.
+          if (error?.code === "persistence" || error?.cause?.code === "persistence") this._latchFlushFailure(agent.session, error);
+          committedInMemory = true;
+          failure = error;
+          this.logCompaction(agent.session, "compaction/batch", "error", "atomic batch failed: " + describeError(error), {
+            mode: "sweep",
+            phase: "commit",
+            leaves: plan.length,
+            error: diagnosticField(describeError(error))
+          });
+        }
+      } else {
+        this.logCompaction(agent.session, "compaction/batch", "warn", "atomic batch refused at the boundary: " + describeError(failure), {
+          mode: "sweep",
+          phase: "boundary",
+          leaves: plan.length,
+          error: diagnosticField(describeError(failure))
+        });
+      }
+    }
+    const measurement = this.ctx.tokenMeter.measure(agent.session);
+    // A round that reached the surface already replaced its spans; there is nothing
+    // left to salvage and its bodies are spent.
+    const salvaged = committedInMemory
+      ? []
+      : this._collectSalvage(agent, plan, arrived, new Set(), measurement, identity, signal);
+    if (failure !== undefined) throw failure;
+    return { committed: 0, result: null, stopReason, measurement, salvaged };
+  }
+
+  /**
+   * Re-derive one planned leaf's priced snapshot from the CURRENT surface.
+   *
+   * Used for a body that was prepared earlier (a background job, or a round that
+   * stopped): the body itself is a compiled summary, and the transaction needs a
+   * source snapshot to verify it against.
+   * @param agent - agent whose session owns the span.
+   * @param range - the planned range.
+   * @returns the seq list and its priced snapshot, or undefined when the span is gone.
+   */
+  _atomicLeafSnapshot(agent, range) {
+    try {
+      const selection = validateSurfaceRegion(agent.session, range.start, range.end);
+      return {
+        shadowedSeqs: [...selection.shadowedSeqs],
+        prepared: prepareCompaction(this.regionDependencies(), agent.session, selection)
+      };
+    } catch (error) {
+      engineDebug(this.config, "atomic batch: prepared body unusable for seqs " + range.start + "-" + range.end + ": " + describeError(error));
+      return undefined;
+    }
+  }
+
+  /**
+   * The last check a batch passes before it becomes one append.
+   *
+   * SYNCHRONOUS BY CONTRACT: the caller runs it immediately before
+   * commitBatchSurface, which has no await between its entry and the append. So
+   * "what this reads is what that writes" is a property of the call order, and this
+   * method must never become async, never await, and never schedule work.
+   *
+   * Three things, and each one has cost a live pass before:
+   *   - the compaction lock: an unmatched start on the log means another transaction
+   *     owns the surface;
+   *   - the ROUTE and the CONFIGURATION: every body was priced for the summarizer and
+   *     the knobs of the moment it was requested, and a checkpoint written by model A
+   *     must not be committed after the panel moved to model B;
+   *   - the SPAN: the planned seqs must still be the same seqs, in the same order,
+   *     with the same message bodies - the prepared-leaf key hashes the content, so a
+   *     rewind or an edit under the same seqs is a miss here rather than a wrong
+   *     summary committed over text nobody summarised.
+   * @param agent - agent whose session owns the spans.
+   * @param plan - the planned ranges, in surface order.
+   * @param identity - the round's route/configuration identity.
+   * @param bodies - the prepared bodies, index-aligned with the plan.
+   */
+  _assertAtomicBatchIdentity(agent, plan, identity, bodies) {
+    if (bodies.length !== plan.length) throw new Error("atomic batch: plan/body count mismatch");
+    const session = agent.session;
+    assertNoActiveCompaction(session, "automatic batch compaction");
+    const target = resolveSummarizationTarget(this.config, agent);
+    const routeKey = target === undefined ? undefined : target.provider + "/" + target.model;
+    const stamp = this.backgroundStamp();
+    if (identity.routeKey !== routeKey || identity.stamp !== stamp) {
+      throw new Error("atomic batch: the summarization route or the configuration changed while its leaves were being prepared");
+    }
+    for (let index = 0; index < bodies.length; index += 1) {
+      const body = bodies[index];
+      const range = plan[index];
+      if (body.start !== range.start || body.end !== range.end) {
+        throw new Error("atomic batch: planned leaf seqs do not match the prepared body");
+      }
+      if (body.identity?.routeKey !== routeKey || body.identity?.stamp !== stamp) {
+        throw new Error("atomic batch: leaf " + range.start + "-" + range.end + " was prepared under a different route or configuration");
+      }
+      const selection = validateSurfaceRegion(session, range.start, range.end);
+      const sameSeqs = Array.isArray(body.shadowedSeqs)
+        && body.shadowedSeqs.length === selection.shadowedSeqs.length
+        && body.shadowedSeqs.every((seq, position) => seq === selection.shadowedSeqs[position]);
+      if (!sameSeqs) {
+        throw new Error("atomic batch: the surface range " + range.start + "-" + range.end + " changed while its summary was being written");
+      }
+      // The key covers the seqs AND the current message body of every one of them, so
+      // this is the same content check every restore and lease applies.
+      const keyNow = preparedLeafKey({ shadowedSeqs: selection.shadowedSeqs, session }, body.identity.route);
+      if (keyNow !== body.preparedLeafKey) {
+        throw new Error("atomic batch: the content of seqs " + range.start + "-" + range.end + " changed while its summary was being written");
+      }
+    }
+  }
+
+  /**
    * Force one useful idle-session compaction below the pressure threshold, and
    * resolve only after its standalone marker pair is durably checkpointed.
    * @param agent - idle agent whose next-turn admission this call reserves.
@@ -4411,7 +4802,12 @@ export class LcmCompactionEngine extends CompactionEngine {
         // that commits nothing because the target was already met is not progress to
         // report — the loop's own admission test above answers that on the next pass.
         const batchStarted = Date.now();
-        const batch = await this.sweepLeafBatch(agent, plan, signal, policy.batchLimits(snap()));
+        const limits = policy.batchLimits(snap());
+        // WHICH runner commits the plan: the automatic threshold path commits the whole
+        // round at one safe boundary, every other entry keeps its per-leaf commits.
+        const batch = policy.batchMode === "atomic"
+          ? await this.sweepAtomicBatch(agent, plan, signal, limits)
+          : await this.sweepLeafBatch(agent, plan, signal, limits);
         passes += batch.committed;
         measurement = batch.measurement;
         if (batch.result !== null) result = batch.result;

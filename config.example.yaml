@@ -143,8 +143,8 @@ fullSweepReserveSeconds: 10
 leafEstimateFloorSeconds: 15
 
 # 同时「准备」多少个互不依赖的叶摘要（模型调用并发窗口）。默认 4，是历史值，可按路由承受能力调大或调小；
-# 它只是一个资源旋钮：提交始终按 surface 顺序逐个进行，且它**不**决定凝聚 —— 上层合并看同深度连续
-# checkpoint 是否达到 condensationFanin，与并发数无关。
+# 它只是一个资源旋钮：整轮叶摘要备齐并校验后，在安全边界一次原子批量提交（顺序仍是 surface 顺序最老在前），
+# 且它**不**决定凝聚 —— 上层合并看同深度连续 checkpoint 是否达到 condensationFanin，与并发数无关。
 leafConcurrency: 4
 
 # 同深度 checkpoint 凑够几个就合并成上一层的一个节点。默认 4（同 lcm-x 的 condensation_fanin）。

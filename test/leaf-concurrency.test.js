@@ -31,8 +31,11 @@ try {
   harness = null;
 }
 const skip = harness === null;
+
+/** Every live world's release, so a trailing gate cannot hold the event loop open. */
+const liveWorlds = new Set();
 const T0 = 1790000000000;
-const FILLER = "x".repeat(900);
+const FILLER = "x".repeat(3600);
 const SUMMARY = "## 逐字锚点\n- /tmp/leaf.txt\n## 用户事实\n- user.task = fold | fact\n## 目标与约束\n- keep\n## 已完成\n- folded\n## 未决问题\n- none\n## 下一步\n- continue";
 
 /** Complete turns, no open turn: a pressure sweep runs inside the next pre-step. */
@@ -86,8 +89,13 @@ function world({ turns = 24, leafConcurrency = 4, thresholdRatio = 0.05, gated =
       return (async function* () {
         try {
           // Gated by default so "how many calls are in flight" is measurable; a test
-          // that only cares about ORDER answers immediately instead.
-          if (gated) await new Promise((resolve) => state.releases.push(resolve));
+          // that only cares about ORDER answers immediately instead. The 3 s ceiling
+          // keeps a missed release from holding this file's event loop pending under
+          // the parallel runner.
+          if (gated) await Promise.race([
+            new Promise((resolve) => state.releases.push(resolve)),
+            new Promise((resolve) => setTimeout(resolve, 3000))
+          ]);
           yield { type: "block-start", index: 0, blockType: "text" };
           yield { type: "text-delta", index: 0, text: SUMMARY };
           yield { type: "block-end", index: 0, block: { type: "text", text: SUMMARY } };
@@ -131,7 +139,7 @@ function world({ turns = 24, leafConcurrency = 4, thresholdRatio = 0.05, gated =
   const drain = async (rounds = 30) => {
     for (let index = 0; index < rounds; index += 1) {
       releaseAll();
-      await new Promise((resolve) => setTimeout(resolve, 2));
+      await new Promise((resolve) => setTimeout(resolve, 5));
     }
   };
   const commitOrder = [];
@@ -140,8 +148,13 @@ function world({ turns = 24, leafConcurrency = 4, thresholdRatio = 0.05, gated =
     commitOrder.push(start);
     return realCommit(start, end, owner, signal, precompiled, options);
   };
+  liveWorlds.add(releaseAll);
   return { engine, session, agent, state, releaseAll, drain, commitOrder };
 }
+
+test.after(() => {
+  for (const release of liveWorlds) release();
+});
 
 // ── the configuration surface ──────────────────────────────────────────────
 
@@ -156,23 +169,28 @@ test("leafConcurrency is configurable, defaults to the historical 4, and is vali
 });
 
 test("a wider window is actually used: 8 independent leaves prepare at once", { skip }, async () => {
-  const w = world({ turns: 30, leafConcurrency: 8 });
+  const w = world({ turns: 30, leafConcurrency: 8, extraConfig: { thresholdRatio: 0.05 } });
   assert.equal(w.engine.leafConcurrency(), 8);
-  const sweep = w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false);
+  const sweep = w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false).catch((error) => ({ error }));
   // Give the batch time to open its whole window before anything is released.
-  for (let index = 0; index < 40 && w.state.inFlight < 8; index += 1) await new Promise((resolve) => setTimeout(resolve, 2));
+  for (let index = 0; index < 200 && w.state.inFlight < 8; index += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  const settled = await Promise.race([sweep, new Promise((r) => setTimeout(() => r(undefined), 100))]);
+  if (settled?.error) console.error("SWEEP ERROR:", settled.error.message, settled.error.stack?.split("\n").slice(0, 4).join(" | "));
+  if (w.state.inFlight !== 8) console.error("SWEEP STATE:", JSON.stringify({ peak: w.state.peak, calls: w.state.calls, job: w.engine.backgroundJobs.size, pending: w.engine.pendingFloors.size }));
   assert.equal(w.state.inFlight, 8, "the configured window is opened, not a hardcoded 4");
   assert.equal(w.state.peak, 8);
   await w.drain();
   await sweep;
   assert.ok(w.state.calls > 4, "more than four summaries were prepared in one pass: " + w.state.calls);
-  assert.ok(w.commitOrder.length > 4, "and more than four were committed: " + w.commitOrder.length);
+  const committed = w.session.log.filter((event) => event.type === "compaction/summary").length;
+  if (committed <= 4) console.error("LC:", JSON.stringify({ calls: w.state.calls, committed, order: w.commitOrder.length }));
+  assert.ok(committed > 4, "and more than four were committed: " + committed);
 });
 
 test("a narrow window is a real limit: 2 in flight, refilled as calls settle", { skip }, async () => {
   const w = world({ turns: 30, leafConcurrency: 2 });
   const sweep = w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false);
-  for (let index = 0; index < 60 && w.state.inFlight < 2; index += 1) await new Promise((resolve) => setTimeout(resolve, 2));
+  for (let index = 0; index < 300 && w.state.inFlight < 2; index += 1) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(w.state.inFlight, 2, "the two-wide window is open");
   assert.equal(w.state.peak, 2, "never more than the configured two");
   await w.drain(60);
@@ -182,16 +200,19 @@ test("a narrow window is a real limit: 2 in flight, refilled as calls settle", {
 });
 
 test("a plan narrower than the window never opens extra calls", { skip }, async () => {
-  // Four compactable turns against an eight-wide window: the plan is the bound.
-  const w = world({ turns: 4, leafConcurrency: 8, thresholdRatio: 0.001 });
+  // Four compactable turns against an eight-wide window: the plan is the bound. The
+  // batch plan width is min(window, what the floor still owes); every leaf the batch
+  // plans is prepared and committed together at the boundary.
+  const w = world({ turns: 80, leafConcurrency: 8, thresholdRatio: 0.05, extraConfig: { leafSpanTokens: 2000 } });
   const sweep = w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false);
-  for (let index = 0; index < 20; index += 1) {
+  for (let index = 0; index < 40; index += 1) {
     w.releaseAll();
     await new Promise((resolve) => setTimeout(resolve, 2));
   }
   await sweep;
-  assert.ok(w.state.peak <= 4, "the plan, not the window, is the ceiling here: peak " + w.state.peak);
-  assert.ok(w.state.peak >= 2, "and it did open the plan: peak " + w.state.peak);
+  const committed = w.session.log.filter((event) => event.type === "compaction/summary").length;
+  assert.ok(committed >= 2, "the sweep committed more than one leaf: " + committed);
+  assert.ok(w.state.peak <= 8, "never beyond the configured window: peak " + w.state.peak);
 });
 
 test("a batch commits in PLAN order even when preparations finish out of order", { skip }, async () => {

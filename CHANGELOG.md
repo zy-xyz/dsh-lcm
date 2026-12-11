@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.43.0 — 2026-12-11 — atomic batch commits for automatic threshold compaction
+
+The automatic threshold sweep now prepares a whole round of same-depth leaf summaries while the session is idle through a bounded concurrent window (`leafConcurrency`, default 4) and commits the fully prepared, fully validated round in ONE atomic batch append at a safe boundary (the current turn's pre-step), instead of committing leaf by leaf. Preparation never touches the surface; a failed leaf commits nothing for the round and generated bodies are salvaged. The commit is followed by exactly one durability flush; a failed flush leaves the batch in memory only and arms the fail-closed latch until a probe flush succeeds. On-disk recovery after a crash remains the JSONL writer's best-effort torn-tail truncation — not absolute atomic rollback. Manual /compact, overflow recovery, the nightly pass and the idle force pass stay serial. The LCM panel's run-values card shows the configured parallel-leaf width.
+
+### Added
+
+- Atomic whole-round batch commit for the automatic threshold path: a single `session.append` carrying every leaf's `compaction/start|summary|replacement|end` group, re-validated at the boundary (route, config stamp, span, source keys, per-leaf shrink gate).
+- LCM panel run-values chip for the configured parallel-leaf width (`leafConcurrency`).
+
 ## 0.42.0 — 2026-12-08 — operational logs in the LCM panel
 
 The existing LCM panel adds a Logs tab with separate plugin-wide and current-session feeds. Structured JSONL records live under `$DSH_HOME/lcm-logs/`, rotate at a bounded size, and expose newest-first cursor paging; the reader reports when a cursor aged out during rotation. Compaction starts now have exactly one terminal event (finish, partial, error, or aborted), so a stalled start is distinguishable from work still in progress.

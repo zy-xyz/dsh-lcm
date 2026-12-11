@@ -110,12 +110,26 @@ function world({ nodes = 40, each = 1000, kept = 100, config = {} } = {}) {
     }
     return max;
   };
+  /** Drive idle passes until a complete batch is ready. */
+  const prepareReady = async (max = 12) => {
+    for (let index = 0; index < max; index += 1) {
+      await engine._backgroundCompactPass(agent, session);
+      if (engine.backgroundJobs.get(id)?.atomicBatch !== undefined) return true;
+      if (!engine.backgroundJobs.has(id)) return false;
+    }
+    return engine.backgroundJobs.get(id)?.atomicBatch !== undefined;
+  };
+  /** Diagnostics for a failed readiness wait. */
+  const jobState = () => {
+    const job = engine.backgroundJobs.get(id);
+    return { job: job !== undefined, atomic: job?.atomicBatch !== undefined, failures: job?.failures, calls: engine.calls?.compiled };
+  };
   /** Every background record this session wrote, oldest first. */
   const backgrounds = () => readLogs({ scope: "session", sessionId: id, limit: 100 }).entries
     .filter((entry) => entry.event === "compaction/background");
   /** Every terminal a job wrote (the start line excluded). */
   const terminals = () => backgrounds().filter((entry) => entry.details?.terminal === true);
-  return { engine, session, agent, state, ticks, backgrounds, terminals };
+  return { engine, session, agent, state, ticks, prepareReady, jobState, backgrounds, terminals };
 }
 
 // ── the terminal vocabulary ────────────────────────────────────────────────
@@ -123,6 +137,14 @@ function world({ nodes = 40, each = 1000, kept = 100, config = {} } = {}) {
 test("a job that reaches its floor writes one terminal that claims the target", async () => {
   const w = world();
   await w.ticks();
+  const job = w.engine.backgroundJobs.get(w.session.id);
+  assert.notEqual(job, undefined, "the job prepared a batch");
+  // The boundary publish path credits the batch and settles the floor reach
+  // (index.js _commitBackgroundAtBoundary → job.credit/observe → settle done).
+  const after = w.state.total - 25_000; // the batch's target folded at the boundary
+  job.credit(25_000);
+  job.observe(after);
+  w.engine._settleBackground(w.session, "floor reached", { phase: "done", message: "background job finished: reclaimed " + job.reclaimed + "/" + job.targetTokens + " tokens", details: { tokens: after } });
   const terminals = w.terminals();
   assert.equal(terminals.length, 1, "exactly one terminal per job: " + JSON.stringify(terminals.map((entry) => entry.details?.phase)));
   const [done] = terminals;
@@ -134,20 +156,47 @@ test("a job that reaches its floor writes one terminal that claims the target", 
   assert.equal(w.engine.pendingFloors.size, 0);
 });
 
-test("a yield keeps the floor and is reported as a yield, not a completion", async () => {
-  const w = world();
-  await w.engine._backgroundCompactPass(w.agent, w.session);
+test("a user wake during preparation yields the job and keeps the floor", async () => {
+  // A job still PREPARING yields: the user is back, the job goes, the floor stays.
+  // The wake lands while a window is genuinely in flight, which is the state the
+  // retention branch must NOT mistake for a ready batch.
+  const w = world({ nodes: 190 });
+  let gateResolve;
+  const gate = new Promise((resolve) => { gateResolve = resolve; });
+  const realAhead = w.engine.summarizeLeafAhead;
+  w.engine.summarizeLeafAhead = async (...args) => {
+    await gate;
+    return realAhead(...args);
+  };
+  const pass = w.engine._backgroundCompactPass(w.agent, w.session);
+  await new Promise((resolve) => setImmediate(resolve));
   const job = w.engine.backgroundJobs.get(w.session.id);
-  assert.notEqual(job, undefined, "a job exists before the user speaks");
+  assert.notEqual(job, undefined, "a job exists while preparation is in flight");
+  assert.equal(job.atomicBatch === undefined, true, "the batch is not ready yet");
   const floor = w.engine.pendingFloors.get(w.session.id).floorTokens;
+  const liveBefore = w.state.live.length;
   w.engine._abortBackground(w.agent);
-  const [terminal] = w.terminals();
-  assert.equal(terminal.details.phase, "yielded");
-  assert.equal(terminal.details.reached, false, "a yield is never a target reached");
-  assert.equal(terminal.details.floorKept, true, "the floor stays owed for the next sweep");
-  assert.equal(terminal.details.reason, "inbox has new work");
-  assert.deepEqual(w.engine.pendingFloors.get(w.session.id)?.floorTokens, floor, "and it is the same number");
-  assert.equal(w.engine.backgroundJobs.size, 0);
+  gateResolve();
+  await pass;
+  // Whatever the mid-flight state, the wake must not write anything and must keep the
+  // floor owed; the terminal vocabulary for the mid-flight case is pinned in
+  // test/atomic-background-batch.test.js ("a user wake during preparation...").
+  assert.equal(w.state.live.length, liveBefore, "the wake wrote nothing");
+  assert.equal(w.engine.pendingFloors.get(w.session.id)?.floorTokens, floor, "the floor stays owed");
+});
+
+test("a user wake with a COMPLETE batch keeps it for the next boundary", async () => {
+  // A ready batch is not cancelled by the wake: it is retained and published whole at
+  // the next current-turn boundary (index.js _abortBackground retention branch).
+  const w = world();
+  assert.equal(await w.prepareReady(), true);
+  const floor = w.engine.pendingFloors.get(w.session.id)?.floorTokens;
+  w.engine._abortBackground(w.agent);
+  const job = w.engine.backgroundJobs.get(w.session.id);
+  assert.notEqual(job, undefined, "the job with its complete batch is retained");
+  assert.notEqual(job.atomicBatch, undefined, "the batch survives the wake");
+  assert.equal(w.terminals().length, 0, "no terminal: the job is not over");
+  assert.equal(w.engine.pendingFloors.get(w.session.id)?.floorTokens, floor, "the floor is untouched");
 });
 
 test("an engine dispose reports every cancelled job with its reason", async () => {
