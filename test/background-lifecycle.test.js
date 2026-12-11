@@ -13,6 +13,10 @@
 //      refused all read as "compaction failed". `classifyCompactionFailure` names
 //      the layer; the layers are asserted here so a call site cannot drift.
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+process.env.DSH_HOME = mkdtempSync(path.join(tmpdir(), "lcm-background-life-"));
 import test from "node:test";
 
 import LcmCompactionEngine, { classifyCompactionFailure } from "../src/index.js";

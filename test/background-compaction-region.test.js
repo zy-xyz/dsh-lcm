@@ -12,20 +12,13 @@ import path from "node:path";
 
 process.env.DSH_HOME = mkdtempSync(path.join(tmpdir(), "lcm-background-region-"));
 
-let harness;
-try {
-  const { Session } = await import("@deepseek-ai/dsh-session");
-  const { createUserMessage, createAssistantMessage, createSystemMessage } = await import("@deepseek-ai/dsh-llm");
-  const { Context } = await import("@deepseek-ai/cordis");
-  const { TokenMeter } = await import("@deepseek-ai/dsh-token-meter");
-  const { LcmCompactionEngine } = await import("../src/index.js");
-  const { readLogs } = await import("../src/log-store.js");
-  harness = { Session, createUserMessage, createAssistantMessage, createSystemMessage, Context, TokenMeter, LcmCompactionEngine, readLogs };
-} catch {
-  harness = null;
-}
-
-const skip = harness === null;
+const { Session } = await import("@deepseek-ai/dsh-session");
+const { createUserMessage, createAssistantMessage, createSystemMessage } = await import("@deepseek-ai/dsh-llm");
+const { Context } = await import("@deepseek-ai/cordis");
+const { TokenMeter } = await import("@deepseek-ai/dsh-token-meter");
+const { LcmCompactionEngine } = await import("../src/index.js");
+const { readLogs } = await import("../src/log-store.js");
+const harness = { Session, createUserMessage, createAssistantMessage, createSystemMessage, Context, TokenMeter, LcmCompactionEngine, readLogs };
 const T0 = 1790000000000;
 const QUESTION_FILLER = "x".repeat(400);
 const ANSWER_FILLER = "y".repeat(400);
@@ -55,8 +48,9 @@ function seedFor(turns, open = false) {
 }
 
 /** @returns a text stream the stubbed transport answers with. */
-function textStream(text) {
+function textStream(text, gate) {
   return (async function* () {
+    if (gate !== undefined) await gate;
     yield { type: "block-start", index: 0, blockType: "text" };
     yield { type: "text-delta", index: 0, text: text };
     yield { type: "block-end", index: 0, block: { type: "text", text: text } };
@@ -68,7 +62,7 @@ function textStream(text) {
  * A real session, meter and engine; only the LLM transport is stubbed.
  * @param options - seeded turns, whether the last turn stays open, and config.
  */
-function build({ turns = 30, open = false, config = {}, idle = true } = {}) {
+function build({ turns = 30, open = false, config = {}, idle = true, gated = false } = {}) {
   const { Session, Context, TokenMeter, LcmCompactionEngine } = harness;
   const id = "session-background-region-" + Math.random().toString(36).slice(2, 8);
   const session = Session.create(id, seedFor(turns, open));
@@ -82,9 +76,15 @@ function build({ turns = 30, open = false, config = {}, idle = true } = {}) {
   };
   const llmCalls = [];
   const flushes = { count: 0 };
+  let releaseFirstModelCall;
+  const firstModelCall = gated ? new Promise((resolve) => { releaseFirstModelCall = resolve; }) : undefined;
   ctx.provide("llm");
   ctx.set("llm", {
-    stream(options) { llmCalls.push(options); return textStream(MODEL_SUMMARY); },
+    stream(options) {
+      const gate = llmCalls.length === 0 ? firstModelCall : undefined;
+      llmCalls.push(options);
+      return textStream(MODEL_SUMMARY, gate);
+    },
     imageRequestPricing() { return undefined; },
     async resolveModelInfo() { return { context: { contextWindow: 200000 }, defaultMaxTokens: 4096 }; }
   });
@@ -131,10 +131,12 @@ function build({ turns = 30, open = false, config = {}, idle = true } = {}) {
     }
     return max;
   };
-  return { engine, session, agent, ctx, meter, llmCalls, flushes, ticks, id, dispose: () => effectCleanups.forEach((cleanup) => cleanup()) };
+  return { engine, session, agent, ctx, meter, llmCalls, flushes, ticks, id,
+    releaseFirstModelCall: () => releaseFirstModelCall?.(),
+    dispose: () => effectCleanups.forEach((cleanup) => cleanup()) };
 }
 
-test("disposing the engine aborts detached generation and retires its floor", { skip }, async () => {
+test("disposing the engine aborts detached generation and retires its floor", async () => {
   const w = build();
   await w.engine._backgroundCompactPass(w.agent, w.session);
   const job = w.engine.backgroundJobs.get(w.session.id);
@@ -145,7 +147,7 @@ test("disposing the engine aborts detached generation and retires its floor", { 
   assert.equal(w.engine.pendingFloors.size, 0);
 });
 
-test("one idle notification prepares the whole floor batch with zero surface change", { skip }, async () => {
+test("one idle notification prepares the whole floor batch with zero surface change", async () => {
   const w = build();
   const floor = w.engine.pendingFloors.get(w.session.id).floorTokens;
   const before = [...w.session.surface.nodes];
@@ -160,7 +162,7 @@ test("one idle notification prepares the whole floor batch with zero surface cha
   assert.equal(w.flushes.count, 0, "and it flushed nothing: there is nothing durable yet");
 });
 
-test("a boundary commit lands turn-enclosed checkpoints and flushes once", { skip }, async () => {
+test("a boundary commit lands turn-enclosed checkpoints and flushes once", async () => {
   // Idle preparation no longer commits: the current-turn boundary is the only
   // publication point, and the transaction is enclosed in the OPEN turn.
   const w = build();
@@ -181,7 +183,7 @@ test("a boundary commit lands turn-enclosed checkpoints and flushes once", { ski
   assert.ok(replaced.length > 0, "a checkpoint replaced the span");
 });
 
-test("a failed durability flush latches the appended batch and never retries it", { skip }, async () => {
+test("a failed durability flush latches the appended batch and never retries it", async () => {
   const w = build();
   await w.engine._backgroundCompactPass(w.agent, w.session);
   const job = w.engine.backgroundJobs.get(w.session.id);
@@ -197,7 +199,7 @@ test("a failed durability flush latches the appended batch and never retries it"
   assert.notEqual(failure, undefined, "the failed batch is reported as a persistence latch");
 });
 
-test("with a turn open the commit yields instead of failing the job", { skip }, async () => {
+test("with a turn open the commit yields instead of failing the job", async () => {
   // `owner: null` is only legal BETWEEN turns, and this is the honest way to find out:
   // the transaction refuses, the body waits, and the job is not blamed for it.
   const w = build({ turns: 30, open: false });
@@ -211,25 +213,36 @@ test("with a turn open the commit yields instead of failing the job", { skip }, 
   assert.equal(w.session.log.filter((event) => event.type === "compaction/start").length, 0, "and nothing was appended");
 });
 
-test("a user message aborts preparing work; a complete batch survives for the boundary", { skip }, async () => {
-  const w = build();
-  // Mid-preparation: the wake yields the job (nothing was committed).
+test("a gated inbox wake retains the same preparing job until it becomes ready", async () => {
+  const w = build({ gated: true });
+  const before = [...w.session.surface.nodes];
   const pass = w.engine._backgroundCompactPass(w.agent, w.session);
-  await new Promise((resolve) => setImmediate(resolve));
-  let job = w.engine.backgroundJobs.get(w.session.id);
-  const preparing = job !== undefined && job.atomicBatch === undefined;
-  w.engine._abortBackground(w.agent);
-  if (preparing) {
-    await pass;
-    assert.equal(w.engine.backgroundJobs.has(w.session.id), false, "the preparing job is gone");
-  } else {
-    assert.ok(job.atomicBatch !== undefined, "the batch was already complete");
-    assert.equal(w.engine.backgroundJobs.has(w.session.id), true, "a complete batch is retained for the boundary");
+  for (let spin = 0; spin < 200 && w.llmCalls.length === 0; spin += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
+  assert.ok(w.llmCalls.length > 0, "the real summary transport is gated mid-flight");
+  const job = w.engine.backgroundJobs.get(w.session.id);
+  assert.ok(job, "the background job exists while preparation is blocked");
+  assert.equal(job.atomicBatch, undefined, "the batch is genuinely still preparing");
+  assert.equal(job.abort.signal.aborted, false);
+
+  w.agent.inbox.hasPending = true;
+  w.engine._abortBackground(w.agent);
+  assert.equal(w.engine.backgroundJobs.get(w.session.id), job, "inbox wake retains this same preparing job");
+  assert.equal(job.abort.signal.aborted, false, "inbox wake does not abort model generation");
+  assert.deepEqual([...w.session.surface.nodes], before, "the wake has not changed the surface");
   assert.equal(w.session.log.filter((event) => event.type === "compaction/start").length, 0, "the wake wrote nothing");
+
+  w.releaseFirstModelCall();
+  await pass;
+  assert.equal(w.engine.backgroundJobs.get(w.session.id), job, "completion keeps the owed job");
+  assert.ok(job.atomicBatch, "the same job reaches a complete ready batch");
+  assert.deepEqual([...w.session.surface.nodes], before, "ready preparation remains off-surface");
+  assert.equal(w.session.log.filter((event) => event.type === "compaction/start").length, 0, "preparation still writes no transaction");
+  w.agent.inbox.hasPending = false;
 });
 
-test("the failure budget is the configured retry allowance, not a constant", { skip }, async () => {
+test("the failure budget is the configured retry allowance, not a constant", async () => {
   const w = build();
   assert.equal(w.engine.config.compactionRetries, 1, "the shipped default");
   await w.engine._backgroundCompactPass(w.agent, w.session);
@@ -237,7 +250,7 @@ test("the failure budget is the configured retry allowance, not a constant", { s
   assert.equal(job.maxFailures, w.engine.config.compactionRetries + 1, "attempts = retries + 1");
 });
 
-test("the boundary spends a prepared body instead of a model call", { skip }, async () => {
+test("the boundary spends a prepared body instead of a model call", async () => {
   const w = build({ turns: 40 });
   await w.engine._backgroundCompactPass(w.agent, w.session);
   const job = w.engine.backgroundJobs.get(w.session.id);
@@ -251,7 +264,7 @@ test("the boundary spends a prepared body instead of a model call", { skip }, as
   assert.ok(committed >= 1, "the checkpoints are on the log");
 });
 
-test("the operator log distinguishes generation from commit", { skip }, async () => {
+test("the operator log distinguishes generation from commit", async () => {
   const w = build();
   for (let index = 0; index < 6 && w.engine.backgroundJobs.get(w.session.id)?.atomicBatch === undefined; index += 1) {
     await w.engine._backgroundCompactPass(w.agent, w.session);
@@ -279,9 +292,9 @@ test("the operator log distinguishes generation from commit", { skip }, async ()
   }
 });
 
-test("a job that folded some leaves survives the user's return and keeps its floor", { skip }, async () => {
-  // The boundary commits the ready batch, the user speaks (a YIELD drops the job but
-  // KEEPS the floor if unmet), and the sweep that runs for them aims at the SAME floor.
+test("a job that folded some leaves survives the user's return and keeps its floor", async () => {
+  // The boundary commits the ready batch; inbox activity neither cancels unfinished
+  // preparation nor reprices its fixed floor. Only a safe boundary may publish.
   const w = build();
   const floor = w.engine.pendingFloors.get(w.session.id).floorTokens;
   await w.engine._backgroundCompactPass(w.agent, w.session);
@@ -290,16 +303,36 @@ test("a job that folded some leaves survives the user's return and keeps its flo
   const committed = w.session.log.filter((event) => event.type === "compaction/start").length;
   assert.ok(committed >= 1, "the job folded something before the user came back");
 
-  // The user speaks: if the floor is still unmet the yield keeps it owed; either way
-  // nothing new is written by the wake.
-  const stillOwed = w.engine.backgroundJobs.has(w.session.id);
+  const afterFirstCommit = w.meter.measure(w.session).totalTokens;
+  const stillOwed = afterFirstCommit > floor;
+  const jobBeforeWake = w.engine.backgroundJobs.get(w.session.id);
+  const surfaceBeforeWake = [...w.session.surface.nodes];
+  const flushesBeforeWake = w.flushes.count;
+  w.agent.inbox.hasPending = true;
   w.engine._abortBackground(w.agent);
   const kept = w.engine.backgroundJobs.get(w.session.id);
-  // A wake may only retain a job that holds a COMPLETE batch; an empty post-commit job
-  // must yield (this is the retention contract's edge — see finding below).
-  assert.equal(kept === undefined || kept.atomicBatch !== undefined, true, "the wake keeps only a complete batch: " + JSON.stringify({ kept: w.engine.backgroundJobs.has(w.session.id), stillOwed }));
-  assert.equal(w.session.log.filter((event) => event.type === "compaction/start").length, committed, "yielding appended nothing");
-  assert.equal(w.session.log.filter((event) => event.type === "compaction/start").length, committed, "yielding appended nothing");
+  assert.deepEqual([...w.session.surface.nodes], surfaceBeforeWake, "the wake never changes the surface");
+  assert.equal(w.session.log.filter((event) => event.type === "compaction/start").length, committed, "the wake opens no transaction");
+  assert.equal(w.flushes.count, flushesBeforeWake, "the wake performs no flush");
+  if (stillOwed) {
+    assert.notEqual(jobBeforeWake, undefined, "an unmet floor has an active job after commit");
+    assert.equal(kept, jobBeforeWake, "the wake retains the same unfinished job, even without a ready batch");
+    assert.equal(kept.abort.signal.aborted, false, "inbox activity does not abort preparation");
+    assert.equal(kept.floorTokens, floor, "the job floor stays fixed");
+    assert.equal(w.engine.pendingFloors.get(w.session.id)?.floorTokens, floor, "the handoff keeps the same floor");
+    const callsBefore = w.llmCalls.length;
+    await w.engine._backgroundCompactPass(w.agent, w.session);
+    assert.equal(w.engine.backgroundJobs.get(w.session.id), kept, "busy preparation advances the existing job");
+    assert.ok(kept.atomicBatch, "an unfinished post-commit job can prepare its next complete batch while inbox is busy");
+    assert.ok(w.llmCalls.length > callsBefore, "the continuation really prepared more summaries");
+    assert.equal(kept.floorTokens, floor, "continued preparation does not reprice the floor");
+    assert.deepEqual([...w.session.surface.nodes], surfaceBeforeWake, "continued preparation remains off-surface");
+    assert.equal(w.flushes.count, flushesBeforeWake, "continued preparation flushes nothing");
+  } else {
+    assert.equal(kept, undefined, "a reached floor leaves no job to retain");
+    assert.equal(w.engine.pendingFloors.has(w.session.id), false, "a reached floor retires the handoff");
+  }
+  w.agent.inbox.hasPending = false;
 
   // Coming back: the user opens a TURN (that is the only context the foreground sweep
   // runs in — its events must be enclosed in one), and it inherits that floor rather than
@@ -309,7 +342,7 @@ test("a job that folded some leaves survives the user's return and keeps its flo
   await w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false);
   const totalAfter = w.meter.measure(w.session).totalTokens;
   assert.ok(totalAfter <= floor, `the sweep continued to the SAME floor (${totalAfter} vs ${floor})`);
-  assert.ok(totalAfter < totalBefore, "and it actually folded context");
+  if (stillOwed) assert.ok(totalAfter < totalBefore, "and the owed continuation actually folded context");
   assert.equal(w.engine.pendingFloors.size, 0, "meeting the floor retires the handoff");
   assert.equal(w.engine.backgroundJobs.size, 0, "and leaves no stale job");
 });

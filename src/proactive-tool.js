@@ -22,18 +22,16 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 
 /** The description a model reads. It states the order and the no-polling rule. */
 export const COMPACT_DESCRIPTION = [
-  "Compact an EARLIER part of this conversation into a checkpoint, on purpose, instead of waiting for the automatic threshold.",
-  "Use it when you know a long stretch of history will not be needed again but its conclusions must survive: a finished investigation, a long build log, a closed sub-task.",
-  "",
-  "Four actions, in order:",
-  "1. action=\"offer\" — lists the spans the engine is willing to compact right now, each with an opaque candidate_id, its token size, the summary budget it supports and the reclaim it would buy. Nothing changes.",
-  "2. action=\"apply\" with request_id, candidate_id and optional target_summary_tokens — starts ONE background summary and returns immediately with a job_id. Nothing changes on the surface yet. Reuse the same request_id if you retry.",
-  "3. action=\"status\" with job_id — preparing, ready, committed, stale, failed, timed_out, cancelled or interrupted. Call it on a later step; do NOT poll in a loop.",
-  "4. action=\"commit\" with job_id — queues the prepared checkpoint. It is written before your next step (or when the session goes idle), never inside this call.",
-  "",
-  "You choose WHICH span, WHEN, and the summary length (within the budget window offer reports). You cannot pass seq numbers, choose a span offer did not list, or delete anything: the log is append-only and lcm_expand restores the original tokens.",
-  "A budget outside the reported window is refused rather than silently clamped.",
-  "If offer returns nothing_to_compact, there is nothing to fold right now; do not retry it in a loop."
+  "Use the real tools.lcm_compact tool to compact history only when it serves the current task; this is an efficiency nudge, not an overflow warning. Fold by need, not by percentage, and never avoid a tool call to save context.",
+  "Prefer FINISHED, ALREADY consumed raw outputs whose detail is no longer needed, while preserving their conclusions. The offer lists seq spans, not semantic topics: inspect surrounding history to determine whether a candidate is ended, consumed and reconstructable. Do not fold the active step or content still needed. Current work and the user's objectives are hard constraints. Preserve every still-open objective and critical/verbatim anchors. You may decide the content is still active and decline.",
+  "A fold rewrites the prefix once; it pays that cost back only across following steps. Consider whether enough useful work remains for the reclaimed context to repay it.",
+  "Use this sequence:",
+  "1. Call tools.lcm_compact with action=\"offer\". Offer lists legal seq spans, their token size, supported summary budget window (min/max/default), estimated reclaim and expiry; it provides no semantic topic labels. Inspect the surrounding history, then choose only a candidate_id from this offer for an ended, consumed and reconstructable span. Never invent or widen a range.",
+  "2. Call tools.lcm_compact action=\"apply\" with request_id (a stable id you create; reuse it on retry) and candidate_id. Optional target_summary_tokens must be within the offered window. A value outside it is refused with BUDGET_UNSUPPORTED, not clamped. Apply returns the proactive job_id. One proactive job per session; for an existing known job_id, use status instead of applying again. If automatic engine compaction is already scheduled/in progress, do not duplicate it; the advisory does not expose that engine task as a proactive job_id.",
+  "3. On a LATER step, call tools.lcm_compact action=\"status\" with the known job_id returned by your proactive apply; never guess an id from automatic engine work. Do NOT poll in a loop. Only if it reports ready, continue.",
+  "4. Call tools.lcm_compact action=\"commit\" with that job_id only after ready. This queues the checkpoint for the next safe boundary, not during this call. The log is append-only; lcm_expand can restore original tokens. action=\"cancel\" with job_id abandons an uncommitted preparation.",
+  "emphasis (focus/drop/verbatim) is guidance only: it steers what the engine summary highlights; it is not a summary request body. Never write the summary body yourself. Engine safety/anchor rules take precedence.",
+  "If offer returns nothing_to_compact, stop; do not retry it in a loop."
 ].join("\n");
 
 /** The output envelope every action returns. */

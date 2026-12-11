@@ -865,7 +865,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         // Detached background model calls are not Cordis listeners, so scope disposal
         // must explicitly revoke them before the old engine can outlive its plugin row.
         return () => {
-          this._cancelBackgroundJobs("compaction engine disposed");
+          this._cancelBackgroundJobs("compaction engine disposed", { close: true });
           // A model-requested preparation is a detached model call as well, and its
           // body only lives in memory: report it as interrupted rather than letting a
           // reload erase the fact that it ever existed (the t3 blind spot).
@@ -1938,7 +1938,12 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param reason - one short phrase for the debug line.
    * @param options - `{ keepFloor }`; true only for a YIELD (the user is speaking).
    */
-  _cancelBackgroundJobs(reason) {
+  _cancelBackgroundJobs(reason, { close = false } = {}) {
+    // Revoke passes even before metadata lookup has created a job.
+    this.backgroundGeneration = (this.backgroundGeneration ?? 0) + 1;
+    if (close) this.backgroundClosed = true;
+    this.backgroundPassOwners?.clear();
+    this.backgroundPasses?.clear();
     for (const id of [...(this.backgroundJobs?.keys() ?? [])]) {
       // A disposal is a CANCELLATION, not a completion: the floor was never reached,
       // and nothing durable is claimed about the job. Writing the terminal HERE is what
@@ -2007,37 +2012,10 @@ export class LcmCompactionEngine extends CompactionEngine {
   }
 
   _abortBackground(agent) {
+    // Inbox activity is not cancellation: threshold preparation is off-surface.
     const id = agent?.session?.id;
-    if (id === undefined) return;
-    const job = this.backgroundJobs?.get(id);
-    if (job === undefined) return;
-    const batch = job.atomicBatch;
-    // Only the complete, live ready handoff survives a wake. Optional-chain
-    // lengths compare equal when BOTH are absent; empty/sparse plans likewise
-    // are not evidence that any preparation has completed.
-    const ready = batch !== undefined && batch !== null
-      && job.terminal !== true && job.abort?.signal?.aborted !== true
-      && Number.isFinite(batch.readyAt)
-      && Array.isArray(batch.plan) && batch.plan.length > 0
-      && Array.isArray(batch.bodies) && batch.bodies.length === batch.plan.length
-      && Array.from(batch.plan).every((range, index) => {
-        const body = batch.bodies[index];
-        return range !== undefined && range !== null && body !== undefined && body !== null
-          && body.compiled !== undefined && body.compiled !== null
-          && body.start === range.start && body.end === range.end;
-      });
-    if (ready) {
-      engineDebug(this.config, "complete prepared atomic batch retained for the next current-turn boundary");
-      return;
-    }
-    // A YIELD: the job goes, the floor stays. The user is back, and the sweep that runs
-    // for them must aim at the same floor rather than pricing a fresh share on top.
-    this._settleBackground(agent?.session, "inbox has new work", {
-      keepFloor: true,
-      phase: "yielded",
-      message: "background job yielded: the user has new work",
-      details: { layer: "lifecycle" }
-    });
+    if (id === undefined || !this.backgroundJobs?.has(id)) return;
+    engineDebug(this.config, "background preparation retained across inbox activity");
   }
 
 
@@ -2096,11 +2074,11 @@ export class LcmCompactionEngine extends CompactionEngine {
       // seqs and their CURRENT message bodies, so comparing the arrival's key with the
       // one the surface yields now is the same check every restore and take applies -
       // done here so a body that can never be used is not written at all.
-      const thenKey = preparedLeafKey({ shadowedSeqs: ahead.shadowedSeqs ?? [range.start], session }, entryRoute);
+      const thenKey = preparedLeafKey(ahead.prepared ?? { shadowedSeqs: ahead.shadowedSeqs ?? [range.start], session }, entryRoute);
       let nowKey;
       try {
         const current = validateSurfaceRegion(session, range.start, range.end);
-        nowKey = preparedLeafKey({ shadowedSeqs: current.shadowedSeqs, session }, entryRoute);
+        nowKey = preparedLeafKey(prepareCompaction(this.regionDependencies(), session, current), entryRoute);
       } catch {
         engineDebug(this.config, `salvage dropped: seqs ${range.start}-${range.end} is no longer a legal region`);
         continue;
@@ -2144,7 +2122,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       return undefined;
     }
     const target = resolveSummarizationTarget(this.config, agent);
-    const key = preparedLeafKey({ shadowedSeqs: selection.shadowedSeqs, session }, target ?? { provider: "", model: "" });
+    const key = preparedLeafKey(prepareCompaction(this.regionDependencies(), session, selection), target ?? { provider: "", model: "" });
     const entry = store.load(session.id).get(key);
     if (entry === undefined) return undefined;
     if (entry.routeKey !== undefined && target !== undefined && entry.routeKey !== target.provider + "/" + target.model) return undefined;
@@ -2177,7 +2155,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     const keyFor = (start, end) => {
       try {
         const selection = validateSurfaceRegion(session, start, end);
-        const key = preparedLeafKey({ shadowedSeqs: selection.shadowedSeqs, session }, { provider: routeKey === undefined ? "" : routeKey.split("/")[0], model: routeKey === undefined ? "" : routeKey.split("/").slice(1).join("/") });
+        const key = preparedLeafKey(prepareCompaction(this.regionDependencies(), session, selection), { provider: routeKey === undefined ? "" : routeKey.split("/")[0], model: routeKey === undefined ? "" : routeKey.split("/").slice(1).join("/") });
         return key;
       } catch {
         return undefined;
@@ -2557,6 +2535,7 @@ export class LcmCompactionEngine extends CompactionEngine {
   }
 
   _backgroundCompact(agent) {
+    if (this.backgroundClosed === true) return;
     const session = agent?.session;
     if (session === undefined || session === null) return;
     // Nothing new is priced while the last checkpoint is still memory-only. The probe in
@@ -2578,6 +2557,10 @@ export class LcmCompactionEngine extends CompactionEngine {
     // One pass at a time per session; `agent/status` can fire `idle` more than once.
     if (this.backgroundPasses?.has(session.id) === true) return;
     this.backgroundPasses?.add(session.id);
+    const generation = this.backgroundGeneration ?? 0;
+    const owner = {};
+    this.backgroundPassOwners ??= new Map();
+    this.backgroundPassOwners.set(session.id, owner);
     void (async () => {
       try {
         // SELF-DRIVING: one idle notification drives the job to its target. The old
@@ -2586,12 +2569,13 @@ export class LcmCompactionEngine extends CompactionEngine {
         // event loop (and any request the host wants to start) runs between leaves, and
         // the loop stops the moment it stops making progress.
         for (;;) {
+          if (this.backgroundClosed === true || (this.backgroundGeneration ?? 0) !== generation) return;
           const progressed = await this._backgroundCompactPass(agent, session);
+          if (this.backgroundClosed === true || (this.backgroundGeneration ?? 0) !== generation) return;
           if (progressed !== true) return;
           if (!this.backgroundJobs?.has(session.id)) return;
           const job = this.backgroundJobs?.get(session.id);
           if (job.abort?.signal?.aborted === true) return;
-          if (agent?.inbox?.hasPending === true) return;
           await new Promise((resolve) => setImmediate(resolve));
         }
       } catch (error) {
@@ -2599,7 +2583,10 @@ export class LcmCompactionEngine extends CompactionEngine {
         // "is there work?"; it must never become an error the operator has to dismiss.
         engineDebug(this.config, `background compaction skipped: ${error instanceof Error ? error.message : String(error)}`);
       } finally {
-        this.backgroundPasses?.delete(session.id);
+        if (this.backgroundPassOwners?.get(session.id) === owner) {
+          this.backgroundPassOwners.delete(session.id);
+          this.backgroundPasses?.delete(session.id);
+        }
       }
     })();
   }
@@ -2661,14 +2648,12 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @returns when there was nothing to do.
    */
   async _backgroundCompactPass(agent, session) {
-    // A user message means "stop being background". The host emits `agent/inbox/inserted`
-    // synchronously right after it appends the queue change, and `wake` waits for the
-    // current phase to finish — so paying for a summary here is exactly the wait this
-    // path exists to avoid. Checked on every iteration, not once per idle tick.
-    if (agent?.inbox?.hasPending === true) {
-      engineDebug(this.config, "background pass skipped: inbox has pending work");
-      return;
-    }
+    const generation = this.backgroundGeneration ?? 0;
+    const lifecycleCurrent = () => this.backgroundClosed !== true
+      && (this.backgroundGeneration ?? 0) === generation && this.config.auto === true;
+    if (!lifecycleCurrent()) return false;
+    // Inbox activity is not a cancellation condition: preparation only reads selected
+    // old spans and keeps generated bodies off-surface until the safe boundary.
     const header = session.requestHeader();
     const target = header?.config;
     if (target === undefined || target.provider.length === 0 || target.model.length === 0) return;
@@ -2708,6 +2693,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     }
     const policy = resolveTargetPolicy(this.config, target);
     const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model);
+    if (!lifecycleCurrent()) return false;
     const context = info.context;
     if (context === undefined) return;
     const spec = resolveCompactSpec(policy, context.contextWindow, reservedCompletionTokens(header, info.defaultMaxTokens));
@@ -2719,7 +2705,6 @@ export class LcmCompactionEngine extends CompactionEngine {
     const currentSummaryTarget = resolveSummarizationTarget(this.config, agent);
     const currentSummaryRouteKey = currentSummaryTarget === undefined ? undefined : currentSummaryTarget.provider + "/" + currentSummaryTarget.model;
     if (currentRequestRouteKey !== requestRouteKey || currentSummaryRouteKey !== routeKey) return;
-    if (agent?.inbox?.hasPending === true) return;
     if (job !== undefined && this.backgroundJobs?.get(session.id) !== job) return;
     let measurement = this.ctx.tokenMeter.measure(session, header);
     if (job === undefined) {
@@ -2838,18 +2823,26 @@ export class LcmCompactionEngine extends CompactionEngine {
     let projectedReclaim = 0;
     let identity;
     for (let offset = 0; offset < candidates.length && projectedReclaim < remaining; offset += width) {
+      if (!lifecycleCurrent() || this.backgroundJobs?.get(session.id) !== job
+        || job.abort?.signal?.aborted === true || this._flushLatched(agent)) return false;
       const window = candidates.slice(offset, offset + width);
       const prepared = await this.prepareAtomicBatch(agent, window, job.abort?.signal, {
         concurrency: width, deadline: Number.POSITIVE_INFINITY,
         takePrepared: (range) => this._takeBackgroundBody(agent, range) ?? this.takeSalvaged(agent, range),
         // Paid bodies survive the owner yielding the idle task. The store validates
         // their per-leaf route/stamp/content digest before any future adoption.
-        onBody: (body) => this.preparedBodies?.save(session.id, {
-          key: body.preparedLeafKey, start: body.start, end: body.end,
-          shadowedTokens: body.prepared.shadowedRouteTokenCount,
-          compiled: body.compiled, routeKey: body.identity.routeKey, stamp: body.identity.stamp
-        })
+        onBody: (body) => {
+          if (!lifecycleCurrent() || this.backgroundJobs?.get(session.id) !== job
+            || job.abort?.signal?.aborted === true) return;
+          this.preparedBodies?.save(session.id, {
+            key: body.preparedLeafKey, start: body.start, end: body.end,
+            shadowedTokens: body.prepared.shadowedRouteTokenCount,
+            compiled: body.compiled, routeKey: body.identity.routeKey, stamp: body.identity.stamp
+          });
+        }
       });
+      if (!lifecycleCurrent() || this.backgroundJobs?.get(session.id) !== job
+        || job.abort?.signal?.aborted === true) return false;
       identity ??= prepared.identity;
       for (let index = 0; index < window.length; index += 1) {
         const outcome = prepared.arrived.get(index);
@@ -3018,7 +3011,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       engineDebug(this.config, "background body dropped: the job it was generated for is gone");
       return;
     }
-    const key = preparedLeafKey({ shadowedSeqs: ahead.shadowedSeqs, session }, resolveSummarizationTarget(this.config, agent));
+    const key = preparedLeafKey(ahead.prepared, resolveSummarizationTarget(this.config, agent));
     if (job.has(key)) return;
     const kept = ahead.compiled?.stats?.tokens ?? 0;
     // Same guard the foreground applies: a body at least as long as the span cannot
@@ -4464,9 +4457,9 @@ export class LcmCompactionEngine extends CompactionEngine {
         try {
           const snapshot = this._atomicLeafSnapshot(agent, range);
           if (snapshot === undefined) throw new Error("atomic batch: planned input disappeared before preparation");
-          // Capture before the request, not on return: session-backed prepared
-          // snapshots retain a live Session reference, so hashing after await
-          // would relabel stale summaries with the new content's fingerprint.
+          // Keep an entry key for legacy callers without an immutable summary
+          // snapshot: rehashing their live Session after await would relabel a
+          // stale body. Real compiled leaves below carry their exact input.
           const sourceKey = preparedLeafKey(snapshot.prepared, requestIdentity.route);
           const ready = limits.takePrepared?.(range);
           const ahead = ready === undefined
@@ -4475,8 +4468,14 @@ export class LcmCompactionEngine extends CompactionEngine {
           if (ahead.start !== range.start || ahead.end !== range.end || !Array.isArray(ahead.shadowedSeqs)
             || ahead.shadowedSeqs.length !== snapshot.shadowedSeqs.length
             || ahead.shadowedSeqs.some((seq, i) => seq !== snapshot.shadowedSeqs[i])) throw new Error("atomic batch: planned leaf seqs do not match the prepared body");
-          const body = { ...ahead, prepared: ahead.prepared ?? snapshot.prepared,
-            identity: requestIdentity, preparedLeafKey: sourceKey, progress: limits.progress?.(index + 1) };
+          const prepared = ahead.prepared ?? snapshot.prepared;
+          // A synchronous summary-error recovery can durably offload images,
+          // then re-price and compile a NEW snapshot. Fingerprint that final
+          // immutable input, never the entry snapshot or a post-await live read.
+          const compiledSourceKey = prepared.summarySnapshot === undefined
+            ? sourceKey : preparedLeafKey(prepared, requestIdentity.route);
+          const body = { ...ahead, prepared,
+            identity: requestIdentity, preparedLeafKey: compiledSourceKey, progress: limits.progress?.(index + 1) };
           arrived.set(index, { ok: true, ahead: body, identity: requestIdentity });
           bodies[index] = body;
           limits.onBody?.(body, index);
@@ -4667,7 +4666,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       }
       // The key covers the seqs AND the current message body of every one of them, so
       // this is the same content check every restore and lease applies.
-      const keyNow = preparedLeafKey({ shadowedSeqs: selection.shadowedSeqs, session }, body.identity.route);
+      const keyNow = preparedLeafKey(prepareCompaction(this.regionDependencies(), session, selection), body.identity.route);
       if (keyNow !== body.preparedLeafKey) {
         throw new Error("atomic batch: the content of seqs " + range.start + "-" + range.end + " changed while its summary was being written");
       }

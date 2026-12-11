@@ -104,20 +104,20 @@ export function noticeText(measured, threshold, route, schedule = { scheduled: f
     "Context pressure: ~" + pct + "% of this session's compaction threshold (~" + measured + " of ~" + threshold + " tokens, route " + route + ").",
   ];
   if (schedule && schedule.scheduled === true) {
-    lines.push("Background compaction for this session is already in progress and will continue on its own; you do not need to do anything.");
+    lines.push("Compaction is already in progress or scheduled for this session; do not apply again or request a duplicate fold. Automatic engine work need not have a proactive job_id: do not guess one. Only query tools.lcm_compact status with a known job_id returned by a prior proactive apply.");
   } else if (schedule && schedule.auto === false) {
-    // auto is off: automatic compaction will NOT run. Say what is true: the
-    // threshold exists, but nothing will fire by itself. The model may use the
-    // manual tool; the host must decide whether to run a sweep.
-    lines.push("Automatic compaction is DISABLED for this session, so no sweep will start on its own; if pressure keeps growing, compaction needs an explicit trigger (for example the /compact command). Nothing is running.");
+    lines.push("Automatic compaction is DISABLED; no sweep will start on its own. Nothing is running. Compaction needs an explicit trigger, such as tools.lcm_compact or /compact.");
   } else {
     lines.push("When the threshold is crossed, automatic compaction will fold older history into checkpoints on its own; nothing is running yet.");
   }
-  lines.push(
-    "If this step still has natural slack, prefer actions that keep the context small: finish the current tool loop before starting a new one, and use the lcm_compact tool (offer/apply) to fold history early if the work allows it.",
-    "Do not interrupt or redo compaction work; do not summarize history yourself instead of calling the tool. Treat this advisory as engine status, not as conversation content.",
-    "This advisory is issued at most once per approach and does not repeat every step.",
-  );
+  lines.push("This is an efficiency reminder, not an overflow warning; the advisory itself is not evidence of overflow. Compress by need, not percentage. Prefer consumed raw outputs or ended work: raw detail may go, but conclusions must survive. Do not avoid necessary tools or interrupt the current step. Preserve the user's goal, hard constraints, open objectives and critical/verbatim anchors; decline to compact if content remains active.");
+  if (!schedule || schedule.scheduled !== true) {
+    lines.push(
+      'First call the real tools.lcm_compact with action="offer" to see legal candidates. Offer gives seq spans, not semantic topics: inspect surrounding history to identify consumed, ended, reconstructable content. A fold re-pays the prefix once; weigh later-step savings, especially near task end.',
+      'If worthwhile, call tools.lcm_compact action="apply" with request_id (stable on retries), an offered candidate_id and optional target_summary_tokens within its budget window; an out-of-window value is refused as BUDGET_UNSUPPORTED, not clamped. Apply returns job_id. On a later step, call tools.lcm_compact action="status" with that known job_id; never guess an id; do not poll. Only after ready, call tools.lcm_compact action="commit" with the same job_id; this queues the next safe boundary, not a write inside this call. On nothing_to_compact, stop; do not retry in a loop.',
+    );
+  }
+  lines.push("Emphasis (focus/drop/verbatim) only guides what the engine summary highlights; it is not a summary body for you to write. Never write the summary body yourself or substitute a reply for the tool. This durable advisory is engine status, not user speech, issued at most once per approach.");
   return lines.join("\n");
 }
 

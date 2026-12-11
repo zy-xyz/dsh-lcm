@@ -74,10 +74,15 @@ export function preparedLeafKey(prepared, route, emphasis) {
   hash.update(String(prepared.shadowedSeqs.length) + "\u0000");
   for (const seq of prepared.shadowedSeqs) {
     hash.update(String(seq) + "\u0000");
-    const event = prepared.session?.eventAt?.(seq);
-    const message = event === undefined || event === null ? null : prepared.session.deriveEventMessage(event);
+    const snapshotMessages = prepared.summarySnapshot?.messages;
+    let message;
+    if (snapshotMessages?.has(seq)) message = snapshotMessages.get(seq);
+    else {
+      const event = prepared.session?.eventAt?.(seq);
+      message = event === undefined || event === null ? null : prepared.session.deriveEventMessage(event);
+    }
     hash.update(message === null ? "" : JSON.stringify(message));
-    hash.update("\u0001");
+    hash.update("");
   }
   return hash.digest("hex");
 }

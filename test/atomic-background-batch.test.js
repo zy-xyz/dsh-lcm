@@ -31,16 +31,14 @@ import path from "node:path";
 
 process.env.DSH_HOME = mkdtempSync(path.join(tmpdir(), "lcm-atomic-batch-"));
 
-let H;
-try {
-  const { Session, SessionStore } = await import("@deepseek-ai/dsh-session");
-  const { createUserMessage, createAssistantMessage, createSystemMessage } = await import("@deepseek-ai/dsh-llm");
-  const { Context } = await import("@deepseek-ai/cordis");
-  const { TokenMeter } = await import("@deepseek-ai/dsh-token-meter");
-  const { LcmCompactionEngine } = await import("../src/index.js");
-  H = { Session, SessionStore, createUserMessage, createAssistantMessage, createSystemMessage, Context, TokenMeter, LcmCompactionEngine };
-} catch { H = null; }
-const skip = H === null;
+// Import failures must fail this integration suite instead of silently skipping it.
+const { Session, SessionStore } = await import('@deepseek-ai/dsh-session');
+const { createUserMessage, createAssistantMessage, createSystemMessage, createDeveloperMessage, LlmError } = await import('@deepseek-ai/dsh-llm');
+const { Context } = await import('@deepseek-ai/cordis');
+const { TokenMeter } = await import('@deepseek-ai/dsh-token-meter');
+const { LcmCompactionEngine } = await import('../src/index.js');
+const { preparedLeafKey } = await import('../src/prep.js');
+const H = { Session, SessionStore, createUserMessage, createAssistantMessage, createSystemMessage, Context, TokenMeter, LcmCompactionEngine };
 const T0 = 1790000000000;
 // Leaves big enough that a framed checkpoint (header + intro + fence + retention
 // footer) is far smaller than its span: the batch must be shippable, so the
@@ -70,16 +68,22 @@ function seed(turns) {
  * A real engine over a real session whose transport is a controllable gate.
  * @param opts - turns, concurrency, gating, failure injection and config overrides.
  */
-function world({ turns = 12, leafConcurrency = 4, gated = false, failIndexes = null, id, events, extraConfig = {}, failFlush = false, contextWindow = 20_000 } = {}) {
+function world({ turns = 12, leafConcurrency = 4, gated = false, failIndexes = null, id, events, extraConfig = {}, failFlush = false, contextWindow = 20_000, mutableEvents = false, failError, failFinish, summaryText = SUMMARY } = {}) {
   const { Session, Context, TokenMeter, LcmCompactionEngine } = H;
-  const session = Session.create(id ?? ("atomic-batch-" + Math.random().toString(36).slice(2, 8)), events ?? seed(turns));
+  const sessionId = id ?? ('atomic-batch-' + Math.random().toString(36).slice(2, 8));
+  const frozen = Session.create(sessionId, events ?? seed(turns));
+  // Owned restore seeds let tests change the real message, not a derived-message mock.
+  const session = mutableEvents
+    ? Session.fromRestore(sessionId, structuredClone(frozen.log), structuredClone(frozen.header), 0, 'detached')
+    : frozen;
   const ctx = new Context();
-  const state = { inFlight: 0, peak: 0, calls: 0, releases: [], finished: 0 };
+  const state = { inFlight: 0, peak: 0, calls: 0, releases: [], finished: 0, requests: [] };
   const gates = [];
   ctx.provide("llm");
   ctx.set("llm", {
     stream(options) {
       state.calls += 1;
+      state.requests.push(options);
       state.inFlight += 1;
       state.peak = Math.max(state.peak, state.inFlight);
       const index = state.calls - 1;
@@ -87,11 +91,16 @@ function world({ turns = 12, leafConcurrency = 4, gated = false, failIndexes = n
         try {
           if (gated) await new Promise((resolve) => state.releases.push(resolve));
           if (Array.isArray(failIndexes) && failIndexes.includes(index)) {
-            throw new Error("upstream stream timeout: no upstream events for 60s");
+            if (failFinish !== undefined) {
+              yield { type: 'finish', reason: { kind: 'error', failure: failFinish }, replayState: undefined };
+              return;
+            }
+            throw failError ?? new Error("upstream stream timeout: no upstream events for 60s");
           }
+          const reply = typeof summaryText === 'function' ? summaryText(options) : summaryText;
           yield { type: "block-start", index: 0, blockType: "text" };
-          yield { type: "text-delta", index: 0, text: SUMMARY };
-          yield { type: "block-end", index: 0, block: { type: "text", text: SUMMARY } };
+          yield { type: "text-delta", index: 0, text: reply };
+          yield { type: "block-end", index: 0, block: { type: "text", text: reply } };
           yield { type: "finish", reason: { kind: "stop" }, replayState: undefined };
           state.finished += 1;
         } finally {
@@ -140,7 +149,7 @@ const summaries = (session) => session.log.filter((e) => e.type === "compaction/
 const starts = (session) => session.log.filter((e) => e.type === "compaction/start");
 const surface = (session) => session.log.filter((e) => e.type === "user/message" && e.surfaceOp?.op === "replace");
 
-test("a deferred crossing prepares at least two windows with zero surface change, then commits the whole round at one boundary", { skip }, async () => {
+test("a deferred crossing prepares at least two windows with zero surface change, then commits the whole round at one boundary", async () => {
   const w = world({ turns: 12, leafConcurrency: 4 });
   const before = [...w.session.surface.nodes];
   const result = await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
@@ -174,7 +183,7 @@ test("a deferred crossing prepares at least two windows with zero surface change
   assert.ok(w.ctx.tokenMeter.measure(w.session).totalTokens <= job.floorTokens, "the published batch reached its fixed floor");
 });
 
-test("the configured leafConcurrency bounds the preparation peak exactly (1, 2, 4 and 8)", { skip }, async () => {
+test("the configured leafConcurrency bounds the preparation peak exactly (1, 2, 4 and 8)", async () => {
   for (const width of [1, 2, 4, 8]) {
     const w = world({ turns: 12, leafConcurrency: width });
     await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
@@ -189,7 +198,7 @@ test("the configured leafConcurrency bounds the preparation peak exactly (1, 2, 
   }
 });
 
-test("a preparation failure writes no prefix, no marker, and keeps the original surface", { skip }, async () => {
+test("a preparation failure writes no prefix, no marker, and keeps the original surface", async () => {
   const w = world({ turns: 12, leafConcurrency: 4, failIndexes: [2] });
   const before = [...w.session.surface.nodes];
   await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
@@ -202,7 +211,7 @@ test("a preparation failure writes no prefix, no marker, and keeps the original 
   assert.equal(w.batchAppends(), 0, "no batch append ever happened");
 });
 
-test("a user wake during preparation keeps a COMPLETE batch for the next boundary and never half-commits", { skip }, async () => {
+test("a user wake during preparation keeps a COMPLETE batch for the next boundary and never half-commits", async () => {
   const w = world({ turns: 12, leafConcurrency: 2, gated: true });
   await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
   // Let the job start, then simulate the user speaking mid-preparation.
@@ -221,7 +230,7 @@ test("a user wake during preparation keeps a COMPLETE batch for the next boundar
   }
 });
 
-test("a request-route change while the batch is ready throws the paid batch away", { skip }, async () => {
+test("a request-route change while the batch is ready throws the paid batch away", async () => {
   const w = world({ turns: 12, leafConcurrency: 2 });
   await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
   assert.equal(await w.awaitReady(), true, "the batch was ready before the route moved");
@@ -239,48 +248,63 @@ test("a request-route change while the batch is ready throws the paid batch away
   assert.equal(w.engine.flushLatch?.has(w.session.id) ?? false, false, "a refused batch is not a durability failure");
 });
 
-test("a source edit under the same seqs refuses the prepared bodies at the next process's boundary", { skip }, async () => {
-  // Process one prepares against the clean log; its bodies are durable keyed by the
-  // seqs AND the message bodies. Process two opens the same log with ONE span's text
-  // rewritten (same seqs, same token counts): the prepared-leaf key can never match.
-  const id = "atomic-source-edit";
-  const clean = seed(12);
-  const first = world({ turns: 12, leafConcurrency: 2, id, events: clean });
-  await first.engine.compactIfNeeded(first.agent, "pressure", undefined);
-  assert.equal(await first.awaitReady(), true, "process one holds a complete ready batch");
-  const plan = first.job().atomicBatch.plan.map((r) => r.start + "-" + r.end);
-
-  const edited = JSON.parse(JSON.stringify(seed(12)));
-  const editedEvents = edited;
-  // The prepared bodies are hashed against the CURRENT session, so process two must
-  // be handed the bodies the FIRST process paid for: copy them into the store keyed
-  // by the OLD content. The edit below changes the content the key was computed from.
-  const second = world({ turns: 12, leafConcurrency: 2, id, events: editedEvents });
-  // Hand process two's job the first process's complete plan by adopting from the
-  // durable prepared store both processes share (same DSH_HOME, same session id).
-  const store = second.engine.preparedBodies;
-  assert.notEqual(store, undefined, "the prepared-body store is durable");
-  // Process one saved every body; process two verifies keys against the EDITED log.
+test('a source edit under the same seqs refuses cached bodies and compiles the changed source', async () => {
+  const id = 'atomic-source-edit';
+  const first = world({ turns: 12, leafConcurrency: 2, id });
+  await first.engine.compactIfNeeded(first.agent, 'pressure', undefined);
+  assert.equal(await first.awaitReady(), true);
+  const batch = first.job().atomicBatch;
+  const selected = new Set(batch.bodies[0].shadowedSeqs);
+  const editedEvents = structuredClone(first.session.log);
+  const event = editedEvents.find((e) => selected.has(e.seq) && e.type === 'user/message');
+  assert.ok(event, 'the edit is inside the actual selected first leaf');
+  const original = event.data.content.find((block) => block.type === 'text').text;
+  const edited = original.replace(/^q/u, 'z');
+  assert.notEqual(edited, original);
+  assert.equal(edited.length, original.length, 'the rewrite preserves character count');
+  event.data.content.find((block) => block.type === 'text').text = edited;
+  const second = world({ leafConcurrency: 2, id, events: editedEvents,
+    summaryText: (request) => SUMMARY + (JSON.stringify(request.messages).includes(edited) ? String.fromCharCode(10) + '- EDITED-SOURCE-' + edited.slice(0, 2) : '') });
+  const firstPrice = first.ctx.tokenMeter.measure(first.session).nodes.find((n) => n.seq === event.seq);
+  const secondPrice = second.ctx.tokenMeter.measure(second.session).nodes.find((n) => n.seq === event.seq);
+  assert.equal(secondPrice.tokens, firstPrice.tokens, 'same seq and same token price cannot conceal a real source edit');
+  assert.notEqual(second.engine.preparedBodies, undefined);
+  assert.equal(second.engine.takeSalvaged(second.agent, batch.plan[0]), undefined, 'old-content cached body is refused');
   await second.engine._backgroundCompactPass(second.agent, second.session);
-  assert.equal(await second.awaitReady(), true, "process two rebuilt a batch over the edited text");
-  // The rebuilt plan is the same prefix (the edit kept every seq), but every body was
-  // paid for AGAIN: the first process's bodies were refused by their content digest.
-  const rebuilt = second.job().atomicBatch.plan.map((r) => r.start + "-" + r.end);
-  assert.deepEqual(rebuilt, plan, "the same seq prefix is planned over the edited text");
-  assert.equal(second.state.calls > 0, true, "the refused bodies were regenerated, never committed");
-  assert.equal(starts(second.session).length, 0, "nothing was written during adoption");
-  const folded = await second.engine._commitBackgroundAtBoundary(second.agent, new AbortController().signal);
-  assert.notEqual(folded, null, "the regenerated batch (over the new text) commits cleanly");
-  assert.equal(second.batchAppends(), 1, "one append, whole batch");
+  assert.equal(await second.awaitReady(), true, 'changed span is prepared again');
+  const rebuilt = second.job().atomicBatch;
+  assert.deepEqual(rebuilt.plan.map((r) => [r.start, r.end]), batch.plan.map((r) => [r.start, r.end]));
+  assert.ok(second.state.calls > 0, 'edited input requires a fresh model call');
+  assert.ok(second.state.requests.some((r) => JSON.stringify(r.messages).includes(edited)), 'model actually reads changed message');
+  assert.equal(starts(second.session).length, 0);
+  assert.notEqual(await second.engine._commitBackgroundAtBoundary(second.agent, new AbortController().signal), null);
+  assert.equal(second.batchAppends(), 1);
+  assert.equal(second.flushes(), 1);
+  assert.ok(JSON.stringify(surface(second.session)).includes('EDITED-SOURCE-' + edited.slice(0, 2)), 'committed summary includes changed-source echo');
 });
 
-test("a tail append after the batch is ready refuses the stale planner prefix", { skip }, async () => {
+test("tail append during a gated model call is absent from the frozen summary input", async () => {
+  const w = world({ turns: 12, leafConcurrency: 2, gated: true });
+  await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
+  for (let spin = 0; spin < 200 && w.state.calls === 0; spin += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(w.state.calls > 0, "the first model call is in flight");
+  const tail = "TAIL-APPENDED-AFTER-SNAPSHOT";
+  w.session.append("user/message", H.createUserMessage({ content: [{ type: "text", text: tail }], source: { kind: "user" } }), { surfaceOp: "append" });
+  for (let spin = 0; spin < 600 && w.job()?.atomicBatch === undefined; spin += 1) {
+    w.releaseAll();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(w.job()?.atomicBatch !== undefined, true, "the fixed old-span batch completes while the tail grows");
+  assert.ok(w.state.requests.every((request) => !JSON.stringify(request.messages).includes(tail)), "no model input reread the appended tail");
+  assert.equal(w.batchAppends(), 0, "preparation remains off-surface");
+});
+
+test("a tail append after readiness preserves the selected old-span snapshot", async () => {
   const w = world({ turns: 12, leafConcurrency: 2 });
   await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
   assert.equal(await w.awaitReady(), true);
   const before = [...w.session.surface.nodes];
-  // The user sends a new message; the planned prefix no longer matches the planner.
-  w.session.append("user/message", H.createUserMessage({ content: [{ type: "text", text: "a brand new turn" }], source: { kind: "user" } }), { surfaceOp: "append" });
+  const tailEvent = w.session.append("user/message", H.createUserMessage({ content: [{ type: "text", text: "a brand new turn" }], source: { kind: "user" } }), { surfaceOp: "append" });
   const leaves = w.job().atomicBatch.bodies.length;
   const folded = await w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal);
   // A tail append does not move the planned PREFIX: the batch is still the same spans,
@@ -289,13 +313,12 @@ test("a tail append after the batch is ready refuses the stale planner prefix", 
   assert.equal(w.batchAppends(), 1, "one append for the whole batch");
   assert.equal(summaries(w.session).length, leaves, "every leaf of the round landed");
   const nodesAfter = w.ctx.tokenMeter.measure(w.session).nodes.length;
-  const tailPresent = w.session.log.some((e) => e.type === "user/message" && e.data?.content?.[0]?.text === "a brand new turn");
-  assert.equal(tailPresent, true, "the appended tail message was never folded");
-  assert.ok(nodesAfter <= before.length + 1, "the surface did not grow beyond the appended message");
-  assert.ok(w.session.surface.nodes.includes(before.at(-1)), "the appended tail message was never folded");
+  assert.ok(w.session.surface.nodes.includes(tailEvent.seq), 'the actual newly appended tail remains on the surface');
+  assert.ok(summaries(w.session).every((event) => !event.data.shadowedSeqs.includes(tailEvent.seq)), 'no summary shadows the appended tail');
+  assert.ok(nodesAfter <= before.length + 1, 'the surface did not grow beyond the appended message');
 });
 
-test("a failed flush latches the whole appended batch and never replays it", { skip }, async () => {
+test("a failed flush latches the whole appended batch and never replays it", async () => {
   const w = world({ turns: 12, leafConcurrency: 2, failFlush: true });
   await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
   assert.equal(await w.awaitReady(), true);
@@ -314,7 +337,7 @@ test("a failed flush latches the whole appended batch and never replays it", { s
   assert.equal(result, null, "the latched boundary is skipped");
 });
 
-test("a REAL JSONL provider roundtrip (flush, close, reopen, read) preserves the surface, anchors and meter prices", { skip }, async () => {
+test("a REAL JSONL provider roundtrip (flush, close, reopen, read) preserves the surface, anchors and meter prices", async () => {
   const jsonl = await import("@deepseek-ai/dsh-session-persistence-jsonl").catch((error) => {
     throw new Error("JSONL provider import blocker: " + error.constructor.name + ": " + error.message);
   });
@@ -410,7 +433,7 @@ test("a REAL JSONL provider roundtrip (flush, close, reopen, read) preserves the
   }
 });
 
-test("a reload adopts the complete prepared batch from the durable store and never commits half of it", { skip }, async () => {
+test("a reload adopts the complete prepared batch from the durable store and never commits half of it", async () => {
   const id = "atomic-reload";
   const events = seed(12);
   const first = world({ turns: 12, leafConcurrency: 2, id, events });
@@ -433,4 +456,134 @@ test("a reload adopts the complete prepared batch from the durable store and nev
   assert.notEqual(folded, null, "the adopted batch commits at the boundary");
   assert.equal(second.batchAppends(), 1, "one append for the whole adopted round");
   assert.equal(summaries(second.session).length, plan.length, "every leaf of the round landed together");
+});
+test('old-span edit after snapshot is seen by the model snapshot but rejected before commit', async () => {
+  const w = world({ turns: 12, leafConcurrency: 1, gated: true, mutableEvents: true });
+  const inputs = [];
+  const compile = w.engine.compile.bind(w.engine);
+  w.engine.compile = (prepared, ...rest) => { inputs.push(prepared); return compile(prepared, ...rest); };
+  await w.engine.compactIfNeeded(w.agent, 'pressure', undefined);
+  for (let spin = 0; spin < 200 && w.state.calls === 0; spin += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(w.state.calls > 0);
+  const seq = inputs[0].shadowedSeqs.find((n) => w.session.eventAt(n)?.type === 'user/message');
+  assert.notEqual(seq, undefined, 'edit a user event inside the actual selected leaf, never the system head');
+  const event = w.session.eventAt(seq);
+  assert.equal(Object.isFrozen(event.data), false, 'restore fixture owns the mutable log data');
+  const original = event.data.content.find((b) => b.type === 'text').text;
+  event.data.content.find((b) => b.type === 'text').text = 'EDITED-OLD-SPAN ' + FILLER;
+  assert.notEqual(w.session.deriveEventMessage(event).content[0].text, original, 'real session message changed');
+  assert.equal(inputs[0].session.deriveEventMessage(inputs[0].session.eventAt(seq)).content[0].text, original, 'compiled input retains pre-edit snapshot');
+  for (let spin = 0; spin < 600 && w.job()?.atomicBatch === undefined; spin += 1) {
+    w.releaseAll();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    if (w.engine.backgroundPasses.has(w.session.id) === false) break;
+  }
+  assert.equal(w.job()?.atomicBatch, undefined, 'edited selected source cannot become a ready batch');
+  assert.ok(JSON.stringify(w.state.requests[0].messages).includes(original), 'first request actually consumed original selected text');
+  assert.ok(!JSON.stringify(w.state.requests[0].messages).includes('EDITED-OLD-SPAN'));
+  assert.equal(w.batchAppends(), 0, 'identity refusal never publishes');
+  assert.equal(w.flushes(), 0);
+});
+
+test('summary recovery rekeys the final compiled snapshot and boundary rejects a later edit', async () => {
+  for (const lateEdit of [false, true]) {
+    const error = new LlmError('image offload required', 'IMAGE_OFFLOAD_REQUIRED', Object.freeze({ message: 'image offload required', code: 'IMAGE_OFFLOAD_REQUIRED', offloadImages: 1 }));
+    const w = world({ turns: 12, leafConcurrency: 1, failIndexes: [0], failError: error, mutableEvents: true });
+    const inputs = [];
+    const batches = [];
+    const compile = w.engine.compile.bind(w.engine);
+    w.engine.compile = (prepared, ...rest) => { inputs.push(prepared); return compile(prepared, ...rest); };
+    const prepare = w.engine.prepareAtomicBatch.bind(w.engine);
+    w.engine.prepareAtomicBatch = async (...args) => { const batch = await prepare(...args); batches.push(batch); return batch; };
+    let recoveredSeq;
+    let original;
+    let recoveries = 0;
+    w.ctx.on('compaction/summary-error', ({ session, sourceEventSeqs, error: failure }) => {
+      assert.equal(session, w.session, 'recovery writes the owning LIVE session, not the frozen summary proxy');
+      assert.equal(failure.code, 'IMAGE_OFFLOAD_REQUIRED');
+      recoveries += 1;
+      recoveredSeq = sourceEventSeqs.find((n) => session.eventAt(n)?.type === 'user/message');
+      assert.notEqual(recoveredSeq, undefined);
+      const block = session.eventAt(recoveredSeq).data.content.find((b) => b.type === 'text');
+      original = block.text;
+      block.text = 'RECOVERED-OFFLOADED-CONTENT ' + FILLER;
+      return true;
+    });
+    await w.engine.compactIfNeeded(w.agent, 'pressure', undefined);
+    for (let spin = 0; spin < 600 && batches.length === 0; spin += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(recoveries, 1, 'typed image error invokes synchronous recovery exactly once');
+    assert.ok(batches[0]?.bodies[0], 'real compileRegionLeaf returned its recovered compiled body');
+    const body = batches[0].bodies[0];
+    assert.ok(JSON.stringify(w.state.requests[0].messages).includes(original), 'first model input reads pre-recovery message');
+    assert.ok(JSON.stringify(w.state.requests[1].messages).includes('RECOVERED-OFFLOADED-CONTENT'), 'retry model input reads recaptured post-recovery message');
+    assert.ok(!JSON.stringify(w.state.requests[0].messages).includes('RECOVERED-OFFLOADED-CONTENT'), 'the first immutable request is not retroactively edited');
+    assert.equal(inputs[1].session.deriveEventMessage(inputs[1].session.eventAt(recoveredSeq)).content[0].text, 'RECOVERED-OFFLOADED-CONTENT ' + FILLER);
+    assert.equal(body.preparedLeafKey, preparedLeafKey(body.prepared, body.identity.route), 'body key fingerprints final compiled snapshot rather than the pre-recovery source');
+    assert.notEqual(body.preparedLeafKey, preparedLeafKey(inputs[0], body.identity.route));
+    assert.equal(body.prepared.session, w.session, 'retry pricing and snapshot are owned by live session');
+    const selectedPrice = w.ctx.tokenMeter.measure(w.session).nodes.filter((node) => body.shadowedSeqs.includes(node.seq)).reduce((sum, node) => sum + node.tokens, 0);
+    assert.equal(body.prepared.shadowedRouteTokenCount, selectedPrice, 'final snapshot is priced against the same recovered live messages');
+    const batch = w.job()?.atomicBatch;
+    assert.ok(batch, 'synchronous recovery lets the atomic batch finish');
+    const floor = w.job().floorTokens;
+    w.engine._assertAtomicBatchIdentity(w.agent, batch.plan, batch.identity, batch.bodies);
+    if (lateEdit) {
+      w.session.eventAt(recoveredSeq).data.content.find((b) => b.type === 'text').text = 'CHANGED-AFTER-RECOVERY ' + FILLER;
+      assert.throws(() => w.engine._assertAtomicBatchIdentity(w.agent, batch.plan, batch.identity, batch.bodies), /content .* changed/u);
+      await assert.rejects(() => w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal), /content .* changed/u);
+      assert.equal(w.batchAppends(), 0);
+      assert.equal(w.flushes(), 0);
+      assert.equal(w.job().floorTokens, floor, 'refusal does not reprice the fixed floor');
+    } else {
+      assert.equal(w.batchAppends(), 0);
+      assert.notEqual(await w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal), null);
+      assert.equal(w.batchAppends(), 1, 'whole recovered batch publishes once');
+      assert.equal(w.flushes(), 1, 'one durable flush');
+      assert.equal(summaries(w.session).length, batch.bodies.length);
+    }
+  }
+});
+
+
+test('same-leaf retry freezes header tools and history while tail tool updates remain on surface', async () => {
+  const oldTool = { name: 'fixture_old', description: 'old tool schema', parameters: { type: 'object', properties: {} } };
+  const newTool = { name: 'fixture_tail', description: 'new tail-only tool schema', parameters: { type: 'object', properties: {} } };
+  const events = seed(12);
+  events.find((event) => event.type === 'request/header').data.header.tools = [oldTool];
+  const w = world({ events, leafConcurrency: 1, gated: true, failIndexes: [0],
+    failFinish: { message: 'fixture transient stall', code: 'UPSTREAM_TIMEOUT' }, extraConfig: { emptySummaryRetries: 1 } });
+  const inputs = [];
+  const compile = w.engine.compile.bind(w.engine);
+  w.engine.compile = (prepared, ...rest) => { inputs.push(prepared); return compile(prepared, ...rest); };
+  await w.engine.compactIfNeeded(w.agent, 'pressure', undefined);
+  for (let spin = 0; spin < 200 && w.state.calls === 0; spin += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(w.state.calls, 1, 'first same-leaf request is gated');
+  const capturedKey = preparedLeafKey(inputs[0], { provider: 'probe-provider', model: 'probe-model' });
+  const capturedHistory = structuredClone(w.state.requests[0].toolHistory);
+  assert.deepEqual(w.state.requests[0].tools, [oldTool]);
+  const header = w.session.append('request/header', { header: { ...w.session.requestHeader(), tools: [oldTool, newTool] }, reason: 'change' });
+  const update = w.session.append('developer/message', { turn: 12, step: 1, headerSeq: header.seq,
+    message: createDeveloperMessage({ content: [{ type: 'tool-addition', toolName: newTool.name }], source: { kind: 'user' } }) }, { surfaceOp: 'append' });
+  const tail = w.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'TAIL-TOOL-UPDATE-USER-MESSAGE' }], source: { kind: 'user' } }), { surfaceOp: 'append' });
+  assert.deepEqual(w.session.requestHeader().tools, [oldTool, newTool], 'live header really changed');
+  assert.notDeepEqual(w.session.toolHistory(), capturedHistory, 'native history really changed after developer update');
+  for (let spin = 0; spin < 800 && w.job()?.atomicBatch === undefined; spin += 1) {
+    w.releaseAll();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  const batch = w.job()?.atomicBatch;
+  assert.ok(batch, 'tail tool changes do not invalidate old selected span');
+  assert.ok(w.state.requests.length > 1, 'first leaf was actually retried');
+  assert.deepEqual(w.state.requests[1].messages, w.state.requests[0].messages, 'same leaf retry keeps selected messages');
+  assert.deepEqual(w.state.requests[1].tools, [oldTool], 'same leaf retry uses captured old tools');
+  assert.deepEqual(w.state.requests[1].toolHistory, capturedHistory, 'same leaf retry uses captured old history');
+  assert.equal(batch.bodies[0].preparedLeafKey, capturedKey, 'carrier update never rekeys selected source');
+  assert.equal(batch.bodies[0].preparedLeafKey, preparedLeafKey(batch.bodies[0].prepared, batch.bodies[0].identity.route));
+  assert.notEqual(await w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal), null);
+  assert.equal(w.batchAppends(), 1);
+  assert.equal(w.flushes(), 1);
+  for (const seq of [update.seq, tail.seq]) {
+    assert.ok(w.session.surface.nodes.includes(seq), 'new developer/user tail remains on surface');
+    assert.ok(summaries(w.session).every((event) => !event.data.shadowedSeqs.includes(seq)), 'no summary shadows new tail');
+  }
 });

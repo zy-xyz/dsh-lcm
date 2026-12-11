@@ -614,9 +614,55 @@ export function validateSurfaceRegion(session, start, end) {
   };
 }
 
+/** Clone and freeze JSON-like request/source values without mutating the session objects. */
+function freezeSnapshot(value, seen = new WeakMap()) {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return seen.get(value);
+  const copy = Array.isArray(value) ? [] : Object.create(Object.getPrototypeOf(value));
+  seen.set(value, copy);
+  for (const key of Reflect.ownKeys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (descriptor && "value" in descriptor) descriptor.value = freezeSnapshot(descriptor.value, seen);
+    try { Object.defineProperty(copy, key, descriptor); } catch { copy[key] = freezeSnapshot(value[key], seen); }
+  }
+  return Object.freeze(copy);
+}
+
+export function captureCompactionSnapshot(session, shadowedSeqs = session.surface?.nodes ?? []) {
+  const events = new Map();
+  const messages = new Map();
+  for (const seq of shadowedSeqs) {
+    const event = session.eventAt(seq);
+    events.set(seq, event == null ? event : freezeSnapshot(event));
+    const message = event == null ? null : session.deriveEventMessage(event);
+    messages.set(seq, message == null ? null : freezeSnapshot(message));
+  }
+  const header = typeof session.requestHeader === "function" ? freezeSnapshot(session.requestHeader()) : undefined;
+  const toolHistory = typeof session.toolHistory === "function" ? freezeSnapshot(session.toolHistory()) : undefined;
+  const surfaceNodes = Object.freeze([...shadowedSeqs]);
+  return Object.freeze({ events, messages, header, toolHistory, surfaceNodes });
+}
+
+function snapshotSessionForSummary(session, snapshot) {
+  return new Proxy(session, {
+    get(target, property, receiver) {
+      if (property === "eventAt") return (seq) => snapshot.events.has(seq) ? snapshot.events.get(seq) : target.eventAt(seq);
+      if (property === "surface") { const current = Reflect.get(target, property, target); return { ...current, nodes: snapshot.surfaceNodes }; }
+      if (property === "deriveEventMessage") return (event) => {
+        const seq = event?.seq;
+        return snapshot.messages.has(seq) ? snapshot.messages.get(seq) : target.deriveEventMessage(event);
+      };
+      if (property === "requestHeader") return () => snapshot.header;
+      if (property === "toolHistory" && snapshot.toolHistory !== undefined) return () => snapshot.toolHistory;
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  });
+}
+
 /** Snapshot pricing for a validated surface range. */
-export function prepareCompaction(dependencies, session, selection) {
-  const measurement = dependencies.meter.measure(session);
+export function prepareCompaction(dependencies, session, selection, snapshotOverride, measurementOverride) {
+  const measurement = measurementOverride ?? dependencies.meter.measure(session);
   const selectedNodes = measurement.nodes.slice(selection.startIdx, selection.endIdx + 1);
   if (selectedNodes.length !== selection.shadowedSeqs.length || selectedNodes.some((node, index) => node.seq !== selection.shadowedSeqs[index])) throw new SurfaceChangedError("compaction: selected surface changed before compilation began");
   return {
@@ -624,6 +670,7 @@ export function prepareCompaction(dependencies, session, selection) {
     session,
     measurement,
     selectedNodes,
+    summarySnapshot: snapshotOverride ?? captureCompactionSnapshot(session, selection.shadowedSeqs),
     // Two prices, because the surface accounts in two of them.
     //
     // `dsh-token-meter` folds a `compaction/summary` event into a claim and
@@ -735,7 +782,12 @@ export async function compileRegionLeaf(dependencies, session, start, end, agent
   signal?.throwIfAborted();
   const selection = validateSurfaceRegion(session, start, end);
   const prepared = prepareCompaction(dependencies, session, selection);
-  const { compiled, prepared: current } = await compileLeafBody(dependencies, prepared, agent, signal, assertSelectedSpanStable);
+  const snapshotSession = snapshotSessionForSummary(session, prepared.summarySnapshot);
+  const snapshotDependencies = {
+    ...dependencies,
+    compile: (input, owner, abort) => dependencies.compile({ ...input, session: snapshotSessionForSummary(session, input.summarySnapshot) }, owner, abort)
+  };
+  const { compiled, prepared: current } = await compileLeafBody(snapshotDependencies, prepared, agent, signal, assertSelectedSpanStable);
   return {
     start,
     end,

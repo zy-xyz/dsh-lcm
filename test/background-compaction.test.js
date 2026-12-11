@@ -196,9 +196,9 @@ test("a route change throws away everything the old route paid for", async () =>
 
 test("a complete ready batch is the only commit unit", async () => {
   const w = world();
+  const before = [...w.state.live];
   assert.equal(await w.prepare(), true);
-  const starts = w.entries().filter((entry) => entry.event === "compaction/start").length;
-  assert.equal(starts, 0, "preparation opened nothing");
+  assert.deepEqual(w.state.live, before, "preparation did not alter the live surface");
   const job = w.engine.backgroundJobs.get(w.session.id);
   assert.equal(job.atomicBatch.plan.length, job.atomicBatch.bodies.length, "plan and bodies are aligned");
   assert.ok(job.atomicBatch.bodies.every((body) => body !== undefined), "every leaf of the round is prepared");
@@ -208,6 +208,7 @@ test("the foreground still compacts and reaches the floor", async () => {
   // The job is an OPTIMISATION, not a replacement: the sweep that runs for the user
   // still folds and stops at the floor the job was working to.
   const w = world({ nodes: 60 });
+  w.engine.ownsAgent = () => true;
   const floor = w.engine.pendingFloors.get(w.session.id).floorTokens;
   assert.equal(await w.prepare(), true);
   // The unit fixture's compactRegion stub IS the commit; the atomic runner would need
@@ -222,7 +223,7 @@ test("the foreground still compacts and reaches the floor", async () => {
   assert.equal(w.engine.backgroundJobs.size, 0, "and the job with it");
 });
 
-test("an inbox wake during model metadata lookup prevents a late job start", async () => {
+test("an inbox wake during model metadata lookup still starts off-surface preparation", async () => {
   const w = world();
   let resolveInfo;
   w.engine.ctx.llm.resolveModelInfo = () => new Promise((resolve) => { resolveInfo = resolve; });
@@ -232,8 +233,24 @@ test("an inbox wake during model metadata lookup prevents a late job start", asy
   agent.inbox.hasPending = true;
   resolveInfo({ context: { contextWindow: 200000 }, defaultMaxTokens: 1000 });
   await pass;
-  assert.equal(w.engine.backgroundJobs.has(w.session.id), false, "no work starts after the inbox wakes");
-  assert.equal(w.engine.pendingFloors.has(w.session.id), true, "the owed floor remains for foreground handling");
+  assert.equal(w.engine.backgroundJobs.has(w.session.id), true, "the threshold job starts despite foreground inbox activity");
+  assert.equal(w.engine.pendingFloors.has(w.session.id), true, "the fixed owed floor is retained");
+  assert.equal(w.state.live.length, 40);
+});
+
+test("a threshold trigger during sustained busy activity starts and advances the background job", async () => {
+  const w = world({ nodes: 60 });
+  w.engine.ownsAgent = () => true;
+  w.agent.inbox.hasPending = true;
+  await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
+  assert.equal(w.engine.backgroundJobs.has(w.session.id), true, "pressure schedules a job without waiting for idle");
+  for (let i = 0; i < 200 && w.engine.backgroundJobs.get(w.session.id)?.atomicBatch === undefined; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  const job = w.engine.backgroundJobs.get(w.session.id);
+  assert.ok(job?.atomicBatch, "continuous busy state still reaches a complete ready batch");
+  assert.equal(w.state.live.length, 60, "the ready batch remains off-surface until a safe boundary");
+  assert.equal(w.state.live.length, 60, "no background publication occurred");
 });
 
 test("a request-route change invalidates a job even when the summary route stays fixed", async () => {

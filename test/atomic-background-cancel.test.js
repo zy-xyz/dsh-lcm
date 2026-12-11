@@ -22,16 +22,15 @@ function setup(atomicBatch) {
 
 const body = (seq) => ({ start: seq, end: seq + 1, compiled: { entries: ["summary"] } });
 
-test("no atomicBatch yields a preparing job immediately and preserves its floor", () => {
+test("inbox arrival retains a preparing job and preserves its floor", () => {
   const { engine, job, agent } = setup(undefined);
   engine._abortBackground(agent);
-  assert.equal(engine.backgroundJobs.has(agent.session.id), false);
-  assert.equal(job.abort.signal.aborted, true);
+  assert.equal(engine.backgroundJobs.get(agent.session.id), job);
+  assert.equal(job.abort.signal.aborted, false);
   assert.equal(engine.pendingFloors.get(agent.session.id).floorTokens, 7);
-  assert.equal(engine.lastSettle.options.phase, "yielded");
 });
 
-test("empty and incomplete batches are not treated as ready", () => {
+test("empty and incomplete batches remain live across inbox arrival", () => {
   for (const atomicBatch of [
     { plan: [], bodies: [], readyAt: Date.now() },
     { plan: [{ start: 1, end: 2 }], bodies: [], readyAt: Date.now() },
@@ -40,8 +39,8 @@ test("empty and incomplete batches are not treated as ready", () => {
   ]) {
     const { engine, job, agent } = setup(atomicBatch);
     engine._abortBackground(agent);
-    assert.equal(engine.backgroundJobs.has(agent.session.id), false, "invalid batch yielded");
-    assert.equal(job.abort.signal.aborted, true);
+    assert.equal(engine.backgroundJobs.get(agent.session.id), job, "incomplete prep is retained");
+    assert.equal(job.abort.signal.aborted, false);
     assert.equal(engine.pendingFloors.get(agent.session.id).floorTokens, 7);
   }
 });
@@ -58,4 +57,12 @@ test("a complete live nonempty batch survives a user wake", () => {
   assert.equal(job.abort.signal.aborted, false);
   assert.equal(job.atomicBatch, atomicBatch);
   assert.equal(engine.pendingFloors.get(agent.session.id).floorTokens, 7);
+});
+test("explicit lifecycle cancel still aborts an incomplete background job", () => {
+  const { engine, job, agent } = setup(undefined);
+  engine._cancelBackgroundJobs("explicit cancel");
+  assert.equal(job.abort.signal.aborted, true);
+  assert.equal(engine.backgroundJobs.has(agent.session.id), false);
+  assert.equal(engine.pendingFloors.has(agent.session.id), false);
+  assert.equal(engine.lastSettle.reason, "explicit cancel");
 });
