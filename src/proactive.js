@@ -42,6 +42,7 @@ import path from "node:path";
 import { buildCheckpointMessage, prepareCompaction, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
 import { validateEmphasis } from "./emphasis.js";
 import { resolveSummaryBudget } from "./config.js";
+import { nextDecisionId, sessionTag } from "./diagnostics.js";
 
 /**
  * How many candidates one offer may show when the ledger was built without an
@@ -144,7 +145,8 @@ function ledgerJob(job) {
     net: job.net,
     targetMet: job.targetMet,
     emphasisPrint: job.emphasisPrint,
-    error: job.error
+    error: job.error,
+    rejectionReceipt: job.rejectionReceipt
   };
   for (const key of Object.keys(out)) if (out[key] === undefined) delete out[key];
   return out;
@@ -199,6 +201,21 @@ function spanDigest(session, seqs) {
 /** Render one span as a short human description, with no message text. */
 function describeSpan(prepared) {
   return "seqs " + prepared.start + "-" + prepared.end + " (" + prepared.shadowedSeqs.length + " nodes)";
+}
+
+/** Build a metadata-only refusal receipt; never includes source text or seqs. */
+function refusalReceipt({ reasonCode, sessionId, jobId, candidateId, preEstimate, postEstimate, reusablePrepared = false }) {
+  const tagSource = jobId ?? candidateId ?? randomUUID();
+  return {
+    reason_code: reasonCode,
+    decision_tag: nextDecisionId(),
+    job_tag: createHash("sha256").update("lcm-job\u0000" + tagSource).digest("hex").slice(0, 12),
+    session_tag: sessionTag(sessionId),
+    pre_estimate_tokens: Number.isFinite(preEstimate) ? preEstimate : null,
+    post_estimate_tokens: Number.isFinite(postEstimate) ? postEstimate : null,
+    surface_unchanged: true,
+    reusable_prepared: reusablePrepared === true
+  };
 }
 
 /**
@@ -507,15 +524,15 @@ export class ProactiveCompaction {
     // summarizer or a different budget policy is a different promise about the same
     // bytes, and the model chose against the old one.
     if (candidate.routeKey !== undefined && routeKey !== undefined && candidate.routeKey !== routeKey) {
-      return { state: "stale", reason: "the summarization route changed since this candidate was offered", candidate_id: candidate.id, guidance: "Call offer again; the summary would now be written by a different model." };
+      return { state: "stale", reason: "the summarization route changed since this candidate was offered", candidate_id: candidate.id, guidance: "Call offer again; the summary would now be written by a different model.", ...refusalReceipt({ reasonCode: "SPAN_UNSTABLE", sessionId: session.id, candidateId: candidate.id, preEstimate: candidate.spanTokens }) };
     }
     if (candidate.stamp !== undefined && stamp !== undefined && candidate.stamp !== stamp) {
-      return { state: "stale", reason: "the compaction configuration changed since this candidate was offered", candidate_id: candidate.id, guidance: "Call offer again; the budget window may have moved." };
+      return { state: "stale", reason: "the compaction configuration changed since this candidate was offered", candidate_id: candidate.id, guidance: "Call offer again; the budget window may have moved.", ...refusalReceipt({ reasonCode: "SPAN_UNSTABLE", sessionId: session.id, candidateId: candidate.id, preEstimate: candidate.spanTokens }) };
     }
     // Re-verify the span NOW: the surface may have moved between offer and apply.
     const fresh = this.revalidate(session, candidate);
     if (fresh.state !== "ok") {
-      return { state: fresh.state, reason: fresh.reason, candidate_id: candidate.id, guidance: "Call offer again and pick a current candidate." };
+      return { state: fresh.state, reason: fresh.reason, candidate_id: candidate.id, guidance: "Call offer again and pick a current candidate.", ...refusalReceipt({ reasonCode: "SPAN_UNSTABLE", sessionId: session.id, candidateId: candidate.id, preEstimate: candidate.spanTokens }) };
     }
     const job = {
       id: randomUUID(),
@@ -659,10 +676,12 @@ export class ProactiveCompaction {
       }
       const framed = this.framedPrice(prepared, compiled);
       if (framed === null) {
+        job.rejectionReceipt = refusalReceipt({ reasonCode: "SPAN_UNSTABLE", sessionId: session.id, jobId: job.id, preEstimate: prepared.shadowedRouteTokenCount, postEstimate: null });
         this.finish(job, "failed", { error: { code: "FRAMED_PRICE_UNAVAILABLE", message: "the replacement could not be priced; offer again" } });
         return;
       }
       if (framed >= prepared.shadowedRouteTokenCount) {
+        job.rejectionReceipt = refusalReceipt({ reasonCode: "NO_NET_TOKEN_RECOVERY", sessionId: session.id, jobId: job.id, preEstimate: prepared.shadowedRouteTokenCount, postEstimate: framed });
         this.finish(job, "failed", {
           kept: compiled.stats?.tokens ?? null,
           framed,
@@ -780,6 +799,7 @@ export class ProactiveCompaction {
       job.state = "stale";
       job.endedAt = this.clock();
       job.error = { code: "STALE_IDENTITY", message: staleWhy };
+      job.rejectionReceipt = refusalReceipt({ reasonCode: "SPAN_UNSTABLE", sessionId: session.id, jobId: job.id, preEstimate: job.routeTokens });
       this.scheduled.get(session.id)?.delete(jobId);
       this.save(session.id);
       return this.jobPayload(job, "stale");
@@ -999,6 +1019,7 @@ export class ProactiveCompaction {
         /not found in surface|no longer on the surface|surface changed|selected span/iu.test(message);
       job.state = stale ? "stale" : "failed";
       job.error = { code, message: outcome.error instanceof Error ? outcome.error.message : String(outcome.error) };
+      if (stale) job.rejectionReceipt = refusalReceipt({ reasonCode: "SPAN_UNSTABLE", sessionId, jobId: job.id, preEstimate: job.routeTokens });
     } else {
       job.state = "committed";
       job.net = Math.max(0, Math.trunc(outcome.net ?? 0));
@@ -1061,6 +1082,7 @@ export class ProactiveCompaction {
     // The fingerprint, never the text: the model already knows what it asked for.
     if (job.emphasisPrint !== undefined) base.emphasis = job.emphasisPrint;
     if (job.error !== null && job.error !== undefined) base.error = job.error;
+    if (job.rejectionReceipt !== undefined) Object.assign(base, job.rejectionReceipt);
     return base;
   }
 }

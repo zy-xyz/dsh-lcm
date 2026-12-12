@@ -198,8 +198,49 @@ test("the configured leafConcurrency bounds the preparation peak exactly (1, 2, 
   }
 });
 
+test("a later non-shrinking leaf reports that leaf's estimates without reuse promise", async () => {
+  let summariesWritten = 0;
+  const w = world({ turns: 12, leafConcurrency: 4, summaryText: () => {
+    summariesWritten += 1;
+    return summariesWritten === 2 ? SUMMARY + "\nOVERSIZED_SECOND_LEAF" : SUMMARY;
+  } });
+  const rows = [];
+  const log = w.engine.logCompaction.bind(w.engine);
+  w.engine.logCompaction = (...args) => { rows.push(args[4]); return log(...args); };
+  const meter = w.ctx.tokenMeter;
+  let pricedMarker = false;
+  const estimate = meter.estimateMessage.bind(meter);
+  meter.estimateMessage = (message) => {
+    if (JSON.stringify(message).includes("OVERSIZED_SECOND_LEAF")) { pricedMarker = true; return 100000; }
+    return estimate(message);
+  };
+  const nodes = [...w.session.surface.nodes];
+  await w.engine._backgroundCompactPass(w.agent, w.session);
+  const receipt = rows.find((row) => row?.phase === "batch-prepare-error");
+  assert.ok(receipt);
+  assert.equal(receipt.reasonCode, "NO_NET_TOKEN_RECOVERY");
+  assert.equal(pricedMarker, true, "the specific oversized second body caused the measured rejection");
+  assert.ok(receipt.failedLeafStart !== null && receipt.failedLeafEnd >= receipt.failedLeafStart);
+  assert.ok(receipt.preEstimateTokens > 0);
+  assert.equal(receipt.postEstimateTokens, 100000);
+  assert.ok(receipt.summaryEstimateTokens > 0);
+  assert.equal(receipt.estimateScope, "leaf-route-estimate");
+  assert.equal(receipt.reusablePrepared, undefined, "no reuse promise is exposed");
+  assert.equal(receipt.preparedValidation, "not-checked");
+  assert.ok(receipt.salvagedBodyCount > 0, "saved bodies are counted without promising reuse");
+  assert.equal(receipt.surfaceUnchanged, true);
+  assert.deepEqual([...w.session.surface.nodes], nodes);
+  assert.equal(w.batchAppends(), 0);
+});
+
 test("a preparation failure writes no prefix, no marker, and keeps the original surface", async () => {
   const w = world({ turns: 12, leafConcurrency: 4, failIndexes: [2] });
+  const rejectionLogs = [];
+  const originalLog = w.engine.logCompaction.bind(w.engine);
+  w.engine.logCompaction = (...args) => {
+    if (args[1] === "compaction/background" && args[4]?.phase === "batch-prepare-error") rejectionLogs.push(args[4]);
+    return originalLog(...args);
+  };
   const before = [...w.session.surface.nodes];
   await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
   for (let spin = 0; spin < 200 && w.engine.backgroundJobs.has(w.session.id); spin += 1) {
@@ -209,6 +250,13 @@ test("a preparation failure writes no prefix, no marker, and keeps the original 
   assert.equal(summaries(w.session).length, 0, "no checkpoint landed");
   assert.deepEqual([...w.session.surface.nodes], before, "the surface is verbatim");
   assert.equal(w.batchAppends(), 0, "no batch append ever happened");
+  assert.ok(rejectionLogs.length > 0, "the failed batch emits a refusal receipt");
+  const receipt = rejectionLogs.at(-1);
+  assert.equal(receipt.preEstimateTokens, null, "batch refusal must not attribute the first leaf's estimate to the failing leaf");
+  assert.equal(receipt.postEstimateTokens, null, "batch refusal must not invent a post estimate");
+  assert.equal(receipt.reusablePrepared, undefined, "span-only salvage is not promised reusable");
+  assert.equal(typeof receipt.salvagedBodyCount, "number");
+  assert.equal(receipt.reasonCode, "PREPARATION_FAILED", "transport errors do not establish an unstable source span");
 });
 
 test("a user wake during preparation keeps a COMPLETE batch for the next boundary and never half-commits", async () => {
@@ -232,6 +280,9 @@ test("a user wake during preparation keeps a COMPLETE batch for the next boundar
 
 test("a request-route change while the batch is ready throws the paid batch away", async () => {
   const w = world({ turns: 12, leafConcurrency: 2 });
+  const receipts = [];
+  const originalLog = w.engine.logCompaction.bind(w.engine);
+  w.engine.logCompaction = (...args) => { receipts.push(args[4]); return originalLog(...args); };
   await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
   assert.equal(await w.awaitReady(), true, "the batch was ready before the route moved");
   const before = [...w.session.surface.nodes];
@@ -246,6 +297,58 @@ test("a request-route change while the batch is ready throws the paid batch away
   assert.equal(starts(w.session).length, 0, "nothing was written");
   assert.deepEqual([...w.session.surface.nodes], before, "the surface is unchanged");
   assert.equal(w.engine.flushLatch?.has(w.session.id) ?? false, false, "a refused batch is not a durability failure");
+  const receipt = receipts.find((row) => row?.phase === "batch-commit-refused");
+  assert.ok(receipt, "the actual boundary emits a structured refusal");
+  assert.equal(receipt.reasonCode, "SPAN_UNSTABLE");
+  assert.equal(receipt.surfaceUnchanged, true);
+  assert.equal(receipt.preEstimateTokens, null);
+  assert.equal(receipt.postEstimateTokens, null);
+  assert.equal(receipt.reusablePrepared, undefined, "no reuse promise is exposed for boundary-stale bodies");
+});
+
+test("late summarization route, stamp and source identity failures emit terminal refusal receipts", async (t) => {
+  for (const reason of ["summary-route", "configuration", "source-content"]) {
+    await t.test(reason, async () => {
+      const w = world({ turns: 12, leafConcurrency: 2, mutableEvents: true });
+      const rows = [];
+      const log = w.engine.logCompaction.bind(w.engine);
+      w.engine.logCompaction = (...args) => { rows.push(args[4]); return log(...args); };
+      await w.engine._backgroundCompactPass(w.agent, w.session);
+      assert.ok(w.job()?.atomicBatch);
+      if (reason === "summary-route") {
+        w.engine.config = { ...w.engine.config, summarizationProvider: "changed-provider", summarizationModel: "changed-model" };
+      } else if (reason === "configuration") {
+        w.engine.config = { ...w.engine.config, headroomTokens: w.engine.config.headroomTokens + 1 };
+      } else {
+        const seqs = new Set(w.job().atomicBatch.bodies[0].shadowedSeqs);
+        const event = w.session.log.find((event) => seqs.has(event.seq) && event.type === "user/message");
+        const block = event.data.content.find((block) => block.type === "text");
+        block.text = block.text.replace(/^q/u, "z");
+      }
+      const before = structuredClone(w.session.log);
+      const nodes = [...w.session.surface.nodes];
+      await assert.rejects(() => w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal),
+        (error) => error.code === "ATOMIC_BATCH_IDENTITY_CHANGED" && error.identityReason === reason);
+      const receipt = rows.find((row) => row?.phase === "batch-commit-refused");
+      assert.ok(receipt);
+      assert.equal(receipt.identityReason, reason);
+      assert.equal(receipt.reasonCode, "SPAN_UNSTABLE");
+      assert.equal(receipt.terminal, true);
+      assert.equal(receipt.surfaceUnchanged, true);
+      assert.deepEqual(w.session.log, before);
+      assert.deepEqual([...w.session.surface.nodes], nodes);
+      assert.equal(w.batchAppends(), 0);
+      assert.equal(w.flushes(), 0);
+      assert.equal(w.job().atomicBatch, undefined, "rejected paid batch is retired");
+      const callsBeforeRetry = w.state.calls;
+      await w.engine._backgroundCompactPass(w.agent, w.session);
+      assert.ok(w.job()?.atomicBatch, "a later pass can prepare a fresh batch");
+      if (reason === "source-content") {
+        assert.ok(w.state.calls > callsBeforeRetry, "the changed source leaf is not silently reused");
+        assert.ok(w.state.requests.some((request) => JSON.stringify(request.messages).includes("z")), "rebuild reads changed source");
+      }
+    });
+  }
 });
 
 test('a source edit under the same seqs refuses cached bodies and compiles the changed source', async () => {

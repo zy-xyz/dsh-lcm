@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { ProactiveCompaction, ProactiveError, CANDIDATE_TTL_MS, READY_TTL_MS } from "../src/proactive.js";
-import { defineCompactTool } from "../src/proactive-tool.js";
+import { defineCompactTool, renderJob } from "../src/proactive-tool.js";
 
 let foldSurface;
 try {
@@ -254,6 +254,14 @@ test("a tail append keeps the candidate valid; a change inside the span makes it
   target.data.content[0].text = "rewritten history";
   const verdict = manager.apply({ session, agent: { session }, requestId: "req-rewrite", candidateId: candidate.candidate_id });
   assert.equal(verdict.state, "stale", "a rewritten span is stale and nothing is written");
+  assert.equal(verdict.reason_code, "SPAN_UNSTABLE");
+  assert.equal(verdict.surface_unchanged, true);
+  assert.equal(verdict.reusable_prepared, false);
+  assert.equal(verdict.pre_estimate_tokens, candidate.span_tokens);
+  assert.equal(verdict.post_estimate_tokens, null);
+  assert.match(verdict.decision_tag, /^d[0-9a-z]+$/u);
+  assert.match(verdict.job_tag, /^[0-9a-f]{12}$/u);
+  assert.match(verdict.session_tag, /^[0-9a-f]{8}$/u);
 });
 
 test("cancel aborts an in-flight preparation and reports it as cancelled", { skip: foldSurface === null }, async () => {
@@ -318,7 +326,30 @@ test("a body that would not shrink fails before it can be committed", { skip: fo
   await new Promise((resolve) => setImmediate(resolve));
   const state = manager.status(session, job.job_id).state;
   assert.equal(state, "failed");
-  assert.equal(manager.status(session, job.job_id).error.code, "SHRINK_FAILED");
+  const refused = manager.status(session, job.job_id);
+  assert.equal(refused.error.code, "SHRINK_FAILED");
+  assert.equal(refused.reason_code, "NO_NET_TOKEN_RECOVERY");
+  assert.equal(refused.surface_unchanged, true);
+  assert.equal(refused.reusable_prepared, false);
+  assert.equal(refused.pre_estimate_tokens, refused.span_tokens);
+  assert.equal(refused.post_estimate_tokens, refused.framed_tokens);
+  assert.match(refused.decision_tag, /^d[0-9a-z]+$/u);
+  assert.match(refused.job_tag, /^[0-9a-f]{12}$/u);
+  assert.match(refused.session_tag, /^[0-9a-f]{8}$/u);
+});
+
+test("renderJob exposes refusal receipt fields in its visible text and payload", () => {
+  const receipt = {
+    state: "failed", guidance: "offer again", reason_code: "NO_NET_TOKEN_RECOVERY",
+    decision_tag: "d1", job_tag: "0123456789ab", session_tag: "01234567",
+    pre_estimate_tokens: 500, post_estimate_tokens: 500,
+    surface_unchanged: true, reusable_prepared: false
+  };
+  const rendered = renderJob(receipt);
+  assert.equal(rendered.reason_code, receipt.reason_code);
+  assert.equal(rendered.surface_unchanged, true);
+  assert.match(rendered.text, /NO_NET_TOKEN_RECOVERY/u);
+  assert.match(rendered.text, /500->500/u);
 });
 
 test("the tool definition exposes the four actions and no seq input", { skip: foldSurface === null }, () => {

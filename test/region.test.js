@@ -441,3 +441,18 @@ test("overflow recovery bounded by leafSpanTokens like pressure", { skip }, asyn
     return true;
   });
 });
+
+
+test("journal corruption fails closed before a second surface append", { skip }, async () => {
+  const session = makeSession(plainEvents(3));
+  const deps = makeDeps();
+  const initial = session.surface.nodes;
+  await compactSurfaceRegion(deps, session, initial[1], initial[initial.length - 2], { session }, { owner: null, stability: "selected-span" });
+  const replacement = session.events.find((event) => event.surfaceOp?.op === "replace");
+  replacement.sourceEventSeqs[0] = 0;
+  const before = session.events.length;
+  const current = session.surface.nodes;
+  await assert.rejects(compactSurfaceRegion(deps, session, current[1], current[current.length - 2], { session }, { owner: null, stability: "selected-span" }), /journal verification failed/u);
+  assert.equal(session.events.length, before, "no start or summary is appended after corrupt history");
+  assert.ok(session.surface.nodes.length < initial.length, "the earlier durable checkpoint and original log remain intact");
+});

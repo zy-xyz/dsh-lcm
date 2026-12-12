@@ -47,6 +47,24 @@ import { nightlyDelayMs, nightlyOptions, selectIdleSessions } from "./nightly.js
 
 export { TargetPressureConfigError, resolveCompactSpec, resolveConfig, resolveTargetPolicy };
 
+/** A pre-append identity refusal. Codes, not error prose, drive batch retirement. */
+class AtomicBatchIdentityError extends Error {
+  constructor(identityReason, message, options) {
+    super(message, options);
+    this.name = "AtomicBatchIdentityError";
+    this.code = "ATOMIC_BATCH_IDENTITY_CHANGED";
+    this.identityReason = identityReason;
+  }
+}
+
+/** Recognize only explicit stale failures; busy/cancel/persistence are not stale. */
+function atomicBatchIdentityReason(error) {
+  if (error?.code === "ATOMIC_BATCH_IDENTITY_CHANGED") return error.identityReason;
+  if (error instanceof SurfaceChangedError || error?.name === "SurfaceChangedError" || error?.code === "changed") return "surface";
+  return undefined;
+}
+
+
 // ── the engine ──────────────────────────────────────────────────────────────
 
 /**
@@ -2197,10 +2215,10 @@ export class LcmCompactionEngine extends CompactionEngine {
     try {
       if (this.backgroundJobs?.get(session.id) !== job) return null;
       const requestTarget = routedTarget(session);
-      if (requestTarget === undefined || requestTarget.provider + "/" + requestTarget.model !== job.requestRouteKey) throw new SurfaceChangedError("atomic batch: request route changed");
+      if (requestTarget === undefined || requestTarget.provider + "/" + requestTarget.model !== job.requestRouteKey) throw new AtomicBatchIdentityError("request-route", "atomic batch: request route changed");
       const currentPlan = selectCompactableRanges(session, this.ctx.tokenMeter.measure(session), spec.retainTokens,
         this.config.summaryFloorTokens, this.config.leafSpanTokens, this.config.condensationFanin, Number.MAX_SAFE_INTEGER);
-      if (!batch.plan.every((range, index) => range.start === currentPlan[index]?.start && range.end === currentPlan[index]?.end)) throw new SurfaceChangedError("atomic batch: retention or source plan changed");
+      if (!batch.plan.every((range, index) => range.start === currentPlan[index]?.start && range.end === currentPlan[index]?.end)) throw new AtomicBatchIdentityError("source-plan", "atomic batch: retention or source plan changed");
       // This is the ONLY publish point for the ordinary pressure job. It is a
       // current-turn boundary; idle preparation never calls a commit API.
       this._assertAtomicBatchIdentity(agent, batch.plan, batch.identity, batch.bodies);
@@ -2246,8 +2264,21 @@ export class LcmCompactionEngine extends CompactionEngine {
         // append(array) already published the complete in-memory batch. Never retry
         // those bodies; after the latch probe, the next plan starts from that surface.
         job.atomicBatch = undefined;
-      } else if (error instanceof SurfaceChangedError || /identity|route|configuration/iu.test(String(error?.message ?? ""))) {
-        job.atomicBatch = undefined;
+      } else {
+        const identityReason = atomicBatchIdentityReason(error);
+        if (identityReason !== undefined) {
+          // A source-key miss retires the complete plan, not its independent cached
+          // siblings. The next preparation revalidates each saved body's own key.
+          job.atomicBatch = undefined;
+          const decisionTag = this.decisionFor(session.id) ?? nextDecisionId();
+          this.logCompaction(session, "compaction/background", "warn", "background batch refused at commit boundary; no surface update", {
+            mode: "background", phase: "batch-commit-refused", decisionId: decisionTag, decisionTag,
+            jobTag: objectTag(job), sessionTag: sessionTag(session.id), reasonCode: "SPAN_UNSTABLE",
+            identityReason, terminal: true,
+            estimateScope: "batch-unavailable", preEstimateTokens: null, postEstimateTokens: null,
+            surfaceUnchanged: true, preparedValidation: "identity-changed"
+          });
+        }
       }
       throw error;
     }
@@ -2854,8 +2885,16 @@ export class LcmCompactionEngine extends CompactionEngine {
         if (body !== undefined) {
           const framed = buildCheckpointMessage(this.regionDependencies(), body.prepared, body.compiled,
             "00000000-0000-4000-8000-000000000000");
-          if (framed.framedTokenCount >= body.prepared.shadowedRouteTokenCount) {
-            prepared.error ??= new Error("compiled checkpoint is not smaller than the shadowed content");
+          if (framed.framedTokenCount >= body.prepared.shadowedRouteTokenCount && prepared.error === undefined) {
+            const error = new Error("compiled checkpoint is not smaller than the shadowed content");
+            error.code = "NO_NET_TOKEN_RECOVERY";
+            prepared.error = error;
+            prepared.refusalMeasurement = {
+              start: body.start, end: body.end,
+              preEstimateTokens: body.prepared.shadowedRouteTokenCount,
+              postEstimateTokens: framed.framedTokenCount,
+              summaryEstimateTokens: body.compiled?.stats?.tokens ?? null
+            };
           }
           // progress metadata is attached only at the commit boundary; leave a
           // conservative allowance for it so the selected prefix still reaches the
@@ -2863,15 +2902,27 @@ export class LcmCompactionEngine extends CompactionEngine {
           projectedReclaim += Math.max(0, body.prepared.shadowedRouteTokenCount - framed.framedTokenCount - 256);
         }
       }
-      batch = { plan, bodies, identity, arrived, width, error: prepared.error, stopReason: prepared.stopReason };
+      batch = { plan, bodies, identity, arrived, width, error: prepared.error, stopReason: prepared.stopReason, refusalMeasurement: prepared.refusalMeasurement };
       if (prepared.error !== undefined || prepared.stopReason !== "" || job.abort?.signal?.aborted === true) break;
     }
     if (this.backgroundJobs?.get(session.id) !== job || job.abort?.signal?.aborted === true) return false;
     if (batch.error !== undefined || batch.stopReason !== "" || batch.bodies.some((body) => body === undefined)) {
       const salvaged = this._collectSalvage(agent, plan, batch.arrived, new Set(), measurement, batch.identity, job.abort?.signal);
       job.fail();
+      const rejectionDecisionTag = this.decisionFor(session.id) ?? nextDecisionId();
       this.logCompaction(session, "compaction/background", "warn", "atomic batch preparation failed; no surface update", {
-        mode: "background", phase: "batch-prepare-error", decisionId: this.decisionFor(session.id),
+        mode: "background", phase: "batch-prepare-error", decisionId: rejectionDecisionTag,
+        decisionTag: rejectionDecisionTag,
+        jobTag: objectTag(job), sessionTag: sessionTag(session.id),
+        reasonCode: batch.refusalMeasurement !== undefined ? "NO_NET_TOKEN_RECOVERY"
+          : batch.error instanceof SurfaceChangedError || batch.error?.code === "changed" ? "SPAN_UNSTABLE" : "PREPARATION_FAILED",
+        estimateScope: batch.refusalMeasurement === undefined ? "batch-unavailable" : "leaf-route-estimate",
+        failedLeafStart: batch.refusalMeasurement?.start ?? null,
+        failedLeafEnd: batch.refusalMeasurement?.end ?? null,
+        preEstimateTokens: batch.refusalMeasurement?.preEstimateTokens ?? null,
+        postEstimateTokens: batch.refusalMeasurement?.postEstimateTokens ?? null,
+        summaryEstimateTokens: batch.refusalMeasurement?.summaryEstimateTokens ?? null,
+        surfaceUnchanged: true, salvagedBodyCount: salvaged.length, preparedValidation: "not-checked",
         leaves: plan.length, prepared: salvaged.length, error: diagnosticField(describeError(batch.error ?? batch.stopReason))
       });
       if (job.stalled) this._settleBackground(session, "atomic batch preparation exhausted", { phase: "stalled", message: "background job stopped after repeated batch preparation failures" });
@@ -2882,8 +2933,14 @@ export class LcmCompactionEngine extends CompactionEngine {
     } catch (error) {
       const salvaged = this._collectSalvage(agent, plan, batch.arrived, new Set(), measurement, batch.identity, job.abort?.signal);
       job.fail();
+      const rejectionDecisionTag = this.decisionFor(session.id) ?? nextDecisionId();
       this.logCompaction(session, "compaction/background", "warn", "atomic batch refused before ready; no surface update", {
-        mode: "background", phase: "batch-boundary-refused", decisionId: this.decisionFor(session.id),
+        mode: "background", phase: "batch-boundary-refused", decisionId: rejectionDecisionTag,
+        decisionTag: rejectionDecisionTag,
+        jobTag: objectTag(job), sessionTag: sessionTag(session.id),
+        reasonCode: atomicBatchIdentityReason(error) === undefined ? "PREPARATION_FAILED" : "SPAN_UNSTABLE", estimateScope: "batch-unavailable",
+        preEstimateTokens: null, postEstimateTokens: null,
+        surfaceUnchanged: true, salvagedBodyCount: salvaged.length, preparedValidation: "not-checked",
         leaves: plan.length, prepared: salvaged.length, error: diagnosticField(describeError(error))
       });
       if (job.stalled) this._settleBackground(session, "atomic batch validation exhausted", { phase: "stalled", message: "background job stopped after repeated batch validation failures" });
@@ -3203,6 +3260,16 @@ export class LcmCompactionEngine extends CompactionEngine {
       const stale = error?.code === "changed" || error?.cause?.name === "SurfaceChangedError" || error?.name === "SurfaceChangedError" || /surface changed|selected span/iu.test(String(error?.message ?? ""));
       if (stale) {
         trace.settle("compaction/partial", "warn", "background body discarded: its span moved before commit", { mode: "background", phase: "discard", stale: true });
+        const structuredStale = error?.code === "changed" || error?.cause?.name === "SurfaceChangedError" || error?.name === "SurfaceChangedError";
+        if (structuredStale) {
+          const decisionTag = this.decisionFor(session.id) ?? nextDecisionId();
+          this.logCompaction(session, "compaction/background", "warn", "background batch refused at commit boundary; no surface update", {
+            mode: "background", phase: "batch-commit-refused", decisionId: decisionTag, decisionTag,
+            jobTag: objectTag(job), sessionTag: sessionTag(session.id), reasonCode: "SPAN_UNSTABLE",
+            estimateScope: "batch-unavailable", preEstimateTokens: null, postEstimateTokens: null,
+            surfaceUnchanged: true, preparedValidation: "not-checked"
+          });
+        }
         return false;
       }
       if (error?.code === "persistence") {
@@ -4646,29 +4713,33 @@ export class LcmCompactionEngine extends CompactionEngine {
     const routeKey = target === undefined ? undefined : target.provider + "/" + target.model;
     const stamp = this.backgroundStamp();
     if (identity.routeKey !== routeKey || identity.stamp !== stamp) {
-      throw new Error("atomic batch: the summarization route or the configuration changed while its leaves were being prepared");
+      throw new AtomicBatchIdentityError(identity.routeKey !== routeKey ? "summary-route" : "configuration",
+        "atomic batch: the summarization route or the configuration changed while its leaves were being prepared");
     }
     for (let index = 0; index < bodies.length; index += 1) {
       const body = bodies[index];
       const range = plan[index];
       if (body.start !== range.start || body.end !== range.end) {
-        throw new Error("atomic batch: planned leaf seqs do not match the prepared body");
+        throw new AtomicBatchIdentityError("source-range", "atomic batch: planned leaf seqs do not match the prepared body");
       }
       if (body.identity?.routeKey !== routeKey || body.identity?.stamp !== stamp) {
-        throw new Error("atomic batch: leaf " + range.start + "-" + range.end + " was prepared under a different route or configuration");
+        throw new AtomicBatchIdentityError(body.identity?.routeKey !== routeKey ? "summary-route" : "configuration",
+          "atomic batch: leaf " + range.start + "-" + range.end + " was prepared under a different route or configuration");
       }
-      const selection = validateSurfaceRegion(session, range.start, range.end);
+      let selection;
+      try { selection = validateSurfaceRegion(session, range.start, range.end); }
+      catch (cause) { throw new AtomicBatchIdentityError("source-range", "atomic batch: the selected source range is no longer valid", { cause }); }
       const sameSeqs = Array.isArray(body.shadowedSeqs)
         && body.shadowedSeqs.length === selection.shadowedSeqs.length
         && body.shadowedSeqs.every((seq, position) => seq === selection.shadowedSeqs[position]);
       if (!sameSeqs) {
-        throw new Error("atomic batch: the surface range " + range.start + "-" + range.end + " changed while its summary was being written");
+        throw new AtomicBatchIdentityError("source-range", "atomic batch: the surface range " + range.start + "-" + range.end + " changed while its summary was being written");
       }
       // The key covers the seqs AND the current message body of every one of them, so
       // this is the same content check every restore and lease applies.
       const keyNow = preparedLeafKey(prepareCompaction(this.regionDependencies(), session, selection), body.identity.route);
       if (keyNow !== body.preparedLeafKey) {
-        throw new Error("atomic batch: the content of seqs " + range.start + "-" + range.end + " changed while its summary was being written");
+        throw new AtomicBatchIdentityError("source-content", "atomic batch: the content of seqs " + range.start + "-" + range.end + " changed while its summary was being written");
       }
     }
   }

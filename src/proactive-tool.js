@@ -172,11 +172,16 @@ export function renderJob(payload) {
     parts.push("emphasis=" + payload.emphasis.chars + "ch/" + payload.emphasis.sha256);
   }
   if (payload.error !== undefined) parts.push("error=" + payload.error.code + ": " + payload.error.message);
+  if (payload.reason_code !== undefined) {
+    parts.push("refusal=" + payload.reason_code + " decision=" + payload.decision_tag + " job=" + payload.job_tag + " session=" + payload.session_tag +
+      " estimate=" + payload.pre_estimate_tokens + "->" + payload.post_estimate_tokens +
+      " surface_unchanged=" + String(payload.surface_unchanged) + " reusable_prepared=" + String(payload.reusable_prepared));
+  }
   const text = parts.join(" · ") + "\n" + payload.guidance;
   const out = { state: payload.state, text };
   // `emphasis` is the FINGERPRINT (`{ present, chars, sha256 }`), never the prose: the
   // tool echoes back what it accepted, and the model already knows what it asked for.
-  for (const key of ["job_id", "request_id", "candidate_id", "span", "span_tokens", "target_summary_tokens", "summary_tokens", "framed_tokens", "estimated_reclaim", "reclaimed_tokens", "target_met", "emphasis", "error"]) {
+  for (const key of ["job_id", "request_id", "candidate_id", "span", "span_tokens", "target_summary_tokens", "summary_tokens", "framed_tokens", "estimated_reclaim", "reclaimed_tokens", "target_met", "emphasis", "error", "reason_code", "decision_tag", "job_tag", "session_tag", "pre_estimate_tokens", "post_estimate_tokens", "surface_unchanged", "reusable_prepared"]) {
     if (payload[key] !== undefined) out[key] = payload[key];
   }
   return out;

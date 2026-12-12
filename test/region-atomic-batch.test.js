@@ -101,3 +101,20 @@ test("a rejected flush reports persistence failure after a whole in-memory batch
   assert.equal(w.session.snapshotEvents().filter((event) => event.type === "compaction/start").length, 2);
   assert.equal(w.session.snapshotEvents().filter((event) => event.type === "compaction/end").length, 2);
 });
+
+
+test("corrupt journal refuses an atomic batch without consuming prepared bodies", { skip }, async () => {
+ const w=world();
+ const plan=[{start:w.nodes[1],end:w.nodes[2]},{start:w.nodes[3],end:w.nodes[4]}];
+ const batch=await w.makeBatch(plan);
+ w.session.append("compaction/end",{compactionId:"orphan",turn:1});
+ const beforeEvents=w.session.snapshotEvents();
+ const beforeSurface=[...w.session.surface.nodes];
+ const beforeCompiled=batch.bodies.map(body=>JSON.stringify(body.compiled));
+ let flushes=0;
+ await assert.rejects(commitBatchSurface(w.deps,w.session,{session:w.session},batch,{owner:"current-turn",flush:async()=>{flushes+=1;}}),/journal verification failed/u);
+ assert.deepEqual(w.session.snapshotEvents(),beforeEvents);
+ assert.deepEqual(w.session.surface.nodes,beforeSurface);
+ assert.deepEqual(batch.bodies.map(body=>JSON.stringify(body.compiled)),beforeCompiled);
+ assert.equal(flushes,0);
+});

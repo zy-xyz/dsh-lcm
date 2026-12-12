@@ -130,6 +130,11 @@ test("T7-03 a route change after ready refuses commit and writes no transaction"
   assert.equal(ready.state, "ready");
   const moved = w.engine.proactive.commit(w.session, applied.job_id, { routeKey: "other/model", stamp: w.engine.backgroundStamp() });
   assert.equal(moved.state, "stale", "the prepared body belongs to a route that no longer answers");
+  assert.equal(moved.reason_code, "SPAN_UNSTABLE");
+  assert.equal(moved.surface_unchanged, true);
+  const status = await w.engine.lcmCompact({ action: "status", job_id: applied.job_id }, { agent: w.agent });
+  assert.equal(status.reason_code, moved.reason_code);
+  assert.equal(status.decision_tag, moved.decision_tag);
   assert.equal(w.engine.proactive.hasScheduled(w.session.id), false, "and it is not queued for the boundary");
   const committed = await w.engine._commitProactive(w.agent, undefined, "current-turn");
   assert.equal(committed, null);

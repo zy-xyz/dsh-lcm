@@ -26,6 +26,7 @@ import { frameCheckpoint, joinCompiledEntries } from "./compiler.js";
 // import this module, so there is no cycle.
 import { deriveDag } from "./summarize.js";
 import { sessionEvents } from "./events.js";
+import { replayCompactionJournal } from "./journal.js";
 import { preparedLeafKey } from "./prep.js";
 
 /**
@@ -400,6 +401,7 @@ export async function compactSurfaceRegion(dependencies, session, start, end, ag
   if (options.owner === null) signal?.throwIfAborted();
   const selection = validateSurfaceRegion(session, start, end);
   const events = sessionEvents(session);
+  assertJournalReplayable(events, "compaction");
   const entryState = inspectCompactionEntryState(events);
   assertCompactionInactive(entryState.unmatchedCompactionStart, entryState.latestEndSeedSeq, "compaction");
   let owner;
@@ -488,6 +490,7 @@ export async function commitBatchSurface(dependencies, session, agent, batch, op
   options.signal?.throwIfAborted();
   assertNoActiveCompaction(session, "batch compaction");
   const eventsAtEntry = sessionEvents(session);
+  assertJournalReplayable(eventsAtEntry, "batch compaction");
   const entryState = inspectCompactionEntryState(eventsAtEntry);
   assertCompactionInactive(entryState.unmatchedCompactionStart, entryState.latestEndSeedSeq, "batch compaction");
   if (entryState.openTurn === null) throw new Error("compactRegion: no open turn — automatic compaction events must be enclosed in a turn");
@@ -580,6 +583,11 @@ function throwManualFailure(failure) {
  * @param latestEndSeedSeq - newest constructor-seed boundary, if any.
  * @param stage - operation label included in the busy diagnostic.
  */
+function assertJournalReplayable(events, stage) {
+  const replay = replayCompactionJournal(events);
+  if (replay.ok !== true) throw new ManualCompactionError("busy", stage + ": compaction journal verification failed (" + (replay.reason ?? "invalid") + "); refusing to append");
+}
+
 function assertCompactionInactive(unmatchedCompactionStart, latestEndSeedSeq, stage) {
   if (unmatchedCompactionStart === undefined || latestEndSeedSeq !== undefined && latestEndSeedSeq > unmatchedCompactionStart.seq) return;
   throw new ManualCompactionError("busy", `${stage}: compaction already in progress; the session compaction lock is already active`);
