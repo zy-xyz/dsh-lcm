@@ -46,13 +46,11 @@ function overlayPath() {
 export const HOT_KEYS = Object.freeze([
   // ── 压缩：纯决策，改完即生效 ────────────────────────────────────────
   {
-    key: "thresholdRatio",
+    key: "contextThresholdRatios",
     surface: "compaction",
-    type: "number",
-    min: 0,
-    exclusiveMax: 1,
-    label: "压缩触发比例",
-    desc: "上下文用到窗口的多少比例时开始压缩。默认 0.75，也就是 100 万窗口在 75 万 token 时触发。调低会压缩得更早、更频繁，但留出更多请求余量；调高会用到更满，压缩次数更少。"
+    type: "json",
+    label: "按上下文容量分档的压缩触发比例",
+    desc: "完整 JSON 对象，必须含 below128k、from128kTo256k、from256kTo512k、from512k 四项，比例均须在 (0,1]。K=1000；默认值依次为 0.8、0.8、0.8、0.75。区间为 [0,128000)、[128000,256000)、[256000,512000)、[512000,∞)；超过 1,000,000 token 仍沿用末档。modelPolicies 的精确 provider/model thresholdRatio 优先。"
   },
   {
     key: "retainRatio",

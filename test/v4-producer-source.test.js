@@ -76,7 +76,7 @@ function world({ turns = 12, contextWindow = 200000, config = {} } = {}) {
   ctx.provide("sessions");
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
-  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false, thresholdFullSweep: false, ...config });
+  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }, idleCompact: false, thresholdFullSweep: false, ...config });
   const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   return { engine, session, agent, ctx };
 }
@@ -147,7 +147,7 @@ test("T47-02 the real pressure notice survives a v4 write/read/reopen", { skip }
   ctx.provide("sessions");
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
-  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: ratio, idleCompact: false, thresholdFullSweep: false, pressureNotice: true });
+  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: ratio, from128kTo256k: ratio, from256kTo512k: ratio, from512k: ratio }, idleCompact: false, thresholdFullSweep: false, pressureNotice: true });
   const ww = { engine, session: w.session, agent: { ...w.agent, ctx }, ctx };
   const decision = await drivePreStep(ww);
   const notice = (decision.messages ?? []).find((message) => message.source?.form === "pressure-notice");
@@ -202,7 +202,7 @@ test("T47-05 a reopened v4 session compacts for real and still recalls the origi
   new TokenMeter(ctx, {});
   // The EXACT engine config the user's session runs, minus the notice: this is the
   // path that reported UNKNOWN.
-  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 1, leafSpanTokens: 2000, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false });
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 1, leafSpanTokens: 2000, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }, idleCompact: false });
   const agent = { ctx: ctx, session: reopenedSession, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   const result = await engine.compactNow(agent, new AbortController().signal, "cmd-reopen");
   assert.notEqual(result, null, "the reopened session completed a real compaction transaction");

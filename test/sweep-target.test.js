@@ -31,7 +31,7 @@ function world({ nodeCount = 400, each = 1000, reclaim = 22000, config = {} } = 
   };
   const engine = Object.create(LcmCompactionEngine.prototype);
   engine.config = resolveConfig({
-    thresholdRatio: 0.5,
+    contextThresholdRatios: { below128k: 0.5, from128kTo256k: 0.5, from256kTo512k: 0.5, from512k: 0.5 },
     headroomTokens: 1000,
     retainTokens: 10000,
     summaryFloorTokens: 512,
@@ -122,7 +122,7 @@ test("the target is a SHARE of the threshold, so it scales with the window", asy
   // Same shape, half the window: threshold halves, so the target halves and the
   // number of leaves needed stays about the same. A fixed number would not.
   const small = world({ nodeCount: 200, each: 1000 });
-  small.engine.config = resolveConfig({ ...small.engine.config, thresholdRatio: 0.5 });
+  small.engine.config = resolveConfig({ ...small.engine.config, contextThresholdRatios: { below128k: 0.5, from128kTo256k: 0.5, from256kTo512k: 0.5, from512k: 0.5 }});
   await small.engine.compactPressure(small.agent, small.session.requestHeader(), undefined, false);
   assert.equal(small.calls.length, 4, "small target still publishes its complete planned batch");
   assert.equal(small.atomicBatches, 1);
@@ -151,7 +151,7 @@ test("fullSweepTargetShare is sized from the budget, not copied from lcm-x", () 
   // usable, so target_reached is reachable and the stop reason is meaningful.
   const config = resolveConfig({});
   assert.equal(config.fullSweepTargetShare, 0.08);
-  const threshold = Math.floor(Math.min(1000000 * config.thresholdRatio, 1000000 - config.maxTokens - config.headroomTokens));
+  const threshold = Math.floor(Math.min(1000000 * config.contextThresholdRatios.from512k, 1000000 - config.maxTokens - config.headroomTokens));
   const target = Math.floor(threshold * config.fullSweepTargetShare);
   const leaves = Math.floor((config.fullSweepMaxSeconds - config.fullSweepReserveSeconds) / 32.3);
   assert.ok(target <= leaves * 21479, `the target ${target} must fit in the ${leaves} leaves the budget admits`);

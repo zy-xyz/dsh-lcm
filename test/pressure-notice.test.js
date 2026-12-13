@@ -74,7 +74,7 @@ function world({ turns = 12, contextWindow = 200000, config = {} } = {}) {
   new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, {
     auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400,
-    summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001,
+    summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 },
     idleCompact: false, thresholdFullSweep: false,
     ...config
   });
@@ -313,7 +313,7 @@ test("T38-01: after real admission the surface gains exactly ONE labelled node",
   ctx.provide("sessions");
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
-  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: ratio, idleCompact: false, thresholdFullSweep: false, pressureNotice: true });
+  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: ratio, from128kTo256k: ratio, from256kTo512k: ratio, from512k: ratio }, idleCompact: false, thresholdFullSweep: false, pressureNotice: true });
   const agent = { ctx: ctx, session: w.session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   const ww = { engine, session: w.session, agent, ctx };
   const before = w.session.surface.nodes.length;
@@ -356,7 +356,7 @@ test("the default (unset) is ON: an advisory rides an in-band decision", { skip 
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
   // No pressureNotice key: the approved default (true) must apply.
-  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: ratio, idleCompact: false, thresholdFullSweep: false });
+  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: ratio, from128kTo256k: ratio, from256kTo512k: ratio, from512k: ratio }, idleCompact: false, thresholdFullSweep: false });
   const agent = { ctx: ctx, session: w.session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   const ww = { engine, session: w.session, agent, ctx };
   const decision = await drivePreStep(ww);
@@ -375,7 +375,7 @@ test("the notice fires once per approach, not once per step", { skip }, async ()
   ctx.provide("sessions");
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
-  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: ratio, idleCompact: false, thresholdFullSweep: false, pressureNotice: true });
+  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: ratio, from128kTo256k: ratio, from256kTo512k: ratio, from512k: ratio }, idleCompact: false, thresholdFullSweep: false, pressureNotice: true });
   const agent = { ctx: ctx, session: w.session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   const ww = { engine, session: w.session, agent, ctx };
   const first = await drivePreStep(ww);

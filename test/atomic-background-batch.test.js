@@ -117,7 +117,7 @@ function world({ turns = 12, leafConcurrency = 4, gated = false, failIndexes = n
   new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, {
     auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400,
-    summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.5,
+    summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.5, from128kTo256k: 0.5, from256kTo512k: 0.5, from512k: 0.5 },
     idleCompact: false, thresholdFullSweep: true, fullSweepTargetShare: 1,
     fullSweepMaxPasses: 12, fullSweepMaxSeconds: 600,
     leafConcurrency,

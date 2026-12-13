@@ -70,7 +70,7 @@ function world({ turns = 8, config = {}, failing = false } = {}) {
     }
   });
   new TokenMeter(ctx, {});
-  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false, thresholdFullSweep: true, ...config });
+  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }, idleCompact: false, thresholdFullSweep: true, ...config });
   const agent = { session, ctx, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   const drive = async () => {
     const messages = [{ source: { kind: "user" }, content: [{ type: "text", text: "step" }] }];

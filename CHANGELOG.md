@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.43.2 — 2026-12-13 — context thresholds, Redis vector backend, and DSH RC1 compatibility
+
+Adds capacity-tiered compaction thresholds, an opt-in Redis vector-store/read-cache prototype with SQLite and cache-off defaults, and compatibility support scoped to DSH 0.3.0-rc.1. Migration remains explicit; no data or configuration is migrated automatically. RC1 support is not a claim of compatibility with stable DSH 0.3.0.
+
+### Added
+
+- Four context-capacity threshold tiers: 0.8 below 512K and 0.75 from 512K upward.
+- Optional Redis vector storage and bounded read cache; both remain disabled by default.
+- DSH 0.3.0-rc.1 tool/session compatibility adapters.
+
+### Verified
+
+- Combined suite: 937 passed, 2 skipped (939 total).
+- DSH 0.3.0-rc.1 runtime fixtures: 2 passed.
+
 ## 0.43.0 — 2026-12-11 — atomic batch commits for automatic threshold compaction
 
 The automatic threshold sweep now prepares a whole round of same-depth leaf summaries while the session is idle through a bounded concurrent window (`leafConcurrency`, default 4) and commits the fully prepared, fully validated round in ONE atomic batch append at a safe boundary (the current turn's pre-step), instead of committing leaf by leaf. Preparation never touches the surface; a failed leaf commits nothing for the round and generated bodies are salvaged. The commit is followed by exactly one durability flush; a failed flush leaves the batch in memory only and arms the fail-closed latch until a probe flush succeeds. On-disk recovery after a crash remains the JSONL writer's best-effort torn-tail truncation — not absolute atomic rollback. Manual /compact, overflow recovery, the nightly pass and the idle force pass stay serial. The LCM panel's run-values card shows the configured parallel-leaf width.

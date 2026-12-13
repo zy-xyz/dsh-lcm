@@ -17,6 +17,7 @@ import { symbols } from "@deepseek-ai/cordis";
 import z from "@deepseek-ai/schemastery";
 import { CompactionEngine, ManualCompactionError } from "@deepseek-ai/dsh-compaction";
 import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, LlmError, createUserMessage } from "@deepseek-ai/dsh-llm";
+import { registerToolCompat } from "./tool-compat.js";
 import { assertNever } from "@deepseek-ai/dsh-util-values";
 import { COMPILER_REV, estimateEntryTokens, isCheckpointSource, renderEventBody } from "./compiler.js";
 import { resolveEventAt, sessionEvents } from "./events.js";
@@ -646,7 +647,12 @@ export class LcmCompactionEngine extends CompactionEngine {
     "sessions"
   ];
   static Config = z.object({
-    thresholdRatio: thresholdRatioSchema,
+    contextThresholdRatios: z.object({
+      below128k: thresholdRatioSchema,
+      from128kTo256k: thresholdRatioSchema,
+      from256kTo512k: thresholdRatioSchema,
+      from512k: thresholdRatioSchema
+    }),
     headroomTokens: headroomTokensSchema,
     retainRatio: retainRatioSchema,
     retainTokens: retainTokensSchema,
@@ -718,6 +724,13 @@ export class LcmCompactionEngine extends CompactionEngine {
     debugLogPath: z.string(),
     // ── optional vector recall layer (inert unless vectorEnabled) ──
     vectorEnabled: z.boolean(),
+    vectorStoreBackend: z.union([z.const("sqlite"), z.const("redis")]),
+    vectorReadCache: z.union([z.const("off"), z.const("redis")]),
+    vectorRedisUrlEnv: z.string(),
+    vectorRedisMaxEntries: maxTokensSchema,
+    vectorRedisMaxBytes: maxTokensSchema,
+    vectorRedisTtlMs: maxTokensSchema,
+    vectorRedisTimeoutMs: maxTokensSchema,
     vectorBaseUrl: z.string(),
     vectorModel: z.string(),
     vectorDim: maxTokensSchema,
@@ -1908,8 +1921,13 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @returns a short stable string.
    */
   backgroundStamp() {
-    const keys = ["leafSpanTokens", "retainTokens", "retainRatio", "summaryFloorTokens", "condensationFanin", "thresholdRatio", "fullSweepTargetShare", "maxTokens", "headroomTokens", "summarizationProvider", "summarizationModel"];
-    return keys.map((key) => `${key}=${this.config[key] ?? ""}`).join(";");
+    const keys = ["leafSpanTokens", "retainTokens", "retainRatio", "summaryFloorTokens", "condensationFanin", "fullSweepTargetShare", "maxTokens", "headroomTokens", "summarizationProvider", "summarizationModel"];
+    const values = keys.map((key) => key + "=" + String(this.config[key] ?? ""));
+    // The ratios are a validated, canonical four-key object; stringify it as one
+    // stable value instead of coercing it to "[object Object]". A changed tier
+    // changes job identity so paid bodies from the prior pressure policy are retired.
+    values.push("contextThresholdRatios=" + JSON.stringify(this.config.contextThresholdRatios));
+    return values.join(";");
   }
 
   /**
@@ -2319,7 +2337,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     const ctx = this.ctx;
     if (typeof ctx?.inject !== "function") return;
     ctx.inject(["tools"], (inner) => {
-      const dispose = inner.tools.register(defineCompactTool(this));
+      const dispose = registerToolCompat(inner, defineCompactTool(this));
       return () => {
         if (typeof dispose === "function") dispose();
       };

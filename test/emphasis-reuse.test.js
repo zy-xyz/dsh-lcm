@@ -79,7 +79,7 @@ function world({ turns = 8 } = {}) {
     leafSpanTokens: 400,
     summaryFloorTokens: 64,
     checkpointCap: 512,
-    thresholdRatio: 0.001,
+    contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 },
     idleCompact: false,
     leafConcurrency: 2,
     backgroundLeafPrep: true

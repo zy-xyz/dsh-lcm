@@ -34,7 +34,7 @@ function sweepWorld({ nodeCount, each, window, reclaim = 22000, config = {} }) {
   };
   const engine = Object.create(LcmCompactionEngine.prototype);
   engine.config = resolveConfig({
-    thresholdRatio: 0.75,
+    contextThresholdRatios: { below128k: 0.75, from128kTo256k: 0.75, from256kTo512k: 0.75, from512k: 0.75 },
     retainRatio: 0.05,
     headroomTokens: 65536,
     thresholdFullSweep: true,
@@ -115,7 +115,7 @@ function sweepWorld({ nodeCount, each, window, reclaim = 22000, config = {} }) {
 function expectedLeaves(config, window, reclaim) {
   const spec = resolveCompactSpec({
     target: { provider: "p", model: "m" },
-    thresholdRatio: config.thresholdRatio,
+    contextThresholdRatios: { below128k: config.contextThresholdRatios.from512k, from128kTo256k: config.contextThresholdRatios.from512k, from256kTo512k: config.contextThresholdRatios.from512k, from512k: config.contextThresholdRatios.from512k },
     retainRatio: config.retainRatio,
     headroomTokens: config.headroomTokens
   }, window, 8000);

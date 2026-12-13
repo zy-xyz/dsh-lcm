@@ -31,6 +31,7 @@ import { embedBackfill } from "./command.js";
 import { insightRoutes, readLog, sessionFiles, warmReports } from "./insight.js";
 import { deriveEventMessage } from "./events.js";
 import { readRollups } from "./rollup.js";
+import { registerToolCompat } from "./tool-compat.js";
 
 const name = "tool-lcm-expand";
 // `webServer` carries the insight endpoints. Declaring it here rather than adding a
@@ -134,6 +135,14 @@ const Config = z.object({
   // `vectorEnabled` is true and `rank` names a vector mode (same as
   // resolveConfig, which spreads these through resolveVectorConfig).
   vectorEnabled: z.boolean(),
+  vectorStoreBackend: z.union([z.const("sqlite"), z.const("redis")]),
+  vectorReadCache: z.union([z.const("off"), z.const("redis")]),
+  vectorRedisUrlEnv: z.string().min(1),
+  vectorRedisMaxEntries: z.number().step(1).min(1),
+  vectorRedisMaxBytes: z.number().step(1).min(1),
+  vectorRedisTtlMs: z.number().step(1).min(1),
+  vectorRedisTimeoutMs: z.number().step(1).min(1),
+
   vectorBaseUrl: z.string().min(1),
   vectorModel: z.string().min(1),
   vectorDim: z.number().step(1).min(1),
@@ -690,11 +699,11 @@ function apply(ctx, config) {
   });
   ctx.effect(() => {
     const disposers = [
-      ctx.tools.register(defineRecallTool(resolved, "lcm_expand")),
-      ctx.tools.register(defineSearchTool(resolved, "lcm_search")),
+      registerToolCompat(ctx, defineRecallTool(resolved, "lcm_expand")),
+      registerToolCompat(ctx, defineSearchTool(resolved, "lcm_search")),
       // The read side of the rollup store: the pass wrote chronologies nothing could
       // reach, which made every idle's model calls unread output.
-      ctx.tools.register(defineTimelineTool(resolved, "lcm_timeline")),
+      registerToolCompat(ctx, defineTimelineTool(resolved, "lcm_timeline")),
       // ── incremental embedding maintenance ────────────────────────────────
       // lcm-x triggers a bounded pass on session BIND and after a LEAF IS
       // PUBLISHED (`engine.py:3149`, `engine.py:3165`), not on an idle agent, and it
@@ -726,8 +735,8 @@ function apply(ctx, config) {
     // The original backend's names stay available so anything already written
     // against `recall` / `search` keeps working after switching backends.
     if (resolved.legacyNames) {
-      disposers.push(ctx.tools.register(defineRecallTool(resolved, "recall")));
-      disposers.push(ctx.tools.register(defineSearchTool(resolved, "search")));
+      disposers.push(registerToolCompat(ctx, defineRecallTool(resolved, "recall")));
+      disposers.push(registerToolCompat(ctx, defineSearchTool(resolved, "search")));
     }
     return () => {
       // A scheduled pass is a timer, not a registration, so unloading the row has to

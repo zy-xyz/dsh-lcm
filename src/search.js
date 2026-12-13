@@ -19,7 +19,7 @@
  *
  * @module dsh-lcm/search
  */
-import { isSurfaceEligibleType } from "@deepseek-ai/dsh-session/surface";
+import { isSurfaceEligibleType } from "./session-compat.js";
 import { estimateEntryTokens, renderEventBody, sanitize, truncateTokens } from "./compiler.js";
 import { resolveEventAt, sessionEvents } from "./events.js";
 import { RRF_K, VECTOR_TEXT_LIMIT, hybridRank, rankByVector, resolveVectorConfig } from "./vectors.js";

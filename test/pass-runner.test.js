@@ -130,7 +130,7 @@ const BASE = {
   // The span floor is what makes a plan non-empty for small fixture leaves; at the
   // packaged 2 000 an "428-token span" is refused by design.
   summaryFloorTokens: 100,
-  thresholdRatio: 0.002,
+  contextThresholdRatios: { below128k: 0.002, from128kTo256k: 0.002, from256kTo512k: 0.002, from512k: 0.002 },
   // A clock that is already spent: the usable deadline is t0 + 1 s - 5 s, so the
   // sweep admits exactly one pass and must say why it stopped.
   fullSweepMaxSeconds: 1,

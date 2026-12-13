@@ -59,7 +59,7 @@ function world({ turns = 12, id } = {}) {
   new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, {
     auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400,
-    summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001,
+    summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 },
     idleCompact: false, thresholdFullSweep: true, fullSweepTargetShare: 1,
     fullSweepMaxPasses: 12, fullSweepMaxSeconds: 1
   });

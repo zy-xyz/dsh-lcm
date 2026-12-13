@@ -138,7 +138,7 @@ test("T60-7 the step failure reaches BOTH sinks redacted and bounded", { skip },
   const warns = [];
   const engine = new LcmCompactionEngine(ctx, {
     auto: true, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64,
-    checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false,
+    checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }, idleCompact: false,
     debug: true, debugLogPath
   });
   ctx.logger = { info() {}, warn: (line) => warns.push(String(line)) };

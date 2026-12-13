@@ -55,7 +55,7 @@ function engineOver(session, config = {}) {
   ctx.provide("sessions");
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
-  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false, headroomTokens: 1000, ...config });
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }, idleCompact: false, headroomTokens: 1000, ...config });
   const agent = { session, ctx, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   return { engine, agent, ctx };
 }
@@ -108,7 +108,7 @@ test("T57-I2 the notice band is per-engine memory: a restart may speak once more
     return await agent.ctx.waterfall("agent/pre-step", { agent, messages, signal: new AbortController().signal }, () => Promise.resolve({ kind: "enter", messages }));
   };
   // Engine A: the band is crossed once, so exactly one notice.
-  const a = engineOver(session, { pressureNotice: true, thresholdRatio: ratio, auto: true });
+  const a = engineOver(session, { pressureNotice: true, contextThresholdRatios: { below128k: ratio, from128kTo256k: ratio, from256kTo512k: ratio, from512k: ratio }, auto: true });
   const first = await drive(a.engine, a.agent);
   const notices1 = (first.messages ?? []).filter((m) => m.source?.form === "pressure-notice").length;
   assert.equal(notices1, 1, "the first engine speaks once");
@@ -117,7 +117,7 @@ test("T57-I2 the notice band is per-engine memory: a restart may speak once more
   // Engine B: a NEW instance over the same session - the shape a reload produces. Its
   // frequency state is per-instance memory by construction, so it may speak once; what it
   // must never do is speak twice.
-  const b = engineOver(session, { pressureNotice: true, thresholdRatio: ratio, auto: true });
+  const b = engineOver(session, { pressureNotice: true, contextThresholdRatios: { below128k: ratio, from128kTo256k: ratio, from256kTo512k: ratio, from512k: ratio }, auto: true });
   const reopened = await drive(b.engine, b.agent);
   const n2 = (reopened.messages ?? []).filter((m) => m.source?.form === "pressure-notice").length;
   assert.ok(n2 <= 1, "a restarted engine adds at most one notice for the same approach: " + n2);

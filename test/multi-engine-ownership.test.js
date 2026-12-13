@@ -72,7 +72,7 @@ function build({ turns = 12, config = {} } = {}) {
   root.provide("sessions");
   root.set("sessions", { flush: async () => {} });
   new TokenMeter(root, {});
-  const base = { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false, thresholdFullSweep: false, ...config };
+  const base = { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }, idleCompact: false, thresholdFullSweep: false, ...config };
   const scopeA = root.isolate("compaction");
   const scopeB = root.isolate("compaction");
   const engineA = new LcmCompactionEngine(scopeA, base);
@@ -134,7 +134,7 @@ test("T52-04 the threshold notice is appended ONCE, not once per engine", { skip
   const probe = build({ turns: 12 });
   const tokens = probe.engineA.ctx.tokenMeter.measure(probe.session).totalTokens;
   const ratio = tokens / (0.95 * 200000);
-  const w = build({ turns: 12, config: { pressureNotice: true, thresholdRatio: ratio, auto: true } });
+  const w = build({ turns: 12, config: { pressureNotice: true, contextThresholdRatios: { below128k: ratio, from128kTo256k: ratio, from256kTo512k: ratio, from512k: ratio }, auto: true } });
   const decision = await drivePreStep(w.root, w.agentA);
   const notices = noticesOf(decision);
   assert.equal(notices.length, 1, "exactly one notice for the step, got " + notices.length);
@@ -202,9 +202,9 @@ test("T52-09 an engine mounted at the ROOT cannot claim a preset-scoped agent", 
   root.provide("sessions");
   root.set("sessions", { flush: async () => {} });
   new H.TokenMeter(root, {});
-  const rootEngine = new LcmCompactionEngine(root, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false });
+  const rootEngine = new LcmCompactionEngine(root, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }, idleCompact: false });
   const scoped = root.isolate("compaction");
-  const scopedEngine = new LcmCompactionEngine(scoped, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false });
+  const scopedEngine = new LcmCompactionEngine(scoped, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }, idleCompact: false });
   const session = { id: "s-root", requestHeader: () => undefined };
   const agent = { session, ctx: scoped, options: {}, inbox: { hasPending: false } };
   assert.equal(scopedEngine.ownsAgent(agent), true, "the scoped provider owns its agent");

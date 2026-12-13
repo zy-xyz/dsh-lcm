@@ -32,7 +32,7 @@ function world({ nodes = 40, each = 1000, wallMs = 20000, kept = 100, config = {
   };
   const engine = Object.create(LcmCompactionEngine.prototype);
   engine.config = resolveConfig({
-    thresholdRatio: 0.25,
+    contextThresholdRatios: { below128k: 0.25, from128kTo256k: 0.25, from256kTo512k: 0.25, from512k: 0.25 },
     headroomTokens: 1000,
     retainTokens: 2000,
     summaryFloorTokens: 100,
@@ -127,6 +127,25 @@ test("a slow route and a fast route prepare the same batch shape", async () => {
   const slowPlan = slow.engine.backgroundJobs.get(slow.session.id).atomicBatch.plan.map((r) => r.start + "-" + r.end);
   assert.deepEqual(slowPlan, fastPlan, "the same fixed floor plans the same round");
   assert.equal(fast.engine.backgroundJobs.get(fast.session.id).floorTokens, slow.engine.backgroundJobs.get(slow.session.id).floorTokens, "and the floor itself is identical");
+});
+
+test("every capacity ratio change invalidates a ready background batch", async () => {
+  const keys = ["below128k", "from128kTo256k", "from256kTo512k", "from512k"];
+  for (const key of keys) {
+    const w = world();
+    assert.equal(await w.prepare(), true, "a fully prepared batch exists before changing " + key);
+    const oldJob = w.engine.backgroundJobs.get(w.session.id);
+    assert.ok(oldJob?.atomicBatch, "the old job owns a paid ready batch");
+    const oldStamp = w.engine.backgroundStamp();
+    const ratios = { ...w.engine.config.contextThresholdRatios, [key]: w.engine.config.contextThresholdRatios[key] + 0.01 };
+    w.engine.config = { ...w.engine.config, contextThresholdRatios: ratios };
+    assert.notEqual(w.engine.backgroundStamp(), oldStamp, "the changed bucket must participate in the stamp: " + key);
+
+    await w.engine._backgroundCompactPass(w.agent, w.session);
+    assert.notEqual(w.engine.backgroundJobs.get(w.session.id), oldJob, "the batch priced with old " + key + " is retired");
+    assert.ok(w.entries().some((entry) => entry.details?.phase === "invalidated"), "invalidation is recorded for " + key);
+    assert.equal(w.calls.committed, 0, "the stale paid body is never committed");
+  }
 });
 
 test("generation writes nothing: no start event, no surface change", async () => {

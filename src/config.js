@@ -12,7 +12,7 @@
  *
  *   messageBudget  = contextWindow − reservedCompletionTokens
  *   pressureBudget = messageBudget − headroomTokens
- *   thresholdTokens = floor(min(contextWindow × thresholdRatio, pressureBudget))
+ *   thresholdTokens = floor(min(contextWindow × resolvedThresholdRatio, pressureBudget))
  *   retainTokens   = retainTokens ?? floor(messageBudget × retainRatio)
  *
  * The LCM delta appears only in the summary TARGET, which basic derives from
@@ -41,15 +41,12 @@ import {
 // ── defaults (basic-compatible values are marked) ──────────────────────────
 
 /**
- * Request-pressure fraction: start compacting at 75% of the window.
- *
- * lcm-x's `context_threshold` default (`config.py:1092`). It was basic's 0.8, and
- * the difference is not cosmetic: on a 1M window the threshold moves from 800 000
- * to 750 000, which is 50 000 tokens of request headroom bought back at the cost
- * of compacting slightly earlier. Measured on the macOS build session, the 80%
- * setting left it hovering at 97% of threshold with 20 sweeps in two days.
+ * Capacity-dependent request-pressure fractions. K uses decimal 1000-token units;
+ * values at and above 512000 tokens use the final bucket, including windows over 1M.
  */
-const DEFAULT_THRESHOLD_RATIO = 0.75;
+const DEFAULT_CONTEXT_THRESHOLD_RATIOS = Object.freeze({ below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 });
+const CONTEXT_THRESHOLD_RATIO_KEYS = new Set(Object.keys(DEFAULT_CONTEXT_THRESHOLD_RATIOS));
+const CONTEXT_THRESHOLD_BOUNDARIES = Object.freeze([128000, 256000, 512000]);
 /** Capacity reserved for the next completion, matching basic's 65536. */
 const DEFAULT_HEADROOM_TOKENS = 65536;
 /**
@@ -413,7 +410,6 @@ const DEFAULT_ASSERTION_DIR = ".lcm-assertions";
 
 /** Fields shared by top-level defaults and exact-target overrides (== basic). */
 const POLICY_KEYS = [
-  "thresholdRatio",
   "headroomTokens",
   "retainRatio",
   "retainTokens",
@@ -469,14 +465,22 @@ const LCM_KEYS = [
   "assertionDir",
   "debug",
   "debugLogPath",
+  "contextThresholdRatios",
   "vectorEnabled",
+  "vectorStoreBackend",
+  "vectorReadCache",
   "vectorBaseUrl",
   "vectorModel",
   "vectorDim",
   "vectorTopK",
   "vectorTimeoutMs",
   "vectorCacheDir",
-  "vectorApiKeyEnv"
+  "vectorApiKeyEnv",
+  "vectorRedisUrlEnv",
+  "vectorRedisMaxEntries",
+  "vectorRedisMaxBytes",
+  "vectorRedisTtlMs",
+  "vectorRedisTimeoutMs"
 ];
 
 /**
@@ -491,7 +495,7 @@ const LCM_KEYS = [
 export const CONFIG_KEYS = new Set([...POLICY_KEYS, ...LCM_KEYS, "modelPolicies", "auto"]);
 
 /** Complete exact-target override key set. */
-const MODEL_POLICY_KEYS = new Set(["provider", "model", ...POLICY_KEYS]);
+const MODEL_POLICY_KEYS = new Set(["provider", "model", "thresholdRatio", ...POLICY_KEYS]);
 
 /** Target-specific pressure failure the caller may suppress as a warning. */
 export class TargetPressureConfigError extends Error {
@@ -515,6 +519,7 @@ export class TargetPressureConfigError extends Error {
 export function resolveConfig(config = {}) {
   validateKeys(config, CONFIG_KEYS, "LcmCompactionConfig");
   validatePolicy(config, "LcmCompactionConfig");
+  const contextThresholdRatios = resolveContextThresholdRatios(config.contextThresholdRatios);
   if (config.pressureNotice !== undefined && typeof config.pressureNotice !== "boolean") {
     throw new Error("LcmCompactionConfig: pressureNotice must be a boolean");
   }
@@ -531,9 +536,8 @@ export function resolveConfig(config = {}) {
   const headroomTokens = config.headroomTokens ?? DEFAULT_HEADROOM_TOKENS;
   const maxTokens = config.maxTokens ?? headroomTokens;
   assertPositiveInteger("LcmCompactionConfig.maxTokens (explicit or from headroomTokens)", maxTokens);
-  const thresholdRatio = config.thresholdRatio ?? DEFAULT_THRESHOLD_RATIO;
   const retention = resolveRetention(config, { retainRatio: DEFAULT_RETAIN_RATIO });
-  validateRatioRetention(thresholdRatio, retention, "LcmCompactionConfig");
+  validateRatioRetention(Math.min(...Object.values(contextThresholdRatios)), retention, "LcmCompactionConfig");
 
   // basic's exact inheritance rule: a row inherits its own headroomTokens as
   // maxTokens only when the top-level maxTokens was left undefined.
@@ -547,7 +551,7 @@ export function resolveConfig(config = {}) {
       policy.maxTokens ?? maxTokens
     );
     validateRatioRetention(
-      policy.thresholdRatio ?? thresholdRatio,
+      policy.thresholdRatio ?? Math.min(...Object.values(contextThresholdRatios)),
       resolveRetention(policy, retention),
       `LcmCompactionConfig: modelPolicies[${index}]`
     );
@@ -561,7 +565,7 @@ export function resolveConfig(config = {}) {
       : "/tmp/dsh-compaction-debug.log");
 
   return deepFreeze({
-    thresholdRatio,
+    contextThresholdRatios,
     headroomTokens,
     ...retention,
     summarizationProvider: config.summarizationProvider ?? "",
@@ -611,14 +615,54 @@ export function resolveConfig(config = {}) {
     debugLogPath,
     // ── optional vector recall (inert unless vectorEnabled) ──
     vectorEnabled: config.vectorEnabled ?? DEFAULT_VECTOR_ENABLED,
+    vectorStoreBackend: config.vectorStoreBackend ?? "sqlite",
+    vectorReadCache: config.vectorReadCache ?? "off",
     vectorBaseUrl: config.vectorBaseUrl ?? DEFAULT_VECTOR_BASE_URL,
     vectorModel: config.vectorModel ?? DEFAULT_VECTOR_MODEL,
     vectorDim: config.vectorDim ?? DEFAULT_VECTOR_DIM,
     vectorTopK: config.vectorTopK ?? DEFAULT_VECTOR_TOPK,
     vectorTimeoutMs: config.vectorTimeoutMs ?? DEFAULT_VECTOR_TIMEOUT_MS,
     vectorCacheDir: config.vectorCacheDir ?? DEFAULT_VECTOR_CACHE_DIR,
-    vectorApiKeyEnv: config.vectorApiKeyEnv ?? ""
+    vectorApiKeyEnv: config.vectorApiKeyEnv ?? "",
+    vectorRedisUrlEnv: config.vectorRedisUrlEnv ?? "DSH_LCM_REDIS_URL",
+    vectorRedisMaxEntries: config.vectorRedisMaxEntries ?? 1000,
+    vectorRedisMaxBytes: config.vectorRedisMaxBytes ?? 64 * 1024 * 1024,
+    vectorRedisTtlMs: config.vectorRedisTtlMs ?? 30000,
+    vectorRedisTimeoutMs: config.vectorRedisTimeoutMs ?? 25,
   });
+}
+
+/** Resolve a complete explicit or default context-capacity threshold table. */
+function resolveContextThresholdRatios(configured) {
+  if (configured === undefined) return { ...DEFAULT_CONTEXT_THRESHOLD_RATIOS };
+  if (!isUnknownRecord(configured)) throw new Error("LcmCompactionConfig.contextThresholdRatios must be an object");
+  for (const key of Object.keys(configured)) {
+    if (!CONTEXT_THRESHOLD_RATIO_KEYS.has(key)) throw new Error("LcmCompactionConfig.contextThresholdRatios: unknown key " + JSON.stringify(key));
+  }
+  for (const key of CONTEXT_THRESHOLD_RATIO_KEYS) {
+    if (!Object.hasOwn(configured, key)) throw new Error("LcmCompactionConfig.contextThresholdRatios." + key + " is required");
+    assertRatio("LcmCompactionConfig.contextThresholdRatios." + key, configured[key]);
+  }
+  return {
+    below128k: configured.below128k,
+    from128kTo256k: configured.from128kTo256k,
+    from256kTo512k: configured.from256kTo512k,
+    from512k: configured.from512k
+  };
+}
+
+/**
+ * Select an exhaustive mutually-exclusive tier from adapter-owned capacity.
+ * Values above 1,000,000 tokens remain in the final bucket until that contract changes.
+ */
+export function resolveContextThresholdRatio(contextWindow, ratios = DEFAULT_CONTEXT_THRESHOLD_RATIOS) {
+  if (!Number.isInteger(contextWindow) || contextWindow <= 0) {
+    throw new Error("contextWindow (" + String(contextWindow) + ") must be a positive integer");
+  }
+  if (contextWindow < CONTEXT_THRESHOLD_BOUNDARIES[0]) return ratios.below128k;
+  if (contextWindow < CONTEXT_THRESHOLD_BOUNDARIES[1]) return ratios.from128kTo256k;
+  if (contextWindow < CONTEXT_THRESHOLD_BOUNDARIES[2]) return ratios.from256kTo512k;
+  return ratios.from512k;
 }
 
 /**
@@ -634,7 +678,8 @@ export function resolveTargetPolicy(config, target) {
     : { retainTokens: config.retainTokens };
   return deepFreeze({
     target: { provider: target.provider, model: target.model },
-    thresholdRatio: override?.thresholdRatio ?? config.thresholdRatio,
+    thresholdRatio: override?.thresholdRatio,
+    contextThresholdRatios: config.contextThresholdRatios,
     headroomTokens: override?.headroomTokens ?? config.headroomTokens,
     ...resolveRetention(override ?? {}, inheritedRetention),
     summarizationProvider: override?.summarizationProvider ?? config.summarizationProvider,
@@ -674,7 +719,13 @@ export function resolveCompactSpec(policy, contextWindow, reservedCompletionToke
       `compaction-lcm: ${targetKey} reserves ${reservedCompletionTokens} completion tokens and ${policy.headroomTokens} headroom tokens of its ${contextWindow}-token context window, leaving no pressure budget; lower maxTokens or headroomTokens, or raise the adapter contextWindow`
     );
   }
-  const thresholdTokens = Math.floor(Math.min(contextWindow * policy.thresholdRatio, pressureBudgetTokens));
+  let thresholdRatio;
+  try {
+    thresholdRatio = policy.thresholdRatio ?? resolveContextThresholdRatio(contextWindow, policy.contextThresholdRatios);
+  } catch (error) {
+    throw new TargetPressureConfigError(targetKey, "compaction-lcm: " + (error instanceof Error ? error.message : String(error)));
+  }
+  const thresholdTokens = Math.floor(Math.min(contextWindow * thresholdRatio, pressureBudgetTokens));
   const retainTokens = policy.retainTokens === undefined
     ? Math.floor(messageBudgetTokens * policy.retainRatio)
     : policy.retainTokens;
@@ -687,7 +738,7 @@ export function resolveCompactSpec(policy, contextWindow, reservedCompletionToke
   return deepFreeze({
     target: { ...policy.target },
     contextWindow,
-    thresholdRatio: policy.thresholdRatio,
+    thresholdRatio,
     thresholdTokens,
     retainTokens,
     summarizationProvider: policy.summarizationProvider,
@@ -824,6 +875,14 @@ function validatePolicy(config, name) {
   if (config.debug !== undefined && typeof config.debug !== "boolean") throw new Error(`${name}.debug must be a boolean`);
   if (config.debugLogPath !== undefined && typeof config.debugLogPath !== "string") throw new Error(`${name}.debugLogPath must be a string`);
   if (config.vectorEnabled !== undefined && typeof config.vectorEnabled !== "boolean") throw new Error(`${name}.vectorEnabled must be a boolean`);
+  if (config.vectorStoreBackend !== undefined && !["sqlite", "redis"].includes(config.vectorStoreBackend)) throw new Error(name + ".vectorStoreBackend invalid");
+  if (config.vectorReadCache !== undefined && !["off", "redis"].includes(config.vectorReadCache)) throw new Error(name + ".vectorReadCache invalid");
+  if (config.vectorRedisUrlEnv !== undefined) assertNonEmptyString(name + ".vectorRedisUrlEnv", config.vectorRedisUrlEnv);
+  if (config.vectorRedisMaxEntries !== undefined) assertPositiveInteger(name + ".vectorRedisMaxEntries", config.vectorRedisMaxEntries);
+  if (config.vectorRedisMaxBytes !== undefined) assertPositiveInteger(name + ".vectorRedisMaxBytes", config.vectorRedisMaxBytes);
+  if (config.vectorRedisTtlMs !== undefined) assertPositiveInteger(name + ".vectorRedisTtlMs", config.vectorRedisTtlMs);
+  if (config.vectorRedisTimeoutMs !== undefined) assertPositiveInteger(name + ".vectorRedisTimeoutMs", config.vectorRedisTimeoutMs);
+  if ((config.vectorStoreBackend ?? "sqlite") === "redis" && (config.vectorReadCache ?? "off") !== "off") throw new Error(name + ".vectorReadCache must be off for Redis backend");
   if (config.vectorBaseUrl !== undefined) assertNonEmptyString(`${name}.vectorBaseUrl`, config.vectorBaseUrl);
   if (config.vectorModel !== undefined) assertNonEmptyString(`${name}.vectorModel`, config.vectorModel);
   if (config.vectorDim !== undefined) assertPositiveInteger(`${name}.vectorDim`, config.vectorDim);

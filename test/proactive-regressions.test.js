@@ -61,7 +61,7 @@ function world({ turns = 8, id = "t17-" + Math.random().toString(36).slice(2, 8)
   ctx.provide("sessions");
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
-  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false, ...config });
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }, idleCompact: false, ...config });
   if (typeof compile === "function") engine.proactive.compile = compile;
   const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   return { engine, session, agent, ctx };
@@ -192,7 +192,7 @@ test("T7-06 a real tool execution returns before the boundary writes the surface
   const tools = new ToolsService(ctx);
   // maxParallel is a FUNCTION in the host's executor (`() => 10` is its own default).
   tools.setExecutor(new NativeToolExecutor(ctx, () => 10));
-  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false });
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 1, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }, idleCompact: false });
   const session = H.Session.create("t17-tools", seed(8));
   const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
   for (let index = 0; index < 60 && !tools.definitions().some((entry) => entry.name === "lcm_compact"); index += 1) {

@@ -122,7 +122,7 @@ function world({ turns = 24, leafConcurrency = 4, thresholdRatio = 0.05, gated =
     // A threshold that a 30-turn session is already above, and a reclaim target far
     // below what a batch folds - so the batch, not the stop rule, decides how many
     // commits a pass makes.
-    thresholdRatio,
+    contextThresholdRatios: { below128k: thresholdRatio, from128kTo256k: thresholdRatio, from256kTo512k: thresholdRatio, from512k: thresholdRatio },
     thresholdFullSweep: true,
     // A share of 1 keeps the reclaim target at "one threshold's worth", which is far
     // below what a handful of leaves fold: the batch must be allowed to run its whole
@@ -169,7 +169,7 @@ test("leafConcurrency is configurable, defaults to the historical 4, and is vali
 });
 
 test("a wider window is actually used: 8 independent leaves prepare at once", { skip }, async () => {
-  const w = world({ turns: 30, leafConcurrency: 8, extraConfig: { thresholdRatio: 0.05 } });
+  const w = world({ turns: 30, leafConcurrency: 8, extraConfig: { contextThresholdRatios: { below128k: 0.05, from128kTo256k: 0.05, from256kTo512k: 0.05, from512k: 0.05 }} });
   assert.equal(w.engine.leafConcurrency(), 8);
   const sweep = w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false).catch((error) => ({ error }));
   // Give the batch time to open its whole window before anything is released.
@@ -203,7 +203,7 @@ test("a plan narrower than the window never opens extra calls", { skip }, async 
   // Four compactable turns against an eight-wide window: the plan is the bound. The
   // batch plan width is min(window, what the floor still owes); every leaf the batch
   // plans is prepared and committed together at the boundary.
-  const w = world({ turns: 80, leafConcurrency: 8, thresholdRatio: 0.05, extraConfig: { leafSpanTokens: 2000 } });
+  const w = world({ turns: 80, leafConcurrency: 8, contextThresholdRatios: { below128k: 0.05, from128kTo256k: 0.05, from256kTo512k: 0.05, from512k: 0.05 }, extraConfig: { leafSpanTokens: 2000 } });
   const sweep = w.engine.compactPressure(w.agent, w.session.requestHeader(), undefined, false);
   for (let index = 0; index < 40; index += 1) {
     w.releaseAll();

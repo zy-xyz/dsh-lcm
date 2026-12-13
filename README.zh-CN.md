@@ -47,14 +47,20 @@
 
 ## 配置
 
-**`dsh-compaction-basic` 接受的每个键这里都接受，含义相同、默认值相同。** 现成的 basic 配置原样放进来即可。完整带注释文件：[config.example.yaml](config.example.yaml)。
+触发阈值按 adapter 提供的 contextWindow 选择 contextThresholdRatios；不再有全局 thresholdRatio fallback，modelPolicies 的精确 provider/model 项可覆盖。完整带注释文件：[config.example.yaml](config.example.yaml)。
+
+迁移说明：旧顶层 thresholdRatio 会被拒绝。全局统一比例应移入 contextThresholdRatios 四档；特定模型比例应移入对应的 modelPolicies 项。
 
 ```yaml
 - id: compaction-lcm
   name: dsh-lcm
   config:
-    # ── 与 dsh-compaction-basic 完全相同 ──
-    thresholdRatio: 0.75       # 触发点 = min(W*ratio, W-O-headroom)；lcm-x 的 context_threshold
+    # ── 按 contextWindow 分档（K=1000）──
+    contextThresholdRatios:    # K=1000；前三档 0.8，512K 起 0.75；超 1M 沿用末档
+      below128k: 0.8
+      from128kTo256k: 0.8
+      from256kTo512k: 0.8
+      from512k: 0.75
     headroomTokens: 65536
     retainRatio: 0.05          # 与 retainTokens 互斥；1M 窗口下约 47k
     summarizationProvider: ""  # "" = 走当前路由的模型
@@ -62,7 +68,7 @@
     maxTokens: 65536           # 限制摘要目标；请求上限是目标的 2 倍
     compactionRetries: 1
     maxOverflowRetries: 1
-    modelPolicies: []
+    modelPolicies: []            # provider/model 精确匹配；行内 thresholdRatio 优先
     auto: true
     # ── 仅 LCM ──
     summaryRatio: 0.20         # 下限==上限==2000，所以目标恒为 2000

@@ -117,7 +117,7 @@ function world({ turns = 80, filler = 3500, leafSpanTokens = 10000, walls = [], 
   new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, resolveConfig({
     auto: false,
-    thresholdRatio: 0.5,
+    contextThresholdRatios: { below128k: 0.5, from128kTo256k: 0.5, from256kTo512k: 0.5, from512k: 0.5 },
     headroomTokens: 1000,
     retainTokens: 3000,
     summaryFloorTokens: 512,

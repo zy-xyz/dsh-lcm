@@ -92,16 +92,21 @@ stability checks, the shrink guarantee, and the failure vocabulary.
 
 ## Configuration
 
-**Every key `dsh-compaction-basic` accepts is accepted here, with the same
-meaning and the same default.** An existing basic config drops in unchanged.
+Thresholds are selected from contextThresholdRatios using adapter-provided contextWindow. There is no global thresholdRatio fallback; modelPolicies may override it for an exact provider/model route.
 Full annotated file: [`config.example.yaml`](config.example.yaml).
+
+Migration: a former top-level thresholdRatio is rejected. Move a general value into all four contextThresholdRatios buckets, or move a model-specific value into that modelPolicies row.
 
 ```yaml
 - id: compaction-lcm
   name: dsh-lcm
   config:
-    # ── identical to dsh-compaction-basic ──
-    thresholdRatio: 0.75       # trigger = min(W*ratio, W-O-headroom); lcm-x's context_threshold
+    # ── capacity-derived threshold tiers (adapter contextWindow; K=1000) ──
+    contextThresholdRatios:    # K=1000; first 3 tiers 0.8, from 512K 0.75; >1M extends final tier
+      below128k: 0.8
+      from128kTo256k: 0.8
+      from256kTo512k: 0.8
+      from512k: 0.75
     headroomTokens: 65536
     retainRatio: 0.05          # mutually exclusive with retainTokens; ~47k on a 1M window
     # The pair is set TOGETHER or not at all: "" + "" follows the session's own
@@ -113,7 +118,7 @@ Full annotated file: [`config.example.yaml`](config.example.yaml).
     maxTokens: 65536           # caps the summary target; the request ceiling is 2 x the target
     compactionRetries: 1
     maxOverflowRetries: 1
-    modelPolicies: []
+    modelPolicies: []            # exact provider/model; row thresholdRatio takes precedence
     auto: true
     # ── LCM-only ──
     summaryRatio: 0.20         # floor == cap == 2000, so the target is a flat 2000
@@ -200,12 +205,12 @@ text from the disk cache. Older compacted events are reachable by pattern, not b
 similarity — `rank: "hybrid"` is what keeps them in the answer, and every result
 header states the region it actually covered.
 
-Budget math is basic's, verbatim:
+Budget math, with threshold ratio selected by context capacity:
 
 ```
 messageBudget   = contextWindow − reservedCompletionTokens
 pressureBudget  = messageBudget − headroomTokens
-thresholdTokens = floor(min(contextWindow × thresholdRatio, pressureBudget))
+thresholdTokens = floor(min(contextWindow × resolvedThresholdRatio(contextWindow), pressureBudget))
 retainTokens    = retainTokens ?? floor(messageBudget × retainRatio)
 targetTokens    = clamp(shadowed × summaryRatio, summaryFloorTokens, checkpointCap)
 ```

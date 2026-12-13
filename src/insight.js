@@ -20,11 +20,12 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 import { allEmbeddedIds, embeddedIdOf, openVectorStore, storeVersion } from "./vector-store.js";
-import { VECTOR_TEXT_LIMIT, resolveVectorConfig, vectorCacheStats } from "./vectors.js";
+import { VECTOR_TEXT_LIMIT, resolveVectorConfig, vectorCache, vectorCacheStats } from "./vectors.js";
 import { collectVectorItems } from "./search.js";
 import { deriveEventMessage } from "./events.js";
 import { applyLive, describeKeys, describeLive } from "./live.js";
 import { appendLog, readLogs } from "./log-store.js";
+import { resolveContextThresholdRatio } from "./config.js";
 
 /** Chars per token, measured against `dsh-token-meter` on real checkpoint bodies. */
 const CHARS_PER_TOKEN = 3.9;
@@ -706,7 +707,12 @@ export function analyzeApplication(sessions) {
  * @param cfg - resolved vector settings.
  * @returns `{ probe, generation, close }` — `probe` is a Set, which `has()` satisfies.
  */
-function embeddedStateFor(cfg) {
+async function embeddedStateFor(cfg) {
+  if (cfg.storeBackend === "redis") {
+    const cache = vectorCache(cfg);
+    try { const ids = await cache.knownIds(); const version = await cache.version(); const key = cfg.cacheDir + "\u0000" + cache.identity; idCache = { key, version, ids }; return { probe: ids, generation: version, close: () => cache.close() }; }
+    catch (error) { await cache.close(); throw error; }
+  }
   let store;
   try {
     store = openVectorStore(cfg);
@@ -1252,7 +1258,7 @@ function sidecarCounts(dir) {
  */
 function thresholdFor(contextWindow, reserved) {
   const messageBudget = contextWindow - (reserved ?? 0);
-  return Math.floor(Math.min(contextWindow * 0.75, messageBudget - 65536));
+  return Math.floor(Math.min(contextWindow * resolveContextThresholdRatio(contextWindow), messageBudget - 65536));
 }
 
 /**
@@ -1461,7 +1467,8 @@ export async function warmReports(ctx, resolved) {
   const vectorReady = vector !== null;
   // One probe for the whole sweep, closed at the end: opening a store per session
   // would pay the schema check 279 times.
-  const digestState = vectorReady ? embeddedStateFor(vector) : null;
+  const digestState = vectorReady ? await embeddedStateFor(vector) : null;
+  try {
   const liveSessions = new Map((ctx.get("sessions")?.list() ?? []).map((session) => [session.id, session]));
   const since = Date.now() - RECENT_WINDOW_MS;
   let analysed = 0;
@@ -1492,8 +1499,10 @@ export async function warmReports(ctx, resolved) {
     await new Promise((resolve) => setImmediate(resolve));
   }
   saveReportCache();
-  try { digestState?.close(); } catch {}
   return { analysed, skipped };
+  } finally {
+    await digestState?.close?.();
+  }
 }
 
 /**
@@ -1551,6 +1560,7 @@ const vectorReadyForStats = resolved.enabled === true;
             sendJson(res, 200, appSnapshot.body);
             return;
           }
+        let digestState = null;
         try {
           const rollups = sidecarCounts(rollupDir);
           const assertions = sidecarCounts(assertionDir);
@@ -1558,7 +1568,7 @@ const vectorReadyForStats = resolved.enabled === true;
           // A probe, not a set: it answers about the ~94 texts a session actually has
           // instead of loading every id in the store (358 ms at 41 000 rows, and the
           // backfill moved that count every poll).
-          const digestState = vectorReady ? embeddedStateFor(vector) : null;
+          digestState = vectorReady ? await embeddedStateFor(vector) : null;
           const digests = digestState?.probe ?? null;
           const since = Date.now() - RECENT_WINDOW_MS;
           // Live sessions by id: their in-memory log is what the report is built
@@ -1674,6 +1684,8 @@ const vectorReadyForStats = resolved.enabled === true;
           // the stack goes to the log.
           reportRouteFailure(ctx, "app", error);
           sendJson(res, 500, { error: String(error instanceof Error ? error.message : error) });
+        } finally {
+          await digestState?.close?.();
         }
         } catch (error) {
           // Anything that escaped the inner catch: a throw from sendJson itself (a
@@ -1738,7 +1750,8 @@ const vectorReadyForStats = resolved.enabled === true;
         // by mtime; a repeat poll on an unchanged log costs a map lookup.
         let embedding = null;
         if (vector !== null && vectorReady) {
-          const digestState = vectorReady ? embeddedStateFor(vector) : null;
+          const digestState = vectorReady ? await embeddedStateFor(vector) : null;
+          try {
           const hit = coverageCache.get(entry.file);
           if (hit !== undefined && hit.mtimeMs === entry.mtimeMs) {
             embedding = coverageFrom(hit.digests, digestState.probe);
@@ -1748,6 +1761,9 @@ const vectorReadyForStats = resolved.enabled === true;
             embedding = coverageFrom(candidates, digestState.probe);
             coverageCache.set(entry.file, { mtimeMs: entry.mtimeMs, digests: candidates });
             coverageCacheDirty = true;
+          }
+          } finally {
+            await digestState?.close?.();
           }
         }
         const body = {

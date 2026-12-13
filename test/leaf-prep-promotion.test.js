@@ -84,7 +84,7 @@ function world({ nodeCount = 200, each = 1000, config = {} } = {}) {
   root.llm = ctx.llm;
   const engine = new LcmCompactionEngine(root, {
     auto: true,
-    thresholdRatio: 0.75,
+    contextThresholdRatios: { below128k: 0.75, from128kTo256k: 0.75, from256kTo512k: 0.75, from512k: 0.75 },
     retainRatio: 0.05,
     headroomTokens: 65536,
     thresholdFullSweep: true,
@@ -155,7 +155,7 @@ test("the prep pass and the foreground compute the SAME key, which is what makes
     const header = w.session.requestHeader();
     const info = await w.engine.ctx.llm.resolveModelInfo("p", "m");
     const spec = resolveCompactSpec(
-      { target: { provider: "p", model: "m" }, thresholdRatio: w.engine.config.thresholdRatio, retainRatio: w.engine.config.retainRatio, headroomTokens: w.engine.config.headroomTokens },
+      { target: { provider: "p", model: "m" }, contextThresholdRatios: { below128k: w.engine.config.contextThresholdRatios.below128k, from128kTo256k: w.engine.config.contextThresholdRatios.below128k, from256kTo512k: w.engine.config.contextThresholdRatios.below128k, from512k: w.engine.config.contextThresholdRatios.below128k }, retainRatio: w.engine.config.retainRatio, headroomTokens: w.engine.config.headroomTokens },
       info.context.contextWindow,
       info.defaultMaxTokens
     );

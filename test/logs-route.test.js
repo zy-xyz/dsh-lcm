@@ -210,7 +210,7 @@ test("a compaction pass records its start and its stop reason, with no prose", a
     // field assigned here, which is the same seam the sweep tests use.
     const engine = Object.create(LcmCompactionEngine.prototype);
     engine.config = resolveConfig({
-      thresholdRatio: 0.05,
+      contextThresholdRatios: { below128k: 0.05, from128kTo256k: 0.05, from256kTo512k: 0.05, from512k: 0.05 },
       headroomTokens: 1000,
       retainTokens: 1000,
       summaryFloorTokens: 100,

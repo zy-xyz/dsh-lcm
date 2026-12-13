@@ -11,14 +11,23 @@
 #
 #   3) 也可以把本文件的键直接写进 patch 的 config: 段（推荐，少一层缩进坑）
 #
-# 键的语义与 @deepseek-ai/dsh-compaction-basic **完全一致**，默认值也一致。
-# 从 basic 迁过来时，你现有的配置可以原样贴进来，不需要改名或换算。
+# 保留尾部等共享键与 basic 一致；触发阈值改为按 adapter 元数据 contextWindow 分档。
+# K=1000；modelPolicies 精确 provider/model 的 thresholdRatio 优先。
 
-# ── 与 basic 共享的键（语义 + 默认值完全相同）──────────────────────────
+# ── 压缩阈值档位（adapter 提供 contextWindow；K=1000）─────────────────
 
-# 触发压缩的压力占比。默认 0.75（lcm-x 的 context_threshold）。
-# 实际触发点 = floor(min(contextWindow × thresholdRatio, messageBudget − headroomTokens))
-thresholdRatio: 0.75
+# 必须四项齐全；没有全局 thresholdRatio fallback。
+# [0,128000)、[128000,256000)、[256000,512000)、[512000,∞)。
+# 超过 1,000,000 token 仍沿用末档，直至另行定义。modelPolicies 精确路由的 thresholdRatio 可覆盖以上分档。
+contextThresholdRatios:
+  below128k: 0.8
+  from128kTo256k: 0.8
+  from256kTo512k: 0.8
+  from512k: 0.75
+
+# ── 其余共享键 ─────────────────────────────────────────────────────────
+
+# 实际触发点 = floor(min(contextWindow × 已选容量档比例, messageBudget − headroomTokens))
 
 # 为下一次补全预留的 token 容量。默认 65536。
 # 也是摘要「目标长度」上限 maxTokens 的默认值来源。
@@ -54,7 +63,7 @@ maxOverflowRetries: 1
 # 是否自动压缩。默认 true。关掉后只能手动 /compact。
 auto: true
 
-# 按精确 provider/model 覆盖上面任意键。默认 []。
+# 按精确 provider/model 覆盖其他策略（包括 thresholdRatio）。默认 []。
 modelPolicies: []
 # modelPolicies:
 #   - provider: omniroute

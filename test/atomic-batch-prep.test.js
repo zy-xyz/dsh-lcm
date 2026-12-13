@@ -192,7 +192,7 @@ function world(opts = {}) {
   const window = Math.max(0, measurement.totalTokens - retain);
   const config = harness.resolveConfig({
     auto: false,
-    thresholdRatio: opts.thresholdRatio ?? 0.01,
+    contextThresholdRatios: { below128k: opts.thresholdRatio ?? 0.01, from128kTo256k: opts.thresholdRatio ?? 0.01, from256kTo512k: opts.thresholdRatio ?? 0.01, from512k: opts.thresholdRatio ?? 0.01 },
     headroomTokens: 1000,
     retainTokens: retain,
     summaryFloorTokens: 256,

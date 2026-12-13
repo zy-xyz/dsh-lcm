@@ -23,7 +23,7 @@ function fixture() {
     requestHeader: () => ({ config: { provider: "fixture", model: "summary" }, tools: [] }) };
   const state = { calls: 0, saves: 0 };
   const engine = Object.create(Engine.prototype);
-  engine.config = resolveConfig({ auto: true, thresholdRatio: 0.25, retainTokens: 1, headroomTokens: 1000, summaryFloorTokens: 64, leafSpanTokens: 10000, leafConcurrency: 1, fullSweepTargetShare: 0.5 });
+  engine.config = resolveConfig({ auto: true, contextThresholdRatios: { below128k: 0.25, from128kTo256k: 0.25, from256kTo512k: 0.25, from512k: 0.25 }, retainTokens: 1, headroomTokens: 1000, summaryFloorTokens: 64, leafSpanTokens: 10000, leafConcurrency: 1, fullSweepTargetShare: 0.5 });
   engine.backgroundJobs = new Map();
   engine.backgroundPasses = new Set();
   engine.pendingFloors = new Map();

@@ -19,13 +19,13 @@ import { buildInstruction, deriveDag, maxAbsorbedDepth, summarizeLeaf } from "..
 
 // ── config: basic parity ───────────────────────────────────────────────────
 
-test("defaults match lcm-x, not basic, on the two ratios that set the floor", () => {
+test("defaults select per-capacity threshold ratios and retain the tail budget", () => {
   const c = resolveConfig({});
   // 0.75 and a ~24k tail are lcm-x's (`context_threshold`, `fresh_tail_max_tokens`).
   // Basic's 0.8 / 0.16 put the non-compactable floor at 250 055 on a 1M window and
   // left 499 945 tokens of compactable band; lcm-x's numbers leave 625 163. The
   // macOS build session hovered at 97% of an 0.8 threshold across 20 sweeps.
-  assert.equal(c.thresholdRatio, 0.75, "lcm-x context_threshold");
+  assert.deepEqual(c.contextThresholdRatios, { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 });
   assert.equal(c.headroomTokens, 65536, "basic default headroomTokens");
   assert.equal(c.retainRatio, 0.05, "between basic's 0.16 and lcm-x's 0.026, chosen on the band arithmetic");
   assert.equal(c.maxTokens, 65536, "basic defaults maxTokens to headroomTokens");
@@ -36,7 +36,7 @@ test("defaults match lcm-x, not basic, on the two ratios that set the floor", ()
 
 test("accepts every key dsh-compaction-basic accepts", () => {
   const basicConfig = {
-    thresholdRatio: 0.75,
+    contextThresholdRatios: { below128k: 0.75, from128kTo256k: 0.75, from256kTo512k: 0.75, from512k: 0.75 },
     headroomTokens: 32768,
     retainRatio: 0.2,
     summarizationProvider: "p",
@@ -48,7 +48,7 @@ test("accepts every key dsh-compaction-basic accepts", () => {
     auto: false
   };
   const c = resolveConfig(basicConfig);
-  assert.equal(c.thresholdRatio, 0.75);
+  assert.equal(c.contextThresholdRatios.from512k, 0.75);
   assert.equal(c.headroomTokens, 32768);
   assert.equal(c.retainRatio, 0.2);
   assert.equal(c.maxTokens, 8192);
@@ -63,7 +63,7 @@ test("retainRatio and retainTokens are mutually exclusive", () => {
 });
 
 test("retainRatio must be below thresholdRatio", () => {
-  assert.throws(() => resolveConfig({ thresholdRatio: 0.2, retainRatio: 0.3 }), /retainRatio/);
+  assert.throws(() => resolveConfig({ contextThresholdRatios: { below128k: 0.2, from128kTo256k: 0.2, from256kTo512k: 0.2, from512k: 0.2 }, retainRatio: 0.3 }), /retainRatio/);
 });
 
 test("unknown keys are rejected", () => {
@@ -125,14 +125,15 @@ test("a headroom that exceeds the window fails closed", () => {
 
 test("an exact route override wins over the default", () => {
   const config = resolveConfig({
-    thresholdRatio: 0.8,
+    contextThresholdRatios: { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 },
     modelPolicies: [{ provider: "p", model: "m", thresholdRatio: 0.5, headroomTokens: 1024 }]
   });
   const overridden = resolveTargetPolicy(config, { provider: "p", model: "m" });
   const plain = resolveTargetPolicy(config, { provider: "p", model: "other" });
   assert.equal(overridden.thresholdRatio, 0.5);
   assert.equal(overridden.headroomTokens, 1024);
-  assert.equal(plain.thresholdRatio, 0.8);
+  assert.equal(plain.thresholdRatio, undefined, "there is no global ratio fallback");
+  assert.equal(resolveCompactSpec(plain, 200000).thresholdRatio, 0.8);
   assert.equal(plain.headroomTokens, 65536);
 });
 
@@ -458,7 +459,7 @@ test("static Config exposes every shared basic key (audit D1)", () => {
   // rejected as unknown.
   const declared = Object.keys(LcmCompactionEngine.Config.dict);
   const shared = [
-    "thresholdRatio", "headroomTokens", "retainRatio", "retainTokens",
+    "contextThresholdRatios", "headroomTokens", "retainRatio", "retainTokens",
     "summarizationProvider", "summarizationModel", "maxTokens",
     "compactionRetries", "maxOverflowRetries", "modelPolicies", "auto"
   ];
@@ -472,8 +473,8 @@ test("resolveCompactSpec honours the routed output reservation (audit D2)", () =
   const policy = resolveTargetPolicy(config, { provider: "p", model: "m" });
 
   // The ROUTED reservation still bounds the threshold exactly as it did under
-  // basic's formula; only the ratio moved (0.8 -> 0.75, lcm-x's default) and the
-  // tail fraction (0.16 -> 0.026, lcm-x's 24 000 tokens).
+  // basic's formula; the ratio is selected from the configured capacity bucket, and the
+  // tail fraction (0.05) and per-capacity ratio buckets.
   //   W=128000 O=8192 -> min(96000, 119808-65536=54272) = 54272, retain floor(119808*0.05)=5990
   //   W=200000 O=8192 -> min(150000, 191808-65536=126272) = 126272, retain floor(191808*0.05)=9590
   //   W=1000000 O=16384 -> min(750000, 983616-65536=918080) = 750000, retain floor(983616*0.05)=49180

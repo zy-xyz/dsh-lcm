@@ -95,7 +95,7 @@ function sweepEngine(opts = {}) {
     // fixture's 4 000-token leaf. Pin the old floor so the fixture keeps measuring
     // what its name says.
     summaryFloorTokens: 512,
-    thresholdRatio: 0.8,
+    contextThresholdRatios: { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.8 },
     thresholdFullSweep: true,
     fullSweepMaxPasses: 12,
     fullSweepMaxSeconds: 120,

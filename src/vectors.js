@@ -23,10 +23,12 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve as resolvePath } from "node:path";
 
 import { estimateEntryTokens } from "./compiler.js";
-import { allEmbeddedIds, embeddedIdOf, openVectorStore, readVector, storeStats, storeVersion, writeVector } from "./vector-store.js";
+import { allEmbeddedIds, embeddedIdOf, identityHashOf, openVectorStore, readVector, storeStats, storeVersion, vectorEpoch, writeVector } from "./vector-store.js";
+import { connectOptionalRedis, makeRedisVectorCache } from "./redis-vector-cache.js";
+import { connectRedisFromEnv, makeRedisVectorStore } from "./redis-vector-store.js";
 
 // ── defaults ───────────────────────────────────────────────────────────────
 
@@ -339,6 +341,11 @@ export function resolveVectorConfig(config = {}) {
   // would silently switch the layer off.
   if (isResolvedVectorConfig(config)) return config;
   const enabled = config.vectorEnabled ?? DEFAULT_VECTOR_ENABLED;
+  const storeBackend = config.vectorStoreBackend ?? "sqlite";
+  if (storeBackend !== "sqlite" && storeBackend !== "redis") throw new Error("LcmVectorConfig.vectorStoreBackend must be sqlite or redis");
+  const readCache = config.vectorReadCache ?? "off";
+  if (readCache !== "off" && readCache !== "redis") throw new Error("LcmVectorConfig.vectorReadCache must be off or redis");
+  if (storeBackend === "redis" && readCache !== "off") throw new Error("LcmVectorConfig.vectorReadCache=redis is only valid with vectorStoreBackend=sqlite");
   if (typeof enabled !== "boolean") throw new Error("LcmVectorConfig: vectorEnabled must be a boolean");
   const baseUrl = config.vectorBaseUrl ?? DEFAULT_VECTOR_BASE_URL;
   assertNonEmptyString("LcmVectorConfig.vectorBaseUrl", baseUrl);
@@ -374,8 +381,16 @@ export function resolveVectorConfig(config = {}) {
   // backend keeps working byte for byte.
   const apiKeyEnv = config.vectorApiKeyEnv ?? "";
   if (typeof apiKeyEnv !== "string") throw new Error("LcmVectorConfig.vectorApiKeyEnv must be a string");
+  const redisUrlEnv=config.vectorRedisUrlEnv??"DSH_LCM_REDIS_URL";
+  assertNonEmptyString("LcmVectorConfig.vectorRedisUrlEnv",redisUrlEnv);
+  const redisMaxEntries=config.vectorRedisMaxEntries??1000;assertPositiveInteger("LcmVectorConfig.vectorRedisMaxEntries",redisMaxEntries);
+  const redisMaxBytes=config.vectorRedisMaxBytes??64*1024*1024;assertPositiveInteger("LcmVectorConfig.vectorRedisMaxBytes",redisMaxBytes);
+  const redisTtlMs=config.vectorRedisTtlMs??30000;assertPositiveInteger("LcmVectorConfig.vectorRedisTtlMs",redisTtlMs);
+  const redisTimeoutMs=config.vectorRedisTimeoutMs??25;assertPositiveInteger("LcmVectorConfig.vectorRedisTimeoutMs",redisTimeoutMs);
   return Object.freeze({
     enabled,
+    storeBackend,
+    readCache,
     baseUrl: baseUrl.replace(/\/+$/, ""),
     model,
     dim,
@@ -385,6 +400,12 @@ export function resolveVectorConfig(config = {}) {
     timeoutMs,
     concurrency,
     cacheDir,
+    redisCacheEnabled: readCache === "redis",
+    redisUrlEnv: config.vectorRedisUrlEnv ?? "DSH_LCM_REDIS_URL",
+    redisMaxEntries: config.vectorRedisMaxEntries ?? 1000,
+    redisMaxBytes: config.vectorRedisMaxBytes ?? 64 * 1024 * 1024,
+    redisTtlMs: config.vectorRedisTtlMs ?? 30000,
+    redisTimeoutMs: config.vectorRedisTimeoutMs ?? 25,
     apiKeyEnv
   });
 }
@@ -975,16 +996,56 @@ function decodeEmbeddings(payload, cfg, url, expected) {
  * @returns `{ dir, model, key, path, get, knownIds, set, getMany, setMany }` — `dir` is
  *   the model's own directory, not the shared root.
  */
+function redisVectorCacheFacade(resolved, rawConfig = {}) {
+  let clientPromise, storePromise;
+  async function getStore() {
+    if (!storePromise) {
+      storePromise = (async () => {
+        let redis = rawConfig.redisClient;
+        if (!redis) { const url=process.env[resolved.redisUrlEnv]; if(!url&&!rawConfig._redisClientFactory) throw new VectorBackendError("Redis vector backend URL environment variable is unset"); redis=rawConfig._redisClientFactory ? await rawConfig._redisClientFactory(url,resolved.redisTimeoutMs) : await connectRedisFromEnv({url,timeoutMs:resolved.redisTimeoutMs}); clientPromise=Promise.resolve(redis); }
+        const store=makeRedisVectorStore({redis,databasePath:resolvePath(resolved.cacheDir,`vectors-${resolved.dim}.sqlite`),identityHash:identityHashOf(resolved),dim:resolved.dim,model:resolved.model,namespace:"dsh-lcm:vector:v1:"});
+        await store.registerProfile({provider:"",model_name:resolved.model,dim:resolved.dim}); return store;
+      })().catch(error=>{storePromise=null;throw new VectorBackendError(`Redis vector backend unavailable: ${describe(error)}`,{cause:error});});
+    }
+    return storePromise;
+  }
+  return {dir:resolved.cacheDir,model:resolved.model,identity:identityHashOf(resolved),key:embeddedIdOf,
+    async get(text){return (await getStore()).readVector(text);}, async getById(id){return (await getStore()).readVectorById(id);}, async knownIds(){return (await getStore()).allEmbeddedIds();}, async version(){return (await getStore()).storeVersion();},
+    async set(text,vector){if(!(vector instanceof Float32Array)||vector.length!==resolved.dim)throw new Error(`vector cache: expected a ${resolved.dim}-dimensional Float32Array`);await (await getStore()).writeVector(text,vector);},
+    async getMany(texts){const found=new Map();for(const text of new Set(Array.from(texts??[],v=>String(v??"")))){const vector=await this.get(text);if(vector!==null)found.set(text,vector);}return found;},
+    async setMany(entries){for(const entry of entries??[])await this.set(entry.text,entry.vector);},
+    async stats(){return (await getStore()).storeStats();}, async pruneForeign(){return (await getStore()).pruneForeign();}, async getStore(){return getStore();},
+    async _store(){return getStore();}, async close(){if(storePromise){const store=await storePromise;await store.close();}if(clientPromise){try{await(await clientPromise).quit();}catch{}}}
+  };
+}
+
 export function vectorCache(cfg) {
   const resolved = resolveVectorConfig(cfg);
+  if (resolved.storeBackend === "redis") return redisVectorCacheFacade(resolved,cfg);
   const store = openVectorStore(resolved);
   // Kept for callers that report where the cache lives; the directory now holds one
   // database instead of one file per vector, so it is the STORE that identifies the
   // position, not a path built from the text.
   const dir = resolved.cacheDir;
-
-  /** Read one cached vector, or null on a miss. */
+  let redisCache = null;
+  let redisClientPromise = null;
+  const redisClientFactory = cfg._redisClientFactory ?? connectOptionalRedis;
+  if (resolved.redisCacheEnabled && (cfg.redisClient || process.env[resolved.redisUrlEnv] || cfg._redisClientFactory)) {
+    const redis = {
+      async eval(script, options) { return cfg.redisClient ? cfg.redisClient.eval(script, options) : (await redisClient()).eval(script, options); }
+    };
+    async function redisClient() {
+      if (!redisClientPromise) redisClientPromise = Promise.resolve().then(() => redisClientFactory(process.env[resolved.redisUrlEnv], resolved.redisTimeoutMs));
+      return redisClientPromise;
+    }
+    redisCache = makeRedisVectorCache({ redis, databasePath: resolvePath(store.file), identityHash: store.identity, maxEntries: resolved.redisMaxEntries, maxBytes: resolved.redisMaxBytes, ttlMs: resolved.redisTtlMs, timeoutMs: resolved.redisTimeoutMs, readEpoch: (id) => vectorEpoch(store, id) });
+  }
   async function get(text) {
+    const id = embeddedIdOf(text);
+    if (redisCache) {
+      try { const cached = await redisCache.get(id); if (cached !== null && cached.length === resolved.dim) return cached; }
+      catch { /* cache configuration/outage must leave SQLite authoritative */ }
+    }
     return readVector(store, text);
   }
 
@@ -1007,7 +1068,8 @@ export function vectorCache(cfg) {
     if (!(vector instanceof Float32Array) || vector.length !== resolved.dim) {
       throw new Error(`vector cache: expected a ${resolved.dim}-dimensional Float32Array`);
     }
-    writeVector(store, text, vector);
+    const epoch = writeVector(store, text, vector);
+    if (redisCache) { try { await redisCache.put(embeddedIdOf(text), epoch, vector); } catch { /* proxy writes never outrank SQLite */ } }
   }
 
   /** Read many; missing entries are simply absent from the returned map. */
@@ -1038,7 +1100,7 @@ export function vectorCache(cfg) {
     set,
     getMany,
     setMany,
-    close: () => store.db.close()
+    close: async () => { await redisCache?.close(); store.db.close(); if (redisClientPromise && !cfg.redisClient) { try { await (await redisClientPromise).quit(); } catch {} } }
   };
 }
 
@@ -1054,6 +1116,7 @@ export function vectorCache(cfg) {
  */
 export async function vectorCacheStats(cfg) {
   const resolved = resolveVectorConfig(cfg);
+  if (resolved.storeBackend === "redis") { const cache=vectorCache(cfg); try { const stats=await cache.stats(); return {dir:resolved.cacheDir,model:resolved.model,dim:resolved.dim,files:stats.entries,bytes:stats.bytes,identity:cache.identity}; } finally { await cache.close(); } }
   const store = openVectorStore(resolved);
   try {
     // COUNT and SUM(LENGTH(vec)) scan the whole table: measured 1.3 s at 75 843
@@ -1097,6 +1160,11 @@ let cacheStatsCache = { key: null, version: -1, value: null };
  */
 export async function pruneForeignVectorCaches(cfg) {
   const resolved = resolveVectorConfig(cfg);
+  if (resolved.storeBackend === "redis") {
+    const cache = vectorCache(cfg);
+    try { const store = await cache.getStore?.(); if (!store) throw new VectorBackendError("Redis prune operation unavailable"); return await store.pruneForeign(); }
+    finally { await cache.close(); }
+  }
   const store = openVectorStore(resolved);
   try {
     // A foreign model is another identity_hash in the same table. Its vectors are
@@ -1119,19 +1187,31 @@ export async function pruneForeignVectorCaches(cfg) {
         "SELECT COALESCE(SUM(LENGTH(vec)), 0) AS bytes FROM lcm_embedding_vectors WHERE identity_hash = ?"
       ).get(identity);
       bytes += Number(size?.bytes ?? 0);
+      let invalidationIds = [];
       store.db.exec("BEGIN IMMEDIATE");
       try {
+        const ids = store.db.prepare("SELECT embedded_id FROM lcm_embedding_vectors WHERE identity_hash = ?").all(identity);
+        invalidationIds = ids.map((idRow) => String(idRow.embedded_id));
         store.db.prepare("DELETE FROM lcm_embedding_vectors WHERE identity_hash = ?").run(identity);
         store.db.prepare("DELETE FROM lcm_embedding_meta WHERE identity_hash = ?").run(identity);
         // Bump data_version: deleting rows changes every cached count for this
         // identity, and the stats/coverage caches key on exactly this counter.
         // Without it a pruned model kept reporting its old row count.
-        store.db.prepare("UPDATE lcm_embedding_profile SET active = 0, archived_at = ?, data_version = data_version + 1 WHERE identity_hash = ?")
+        store.db.prepare("UPDATE lcm_embedding_profile SET active = 0, archived_at = ?, data_version = data_version + 1, cache_generation = cache_generation + 1 WHERE identity_hash = ?")
           .run(new Date().toISOString(), identity);
         store.db.exec("COMMIT");
       } catch (error) {
         store.db.exec("ROLLBACK");
         throw error;
+      }
+      if (resolved.redisCacheEnabled && invalidationIds.length > 0 && (cfg.redisClient || process.env[resolved.redisUrlEnv])) {
+        try {
+          const client = cfg.redisClient ?? await connectOptionalRedis(process.env[resolved.redisUrlEnv], resolved.redisTimeoutMs);
+          const proxy = makeRedisVectorCache({ redis: client, databasePath: resolvePath(store.file), identityHash: identity, maxEntries: resolved.redisMaxEntries, maxBytes: resolved.redisMaxBytes, ttlMs: resolved.redisTtlMs, timeoutMs: resolved.redisTimeoutMs, readEpoch: async () => 0 });
+          for (const id of invalidationIds) await proxy.invalidate(id);
+          await proxy.close();
+          if (!cfg.redisClient) await client.quit();
+        } catch {}
       }
       removed += 1;
     }
@@ -1203,7 +1283,8 @@ export async function rankByVector(cfg, items, queryText, signal, limit, options
   }
   if (candidates.length === 0) return rankedResult([], 0, []);
 
-  const cache = vectorCache(resolved);
+  const cache = vectorCache({ ...resolved, _redisClientFactory: cfg?._redisClientFactory });
+  try {
   const vectors = await cache.getMany([query, ...candidates.map((candidate) => candidate.text)]);
   const budgetMs = Number.isSafeInteger(options?.budgetMs) && options.budgetMs > 0
     ? options.budgetMs
@@ -1281,6 +1362,9 @@ export async function rankByVector(cfg, items, queryText, signal, limit, options
   scored.sort((left, right) => right.score - left.score || right.seq - left.seq);
   const cap = limit ?? resolved.topK;
   return rankedResult(cap > 0 ? scored.slice(0, cap) : scored, failedSeqs.length, failedSeqs, budgetExhausted);
+  } finally {
+    await cache.close();
+  }
 }
 
 /**
@@ -1409,6 +1493,8 @@ function isResolvedVectorConfig(value) {
   return value !== null &&
     typeof value === "object" &&
     typeof value.enabled === "boolean" &&
+    (value.storeBackend === "sqlite" || value.storeBackend === "redis") &&
+    (value.readCache === "off" || value.readCache === "redis") &&
     typeof value.baseUrl === "string" &&
     typeof value.model === "string" &&
     Number.isInteger(value.dim) &&

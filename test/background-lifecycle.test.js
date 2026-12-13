@@ -51,7 +51,7 @@ function world({ nodes = 40, each = 1000, kept = 100, config = {} } = {}) {
   };
   const engine = Object.create(LcmCompactionEngine.prototype);
   engine.config = resolveConfig({
-    thresholdRatio: 0.25,
+    contextThresholdRatios: { below128k: 0.25, from128kTo256k: 0.25, from256kTo512k: 0.25, from512k: 0.25 },
     headroomTokens: 1000,
     retainTokens: 2000,
     summaryFloorTokens: 100,

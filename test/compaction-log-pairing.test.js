@@ -39,7 +39,7 @@ function world({ nodes = 20, each = 1000, config = {}, abortDuring = false, fail
   };
   const engine = Object.create(LcmCompactionEngine.prototype);
   engine.config = resolveConfig({
-    thresholdRatio: 0.05,
+    contextThresholdRatios: { below128k: 0.05, from128kTo256k: 0.05, from256kTo512k: 0.05, from512k: 0.05 },
     headroomTokens: 1000,
     retainTokens: 1000,
     summaryFloorTokens: 100,
@@ -109,7 +109,7 @@ test("a sweep that reaches its target settles as FINISH", async () => {
 test("a sweep stopped by its clock settles as PARTIAL", async () => {
   // 60 000 tokens against a 50 000 threshold, target 50 000: one batch of four leaves
   // reclaims 38 000 and leaves the target unmet, and the 1 s clock refuses the next one.
-  const w = world({ nodes: 60, config: { thresholdRatio: 0.25, fullSweepMaxSeconds: 1, fullSweepTargetShare: 1 } });
+  const w = world({ nodes: 60, config: { contextThresholdRatios: { below128k: 0.25, from128kTo256k: 0.25, from256kTo512k: 0.25, from512k: 0.25 }, fullSweepMaxSeconds: 1, fullSweepTargetShare: 1 } });
   await w.auto();
   assertPaired(w.entries(), "compaction/partial");
 });
@@ -119,7 +119,7 @@ test("a sweep with nothing compactable settles as PARTIAL, not as silence", asyn
   // null with no terminal event at all.
   // 4 000 tokens against a 4 000 threshold, with 3 600 retained: 400 compactable is
   // below the 512 span floor, so the planner returns nothing.
-  const w = world({ nodes: 4, config: { retainTokens: 3600, thresholdRatio: 0.02 } });
+  const w = world({ nodes: 4, config: { retainTokens: 3600, contextThresholdRatios: { below128k: 0.02, from128kTo256k: 0.02, from256kTo512k: 0.02, from512k: 0.02 }} });
   await w.auto();
   assertPaired(w.entries(), "compaction/partial");
 });
@@ -153,7 +153,7 @@ test("a failed leaf settles as ERROR and still closes the start", async () => {
 });
 
 test("a manual /compact with nothing to compact settles as FINISH", async () => {
-  const w = world({ nodes: 4, config: { retainTokens: 3600, thresholdRatio: 0.02 } });
+  const w = world({ nodes: 4, config: { retainTokens: 3600, contextThresholdRatios: { below128k: 0.02, from128kTo256k: 0.02, from256kTo512k: 0.02, from512k: 0.02 }} });
   const agent = {
     session: w.session,
     options: {},
@@ -167,7 +167,7 @@ test("a manual /compact with nothing to compact settles as FINISH", async () => 
 test("a manual /compact cancelled mid-pass settles as ABORTED", async () => {
   // The cancellation lands AFTER the start is written, which is the only interesting
   // case: before it, there is nothing to close.
-  const w = world({ nodes: 60, config: { thresholdRatio: 0.25 } });
+  const w = world({ nodes: 60, config: { contextThresholdRatios: { below128k: 0.25, from128kTo256k: 0.25, from256kTo512k: 0.25, from512k: 0.25 }} });
   const controller = new AbortController();
   const begin = w.engine.beginCompactionLog.bind(w.engine);
   w.engine.beginCompactionLog = (...args) => {

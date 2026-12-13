@@ -240,10 +240,10 @@ test("a saved pair is what a fresh boot resolves, and a clear survives too", () 
 
 test("the pair moves nothing else: not the conversation model, not the vector row", () => {
   fs.rmSync(path.join(home, "lcm-live.json"), { force: true });
-  const before = resolveConfig(mergeCompactionConfig({ auto: false, thresholdRatio: 0.7, modelPolicies: [
+  const before = resolveConfig(mergeCompactionConfig({ auto: false, modelPolicies: [
     { provider: "main", model: "route-a", thresholdRatio: 0.55, summarizationProvider: "exact-provider", summarizationModel: "exact-model" }
   ] }, {}));
-  const row = engineRow({ auto: false, thresholdRatio: 0.7, modelPolicies: [
+  const row = engineRow({ auto: false, modelPolicies: [
     { provider: "main", model: "route-a", thresholdRatio: 0.55, summarizationProvider: "exact-provider", summarizationModel: "exact-model" }
   ] });
   live.applyLive({ summarizationProvider: "cheap", summarizationModel: "cheap/small" });
@@ -255,7 +255,7 @@ test("the pair moves nothing else: not the conversation model, not the vector ro
   assert.equal(policy.summarizationModel, "exact-model");
   assert.equal(row.state.resolved.summarizationProvider, "cheap");
   // Nothing else moved.
-  assert.equal(row.state.resolved.thresholdRatio, before.thresholdRatio);
+  assert.deepEqual(row.state.resolved.contextThresholdRatios, before.contextThresholdRatios);
   assert.equal(row.state.resolved.auto, false);
   assert.equal(live.overlayFor("vector").vectorModel, undefined, "the embedding model is not part of this write");
   row.off();
@@ -267,7 +267,7 @@ test("a refused value leaves the pair exactly as it was", () => {
   live.applyLive({ summarizationProvider: "p", summarizationModel: "m" });
   // A bad value elsewhere in the patch must not commit this one: the write is
   // two-phase, and the pair does not get a special case.
-  assert.throws(() => live.applyLive({ summarizationProvider: "q", summarizationModel: "n", thresholdRatio: 5 }), /thresholdRatio/u);
+  assert.throws(() => live.applyLive({ summarizationProvider: "q", summarizationModel: "n", contextThresholdRatios: { below128k: 5, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 } }), /contextThresholdRatios/u);
   assert.equal(row.state.resolved.summarizationProvider, "p", "the accepting key did not move");
   assert.equal(live.overlayFor("compaction").summarizationProvider, "p", "and nothing was persisted over it");
   // A half pair never reaches the endpoint from this form, and the resolver still
@@ -505,7 +505,7 @@ test("a half pair never reaches the wire", async () => {
   // saving is refused as a whole, so the operator fixes the pair first.
   const partial = mountConfigView({}, keys);
   partial.call(radio("custom"), undefined, "custom radio");
-  partial.call(byId("lcmi-thresholdRatio"), { target: { value: "0.6" } }, "threshold input");
+  partial.call(byId("lcmi-contextThresholdRatios"), { target: { value: "{\"below128k\":0.6,\"from128kTo256k\":0.6,\"from256kTo512k\":0.6,\"from512k\":0.75}" } }, "threshold JSON input");
   await partial.call(saveButton, undefined, "save");
   assert.deepEqual(partial.posted, [], "the invalid pair blocks the whole write");
 });

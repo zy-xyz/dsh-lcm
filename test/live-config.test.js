@@ -54,22 +54,22 @@ test("every hot key names a real config key, on exactly one surface", async () =
 test("a patch reaches every row on its surface and persists", () => {
   const tool = consumer("tool", "vector", { vectorConcurrency: 4 });
   const command = consumer("command", "vector", { vectorConcurrency: 4 });
-  const engine = consumer("engine", "compaction", { thresholdRatio: 0.75 }, {
-    thresholdRatio: (value) => { if (!(value > 0 && value < 1)) throw new Error("thresholdRatio must be in (0,1)"); }
+  const engine = consumer("engine", "compaction", { contextThresholdRatios: { below128k: 0.75, from128kTo256k: 0.75, from256kTo512k: 0.75, from512k: 0.75 } }, {
+    contextThresholdRatios: (value) => { if (!value || value.below128k <= 0 || value.below128k > 1) throw new Error("contextThresholdRatios invalid"); }
   });
   const offs = [tool.register(), command.register(), engine.register()];
 
-  live.applyLive({ vectorConcurrency: 19, thresholdRatio: 0.8 });
+  live.applyLive({ vectorConcurrency: 19, contextThresholdRatios: { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 } });
 
   // Both rows on the surface move together: routing to only the first registered
   // row would leave the other serving the old fan-out.
   assert.equal(tool.state.vectorConcurrency, 19);
   assert.equal(command.state.vectorConcurrency, 19);
-  assert.equal(engine.state.thresholdRatio, 0.8);
+  assert.equal(engine.state.contextThresholdRatios.below128k, 0.8);
 
   const stored = JSON.parse(fs.readFileSync(path.join(home, "lcm-live.json"), "utf8"));
   assert.deepEqual(stored.vector, { vectorConcurrency: 19 });
-  assert.deepEqual(stored.compaction, { thresholdRatio: 0.8 });
+  assert.deepEqual(stored.compaction.contextThresholdRatios, { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 });
   for (const off of offs) off();
 });
 
@@ -78,15 +78,15 @@ test("a refused value changes nothing, not even the rows that accepted", () => {
   // did not create, so the state it starts from is "no overrides".
   fs.rmSync(path.join(home, "lcm-live.json"), { force: true });
   const tool = consumer("tool", "vector", { vectorConcurrency: 4 });
-  const engine = consumer("engine", "compaction", { thresholdRatio: 0.75 }, {
-    thresholdRatio: (value) => { if (!(value > 0 && value < 1)) throw new Error("thresholdRatio must be in (0,1)"); }
+  const engine = consumer("engine", "compaction", { contextThresholdRatios: { below128k: 0.75, from128kTo256k: 0.75, from256kTo512k: 0.75, from512k: 0.75 } }, {
+    contextThresholdRatios: (value) => { if (!value || value.below128k <= 0 || value.below128k > 1) throw new Error("contextThresholdRatios invalid"); }
   });
   const offs = [tool.register(), engine.register()];
-  try { live.applyLive({ vectorConcurrency: 19, thresholdRatio: 2 }); assert.fail("should have thrown"); }
-  catch (error) { assert.match(String(error.message), /thresholdRatio/u); }
+  try { live.applyLive({ vectorConcurrency: 19, contextThresholdRatios: { below128k: 2, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 } }); assert.fail("should have thrown"); }
+  catch (error) { assert.match(String(error.message), /contextThresholdRatios/u); }
   // The vector row validated fine, but the write is two-phase: nothing commits.
   assert.equal(tool.state.vectorConcurrency, 4, "the accepting row must not have moved");
-  assert.equal(engine.state.thresholdRatio, 0.75);
+  assert.equal(engine.state.contextThresholdRatios.below128k, 0.75);
   assert.equal(fs.existsSync(path.join(home, "lcm-live.json")), false, "nothing is persisted");
   for (const off of offs) off();
 });
@@ -207,9 +207,9 @@ test("retention exclusivity survives both a boot and a live patch", async () => 
   assert.equal(liveWins.retainRatio, 0.01);
   assert.equal(liveWins.retainTokens, undefined);
 
-  const untouched = resolveConfig(mergeCompactionConfig({ retainRatio: 0.05, thresholdRatio: 0.7 }, { thresholdRatio: 0.8 }));
+  const untouched = resolveConfig(mergeCompactionConfig({ retainRatio: 0.05 }, { contextThresholdRatios: { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 } }));
   assert.equal(untouched.retainRatio, 0.05);
-  assert.equal(untouched.thresholdRatio, 0.8);
+  assert.equal(untouched.contextThresholdRatios.below128k, 0.8);
 });
 
 
@@ -299,7 +299,7 @@ test("no field's explanation describes a different field", async () => {
     vectorCacheDir: /缓存/,
     vectorApiKeyEnv: /环境变量|变量名/,
     condensationFanin: /合并|扇入/,
-    thresholdRatio: /触发|阈值|比例/,
+    contextThresholdRatios: /触发|阈值|比例/,
     summaryFloorTokens: /下限|不得低于/,
     checkpointCap: /上限|不得高于/,
     stallCooldownMs: /冷却|等多久/

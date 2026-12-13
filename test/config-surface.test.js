@@ -35,7 +35,7 @@ const skipSemver = semver === null;
 
 /** A valid value for every config key, deliberately NON-default where it matters. */
 const FULL_CONFIG = {
-  thresholdRatio: 0.7,
+  contextThresholdRatios: { below128k: 0.7, from128kTo256k: 0.7, from256kTo512k: 0.7, from512k: 0.7 },
   headroomTokens: 32768,
   retainRatio: 0.125,
   summarizationProvider: "summary-provider",
@@ -171,7 +171,7 @@ test("every peer range accepts the installed prerelease", { skip: skipSemver }, 
   assert.deepEqual(unsatisfied, []);
 });
 
-test("every dsh peer range admits both a future stable and a future patch prerelease", { skip: skipSemver }, () => {
+test("every dsh peer range admits legacy versions and the exact RC1 target", { skip: skipSemver }, () => {
   // Two properties, and the second one is the trap the marketplace guide names:
   //
   //   1. the range must not become a prerelease-only pin — 0.2.5 is the shape of
@@ -182,16 +182,18 @@ test("every dsh peer range admits both a future stable and a future patch prerel
   //      `^0.2.2-0` accepts 0.2.2-rc.1 and then rejects 0.2.3-rc.1. That is an
   //      ERESOLVE for every user on the next harness patch, which is why the
   //      range enumerates tuples instead.
+  //   3. RC1 compatibility is exact: rc.2 and stable 0.3.0 stay excluded
+  //      until those APIs are independently verified.
   const pkg = JSON.parse(readPackageJson());
   const dshPeers = Object.entries(pkg.peerDependencies).filter(([name]) => name.startsWith("@deepseek-ai/dsh-"));
   assert.ok(dshPeers.length > 0, "this test is meaningless with no dsh peers");
   const broken = [];
   for (const [name, range] of dshPeers) {
-    for (const probe of ["0.2.5", "0.2.3-rc.1", "0.2.4-rc.1"]) {
+    for (const probe of ["0.2.5", "0.2.3-rc.1", "0.2.4-rc.1", "0.3.0-rc.1"]) {
       if (!semver.satisfies(probe, range)) broken.push(`${name} ${range} rejects ${probe}`);
     }
     // And it must still refuse what it cannot support.
-    for (const probe of ["0.1.7-rc.2", "0.3.0-rc.1"]) {
+    for (const probe of ["0.1.7-rc.2", "0.3.0-rc.2", "0.3.0"]) {
       if (semver.satisfies(probe, range)) broken.push(`${name} ${range} wrongly accepts ${probe}`);
     }
   }
@@ -221,7 +223,7 @@ function readPackageJson(name) {
  * depends on which code path reads the configuration.
  */
 const KEY_SAMPLES = {
-  thresholdRatio: { config: { thresholdRatio: 0.7 }, bad: { thresholdRatio: "0.7" } },
+  contextThresholdRatios: { config: { contextThresholdRatios: { below128k: 0.7, from128kTo256k: 0.7, from256kTo512k: 0.7, from512k: 0.7 } }, bad: { contextThresholdRatios: "0.7" } },
   headroomTokens: { config: { headroomTokens: 4096 }, bad: { headroomTokens: 4096.5 } },
   retainRatio: { config: { retainRatio: 0.125 }, bad: { retainRatio: "0.125" } },
   retainTokens: { config: { retainTokens: 4096 }, bad: { retainTokens: "4096" } },
@@ -282,6 +284,13 @@ const KEY_SAMPLES = {
   debug: { config: { debug: true }, bad: { debug: "yes" } },
   debugLogPath: { config: { debugLogPath: "/tmp/lcm-surface.log" }, bad: { debugLogPath: false } },
   vectorEnabled: { config: { vectorEnabled: true }, bad: { vectorEnabled: 1 } },
+  vectorStoreBackend: { config: { vectorStoreBackend: "redis" }, bad: { vectorStoreBackend: "memcached" } },
+  vectorReadCache: { config: { vectorReadCache: "redis" }, bad: { vectorReadCache: "memcached" } },
+  vectorRedisUrlEnv: { config: { vectorRedisUrlEnv: "TEST_REDIS_URL" }, bad: { vectorRedisUrlEnv: 4 } },
+  vectorRedisMaxEntries: { config: { vectorRedisMaxEntries: 512 }, bad: { vectorRedisMaxEntries: 0 } },
+  vectorRedisMaxBytes: { config: { vectorRedisMaxBytes: 1024*1024 }, bad: { vectorRedisMaxBytes: 0 } },
+  vectorRedisTtlMs: { config: { vectorRedisTtlMs: 30000 }, bad: { vectorRedisTtlMs: 0 } },
+  vectorRedisTimeoutMs: { config: { vectorRedisTimeoutMs: 20 }, bad: { vectorRedisTimeoutMs: 0 } },
   vectorBaseUrl: { config: { vectorBaseUrl: "http://127.0.0.1:1234/v1" }, bad: { vectorBaseUrl: 12 } },
   vectorModel: { config: { vectorModel: "embed-model" }, bad: { vectorModel: 12 } },
   vectorDim: { config: { vectorDim: 1024 }, bad: { vectorDim: 0 } },

@@ -150,6 +150,14 @@ const Config = z.object({
   // The vector block: read by /lcm-embed, inert on a `search` row. `vectorApiKeyEnv`
   // is a variable NAME, so "" is legal (it means "send no Authorization header").
   vectorEnabled: z.boolean(),
+  vectorStoreBackend: z.union([z.const("sqlite"), z.const("redis")]),
+  vectorReadCache: z.union([z.const("off"), z.const("redis")]),
+  vectorRedisUrlEnv: z.string().min(1),
+  vectorRedisMaxEntries: z.number().step(1).min(1),
+  vectorRedisMaxBytes: z.number().step(1).min(1),
+  vectorRedisTtlMs: z.number().step(1).min(1),
+  vectorRedisTimeoutMs: z.number().step(1).min(1),
+
   vectorBaseUrl: z.string().min(1),
   vectorModel: z.string().min(1),
   vectorDim: z.number().step(1).min(1),
@@ -521,11 +529,15 @@ async function cacheWindowOf(cfg, session) {
   if (session === undefined || session === null) return { candidates: 0, cached: 0, pending: 0 };
   const { items } = collectVectorItems(session, { events: cfg.candidateLimit, tokens: cfg.candidateTokens });
   const cache = vectorCache(cfg);
-  let cached = 0;
-  for (const item of items) {
-    if (await cache.get(String(item.text ?? "").slice(0, VECTOR_TEXT_LIMIT)) !== null) cached += 1;
+  try {
+    let cached = 0;
+    for (const item of items) {
+      if (await cache.get(String(item.text ?? "").slice(0, VECTOR_TEXT_LIMIT)) !== null) cached += 1;
+    }
+    return { candidates: items.length, cached, pending: items.length - cached };
+  } finally {
+    await cache.close();
   }
-  return { candidates: items.length, cached, pending: items.length - cached };
 }
 
 /**
@@ -588,6 +600,7 @@ async function embedBackfill(session, cfg, options = {}) {
   // ~150 000 texts, and the awaits alone dominated the slice: measured on the live
   // host the maintenance chain held 1.1 cores while writing three rows a minute. The
   // panel made the same switch earlier (144 096 lookups 15.9 s -> one SELECT 504 ms).
+  try {
   const known = await cache.knownIds();
   const pendingAll = [];
   let alreadyCached = 0;
@@ -707,6 +720,9 @@ async function embedBackfill(session, cfg, options = {}) {
   // maintenance caller logs the reason, and a reason that only exists in a string
   // nobody parses is a reason nobody sees.
   return { report: { ...report, stopped }, text: renderEmbedBackfill(cfg, candidates.length, pending.length, report, cache.dir, stopped) };
+  } finally {
+    await cache.close();
+  }
 }
 
 /** Render one backfill report. */

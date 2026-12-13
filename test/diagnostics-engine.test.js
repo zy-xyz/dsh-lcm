@@ -28,7 +28,7 @@ test("T70-6 the pressure chain reaches the structured log with or without a sess
   new TokenMeter(ctx, {});
   const dir = mkdtempSync(path.join(tmpdir(), "lcm-t70-log-"));
   process.env.DSH_HOME = dir;
-  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, thresholdRatio: 0.55, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, contextThresholdRatios: { below128k: 0.55, from128kTo256k: 0.55, from256kTo512k: 0.55, from512k: 0.55 }, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
   const session = Session.create("t70-sess", [
     { type: "system/message", seq: 0, time: 1, data: { turn: 1, step: 1, message: H.llm.createSystemMessage("sys") }, surfaceOp: "append" },
     { type: "request/header", seq: 1, time: 2, data: { header: { config: { provider: "p", model: "m", maxTokens: 4096 } }, reason: "initial" } },
@@ -76,7 +76,7 @@ test("T72-1 a durability latch is visible in the STRUCTURED chain, not only the 
   ctx.provide("sessions");
   ctx.set("sessions", { flush: async () => { if (failing) throw new Error("simulated storage outage"); } });
   new TokenMeter(ctx, {});
-  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, thresholdRatio: 0.55, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, contextThresholdRatios: { below128k: 0.55, from128kTo256k: 0.55, from256kTo512k: 0.55, from512k: 0.55 }, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
   const session = Session.create("t72-latch", [
     { type: "system/message", seq: 0, time: 1, data: { turn: 1, step: 1, message: H.llm.createSystemMessage("sys") }, surfaceOp: "append" },
     { type: "request/header", seq: 1, time: 2, data: { header: { config: { provider: "p", model: "m", maxTokens: 4096 } }, reason: "initial" } }
@@ -102,7 +102,7 @@ test("T74-1 every terminal phase is joinable by decisionId", { skip }, async () 
   ctx.provide("sessions");
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
-  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, thresholdRatio: 0.55, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, contextThresholdRatios: { below128k: 0.55, from128kTo256k: 0.55, from256kTo512k: 0.55, from512k: 0.55 }, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
   const { readLogs } = await import("../src/log-store.js");
   const phases = ["done", "yielded", "stalled", "no-range", "invalidated", "cancelled", "error"];
   const seen = [];
@@ -134,7 +134,7 @@ test("T74-2 a settled job with no decision is marked unavailable, not given a ne
   ctx.provide("sessions");
   ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
-  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, thresholdRatio: 0.55, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, contextThresholdRatios: { below128k: 0.55, from128kTo256k: 0.55, from256kTo512k: 0.55, from512k: 0.55 }, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
   const session = Session.create("t74-nodecision", [
     { type: "system/message", seq: 0, time: 1, data: { turn: 1, step: 1, message: H.llm.createSystemMessage("sys") }, surfaceOp: "append" },
     { type: "request/header", seq: 1, time: 2, data: { header: { config: { provider: "p", model: "m", maxTokens: 4096 } }, reason: "initial" } }
@@ -155,7 +155,7 @@ test("T74-3 failed probes are bounded and every latch row joins a decision", { s
   ctx.provide("sessions");
   ctx.set("sessions", { flush: async () => { if (failing) throw new Error("outage: Authorization: Bearer abc123def456ghi789"); } });
   new TokenMeter(ctx, {});
-  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, thresholdRatio: 0.55, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
+  const engine = new LcmCompactionEngine(ctx, { auto: false, retainTokens: 32768, contextThresholdRatios: { below128k: 0.55, from128kTo256k: 0.55, from256kTo512k: 0.55, from512k: 0.55 }, leafSpanTokens: 24000, summaryFloorTokens: 2000, checkpointCap: 2000, idleCompact: false });
   const session = Session.create("t74-probe", [
     { type: "system/message", seq: 0, time: 1, data: { turn: 1, step: 1, message: H.llm.createSystemMessage("sys") }, surfaceOp: "append" },
     { type: "request/header", seq: 1, time: 2, data: { header: { config: { provider: "p", model: "m", maxTokens: 4096 } }, reason: "initial" } }

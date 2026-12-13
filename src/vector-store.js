@@ -80,7 +80,8 @@ function ensureSchema(db) {
       registered_at TEXT,
       active INTEGER DEFAULT 1,
       archived_at TEXT NULL,
-      data_version INTEGER NOT NULL DEFAULT 0
+      data_version INTEGER NOT NULL DEFAULT 0,
+      cache_generation INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE INDEX IF NOT EXISTS idx_lcm_embedding_profile_model
@@ -93,6 +94,7 @@ function ensureSchema(db) {
       embedded_at TEXT,
       source_token_count INTEGER,
       archived INTEGER DEFAULT 0,
+      cache_epoch INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(embedded_id, identity_hash)
     );
 
@@ -112,6 +114,10 @@ function ensureSchema(db) {
       value TEXT
     );
   `);
+  const profileColumns = new Set(db.prepare("PRAGMA table_info(lcm_embedding_profile)").all().map((row) => String(row.name)));
+  if (!profileColumns.has("cache_generation")) db.exec("ALTER TABLE lcm_embedding_profile ADD COLUMN cache_generation INTEGER NOT NULL DEFAULT 0");
+  const metaColumns = new Set(db.prepare("PRAGMA table_info(lcm_embedding_meta)").all().map((row) => String(row.name)));
+  if (!metaColumns.has("cache_epoch")) db.exec("ALTER TABLE lcm_embedding_meta ADD COLUMN cache_epoch INTEGER NOT NULL DEFAULT 0");
   db.prepare("INSERT OR IGNORE INTO lcm_embedding_state(key, value) VALUES ('schema_version', ?)").run(String(SCHEMA_VERSION));
 }
 
@@ -174,14 +180,22 @@ export function writeVector(store, text, vector, tokenCount) {
       "INSERT INTO lcm_embedding_vectors(embedded_id, identity_hash, vec) VALUES (?, ?, ?) ON CONFLICT(embedded_id, identity_hash) DO UPDATE SET vec = excluded.vec"
     ).run(embeddedId, store.identity, bytes);
     store.db.prepare(
-      "INSERT INTO lcm_embedding_meta(embedded_id, embedded_kind, identity_hash, embedded_at, source_token_count, archived) VALUES (?, 'text', ?, ?, ?, 0) ON CONFLICT(embedded_id, identity_hash) DO UPDATE SET embedded_at = excluded.embedded_at"
+      "INSERT INTO lcm_embedding_meta(embedded_id, embedded_kind, identity_hash, embedded_at, source_token_count, archived, cache_epoch) VALUES (?, 'text', ?, ?, ?, 0, 1) ON CONFLICT(embedded_id, identity_hash) DO UPDATE SET embedded_at = excluded.embedded_at, cache_epoch = lcm_embedding_meta.cache_epoch + 1"
     ).run(embeddedId, store.identity, new Date().toISOString(), tokenCount ?? null);
     store.db.prepare("UPDATE lcm_embedding_profile SET data_version = data_version + 1 WHERE identity_hash = ?").run(store.identity);
+    const epoch = vectorEpoch(store, embeddedId);
     store.db.exec("COMMIT");
+    return epoch;
   } catch (error) {
     store.db.exec("ROLLBACK");
     throw error;
   }
+}
+
+/** Cache token: per-row epoch plus profile generation, both cheap indexed probes. */
+export function vectorEpoch(store, embeddedId) {
+  const row = store.db.prepare("SELECT p.cache_generation AS generation, COALESCE(m.cache_epoch, 0) AS epoch FROM lcm_embedding_profile p LEFT JOIN lcm_embedding_meta m ON m.identity_hash = p.identity_hash AND m.embedded_id = ? WHERE p.identity_hash = ?").get(String(embeddedId), store.identity);
+  return row === undefined ? "-1:0" : String(row.generation) + ":" + String(row.epoch);
 }
 
 /**

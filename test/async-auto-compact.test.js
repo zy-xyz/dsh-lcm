@@ -78,7 +78,7 @@ function world({ turns = 12, id, events, extraConfig = {}, gated = true } = {}) 
   new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, {
     auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400,
-    summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001,
+    summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 },
     // The idle-gap sweep is a DIFFERENT path (cold-prefix recovery) and would win the
     // turn synchronously; this file is about the ordinary soft crossing.
     idleCompact: false,
@@ -223,7 +223,7 @@ test("a stuck leaf fails the batch alone and the next pass still prepares", { sk
   new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, {
     auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400,
-    summaryFloorTokens: 64, checkpointCap: 512, thresholdRatio: 0.001, idleCompact: false,
+    summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }, idleCompact: false,
     thresholdFullSweep: true, fullSweepTargetShare: 1, fullSweepMaxSeconds: 1
   });
   const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
@@ -239,7 +239,7 @@ test("a stuck leaf fails the batch alone and the next pass still prepares", { sk
 });
 
 test("the emergency overflow path stays synchronous and safe", { skip }, async () => {
-  const w = world({ turns: 12, gated: false, extraConfig: { retainTokens: 1, thresholdRatio: 0.001 } });
+  const w = world({ turns: 12, gated: false, extraConfig: { retainTokens: 1, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }} });
   const result = await w.engine.compactIfNeeded(w.agent, "context-overflow", undefined);
   assert.notEqual(result, null, "overflow still compacts before the request is admitted");
   assert.ok(w.session.log.filter((event) => event.type === "compaction/start").length >= 1, "and it wrote a transaction");

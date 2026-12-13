@@ -192,7 +192,7 @@ function world(opts = {}) {
   const window = Math.max(0, measurement.totalTokens - retain);
   const config = harness.resolveConfig({
     auto: false,
-    thresholdRatio: opts.thresholdRatio ?? 0.01,
+    contextThresholdRatios: { below128k: opts.thresholdRatio ?? 0.01, from128kTo256k: opts.thresholdRatio ?? 0.01, from256kTo512k: opts.thresholdRatio ?? 0.01, from512k: opts.thresholdRatio ?? 0.01 },
     headroomTokens: 1000,
     retainTokens: retain,
     summaryFloorTokens: 256,
@@ -354,7 +354,7 @@ test('a window that only fits two leaves is planned as two, not padded', { skip 
   const windowTokens = probe.measurement.totalTokens - probe.config.retainTokens;
   // A threshold of 0.015 x 400 000 = 6 000 sits above one leaf (window / 2) and below
   // the session, so BOTH planned leaves are needed to reach the target.
-  const w = world({ barrierWidth: 2, thresholdRatio: 0.015, config: { leafSpanTokens: Math.floor(windowTokens / 2) } });
+  const w = world({ barrierWidth: 2, contextThresholdRatios: { below128k: 0.015, from128kTo256k: 0.015, from256kTo512k: 0.015, from512k: 0.015 }, config: { leafSpanTokens: Math.floor(windowTokens / 2) } });
   const ranges = planOf(w, 4);
   assert.equal(ranges.length, 2, 'the planner returns what fits, never a padded batch');
 

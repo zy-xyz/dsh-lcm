@@ -45,7 +45,7 @@ function presetTree() {
       group: true,
       isolate: { compaction: true, toolResultPruner: true },
       config: [
-        { id: "compaction-basic", name: BASIC, config: { thresholdRatio: 0.8 } },
+        { id: "compaction-basic", name: BASIC, config: { contextThresholdRatios: { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.8 }} },
         { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" },
         {
           id: "tool-result-pruner",
@@ -121,7 +121,7 @@ test("replaces basic with lcm inside a nested compaction group, keeping command-
   const group = out.find((row) => row.id === "compaction");
   // The basic row's tuned config rides along: this engine accepts every basic
   // key with the same meaning, so dropping it would silently retune a preset.
-  assert.deepEqual(group.config[0], { ...LCM_ROW, config: { thresholdRatio: 0.8 } });
+  assert.deepEqual(group.config[0], { ...LCM_ROW, config: { contextThresholdRatios: { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.8 }} });
   // The rest of the group survives untouched, config included.
   assert.deepEqual(group.config[1], { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" });
   assert.deepEqual(group.config[2], {
@@ -198,13 +198,13 @@ test("the replacement row keeps the basic row's config and disabled flag", () =>
       name: "cordis:group",
       group: true,
       config: [
-        { id: "compaction-basic", name: BASIC, config: { thresholdRatio: 0.7, retainTokens: 5000 }, disabled: true },
+        { id: "compaction-basic", name: BASIC, config: { contextThresholdRatios: { below128k: 0.7, from128kTo256k: 0.7, from256kTo512k: 0.7, from512k: 0.7 }, retainTokens: 5000 }, disabled: true },
         { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" }
       ]
     }
   ]);
   assert.deepEqual(out[0].config, [
-    { id: "compaction-lcm", name: "dsh-lcm", config: { thresholdRatio: 0.7, retainTokens: 5000 }, disabled: true },
+    { id: "compaction-lcm", name: "dsh-lcm", config: { contextThresholdRatios: { below128k: 0.7, from128kTo256k: 0.7, from256kTo512k: 0.7, from512k: 0.7 }, retainTokens: 5000 }, disabled: true },
     { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" }
   ]);
 });
@@ -235,7 +235,7 @@ test("a group that already carries compaction-lcm is merged, never given a secon
       name: "cordis:group",
       group: true,
       config: [
-        { id: "compaction-basic", name: BASIC, config: { thresholdRatio: 0.7, retainTokens: 5000 } },
+        { id: "compaction-basic", name: BASIC, config: { contextThresholdRatios: { below128k: 0.7, from128kTo256k: 0.7, from256kTo512k: 0.7, from512k: 0.7 }, retainTokens: 5000 } },
         { id: "compaction-lcm", name: "dsh-lcm", config: { summaryRatio: 0.2 } },
         { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" }
       ]
@@ -248,7 +248,7 @@ test("a group that already carries compaction-lcm is merged, never given a secon
   assert.deepEqual(rows[0], {
     id: "compaction-lcm",
     name: "dsh-lcm",
-    config: { thresholdRatio: 0.7, retainTokens: 5000, summaryRatio: 0.2 }
+    config: { contextThresholdRatios: { below128k: 0.7, from128kTo256k: 0.7, from256kTo512k: 0.7, from512k: 0.7 }, retainTokens: 5000, summaryRatio: 0.2 }
   });
   assert.deepEqual(rows[1], { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" });
 });
@@ -275,12 +275,12 @@ test("two basic rows in one group collapse into a single lcm row", () => {
       name: "cordis:group",
       group: true,
       config: [
-        { id: "compaction-basic", name: BASIC, config: { thresholdRatio: 0.6 } },
+        { id: "compaction-basic", name: BASIC, config: { contextThresholdRatios: { below128k: 0.6, from128kTo256k: 0.6, from256kTo512k: 0.6, from512k: 0.6 }} },
         { id: "compaction-basic-copy", name: BASIC, config: { retainTokens: 4000 } }
       ]
     }
   ]);
-  assert.deepEqual(out[0].config, [{ ...LCM_ROW, config: { thresholdRatio: 0.6 } }]);
+  assert.deepEqual(out[0].config, [{ ...LCM_ROW, config: { contextThresholdRatios: { below128k: 0.6, from128kTo256k: 0.6, from256kTo512k: 0.6, from512k: 0.6 }} }]);
 });
 
 // -- defect 3: telemetry names the entry ------------------------------------
@@ -309,7 +309,7 @@ test("middleware rewrites the resolved config and records coverage", () => {
 
   assert.deepEqual(out.plugins.find((row) => row.id === "compaction").config[0], {
     ...LCM_ROW,
-    config: { thresholdRatio: 0.8 }
+    config: { contextThresholdRatios: { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.8 }}
   });
   assert.deepEqual(dshLcmCompactionGateTelemetry(), {
     covered: [{ entry: PRESET, rows: 1 }],
@@ -364,7 +364,7 @@ test("sweep force-re-resolves a preset that resolved before the middleware was l
   // the live middleware instead of short-circuiting on a deep-equal no-op.
   assert.deepEqual(call.options.config.plugins.find((row) => row.id === "compaction").config[0], {
     ...LCM_ROW,
-    config: { thresholdRatio: 0.8 }
+    config: { contextThresholdRatios: { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.8 }}
   });
   assert.deepEqual(dshLcmCompactionGateTelemetry(), {
     covered: [{ entry: PRESET, rows: 1 }],

@@ -117,7 +117,7 @@ test("the pinned sweep clocks are the ones this release documents", () => {
       `${key} is pinned to ${value} in the patch but ${defaults[key]} is the shipped default; an explicit patch value wins and the default becomes dead code`);
   }
   // And the pair must still be coherent: the target has to fit the budget.
-  const threshold = Math.floor(Math.min(1000000 * defaults.thresholdRatio, 1000000 - defaults.maxTokens - defaults.headroomTokens));
+  const threshold = Math.floor(Math.min(1000000 * defaults.contextThresholdRatios.from512k, 1000000 - defaults.maxTokens - defaults.headroomTokens));
   const target = Math.floor(threshold * pinned.fullSweepTargetShare);
   const leaves = Math.floor((pinned.fullSweepMaxSeconds - pinned.fullSweepReserveSeconds) / 32.3);
   assert.ok(target <= leaves * 21479,
