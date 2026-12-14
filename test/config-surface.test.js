@@ -200,7 +200,7 @@ test("every peer range accepts the installed prerelease", { skip: skipSemver }, 
   assert.deepEqual(unsatisfied, []);
 });
 
-test("every dsh peer range admits legacy versions and the exact RC1 target", { skip: skipSemver }, () => {
+test("every dsh peer range admits legacy versions and exact supported RC1/RC2 targets", { skip: skipSemver }, () => {
   // Two properties, and the second one is the trap the marketplace guide names:
   //
   //   1. the range must not become a prerelease-only pin — 0.2.5 is the shape of
@@ -211,18 +211,18 @@ test("every dsh peer range admits legacy versions and the exact RC1 target", { s
   //      `^0.2.2-0` accepts 0.2.2-rc.1 and then rejects 0.2.3-rc.1. That is an
   //      ERESOLVE for every user on the next harness patch, which is why the
   //      range enumerates tuples instead.
-  //   3. RC1 compatibility is exact: rc.2 and stable 0.3.0 stay excluded
-  //      until those APIs are independently verified.
+  //   3. RC targets are explicit: RC1 and RC2 are admitted only after their
+  //      API compatibility has been independently verified; stable 0.3.0 stays excluded.
   const pkg = JSON.parse(readPackageJson());
   const dshPeers = Object.entries(pkg.peerDependencies).filter(([name]) => name.startsWith("@deepseek-ai/dsh-"));
   assert.ok(dshPeers.length > 0, "this test is meaningless with no dsh peers");
   const broken = [];
   for (const [name, range] of dshPeers) {
-    for (const probe of ["0.2.5", "0.2.3-rc.1", "0.2.4-rc.1", "0.3.0-rc.1"]) {
+    for (const probe of ["0.2.5", "0.2.3-rc.1", "0.2.4-rc.1", "0.3.0-rc.1", "0.3.0-rc.2"]) {
       if (!semver.satisfies(probe, range)) broken.push(`${name} ${range} rejects ${probe}`);
     }
     // And it must still refuse what it cannot support.
-    for (const probe of ["0.1.7-rc.2", "0.3.0-rc.2", "0.3.0"]) {
+    for (const probe of ["0.1.7-rc.2", "0.3.0-rc.3", "0.3.0"]) {
       if (semver.satisfies(probe, range)) broken.push(`${name} ${range} wrongly accepts ${probe}`);
     }
   }

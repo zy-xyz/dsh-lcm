@@ -3,16 +3,39 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const toolsManifest = JSON.parse(readFileSync(new URL("../node_modules/@deepseek-ai/dsh-tools/package.json", import.meta.url), "utf8"));
-const isRc1 = toolsManifest.version === "0.3.0-rc.1";
+const SUPPORTED_RCS = ["0.3.0-rc.1", "0.3.0-rc.2"];
+const isSupportedRc = SUPPORTED_RCS.includes(toolsManifest.version);
+const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+const RC_PEERS = [
+  "@deepseek-ai/dsh-compaction",
+  "@deepseek-ai/dsh-llm",
+  "@deepseek-ai/dsh-session",
+  "@deepseek-ai/dsh-token-meter",
+  "@deepseek-ai/dsh-tools",
+  "@deepseek-ai/dsh-util-values"
+];
+const PRE_RC_RANGE = ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0";
 
-test("RC1 production APIs load plugin modules and schema", { skip: !isRc1 }, async () => {
-  const [{ default: Engine }, toolModule, dshTools, { HarnessError }, session, toolsPipeline] = await Promise.all([
+test("each supported RC peer retains the old range and admits both verified RC targets", () => {
+  assert.ok(isSupportedRc, `unsupported DSH RC fixture: ${toolsManifest.version}`);
+  for (const peer of RC_PEERS) {
+    const installed = JSON.parse(readFileSync(new URL(`../node_modules/${peer}/package.json`, import.meta.url), "utf8"));
+    assert.equal(installed.version, toolsManifest.version, `${peer} matches the installed RC fixture`);
+    assert.equal(manifest.peerDependencies[peer], `${PRE_RC_RANGE} || 0.3.0-rc.1 || 0.3.0-rc.2`, `${peer} supported peer tuple`);
+  }
+});
+
+test("RC1/RC2 production APIs load plugin modules and schema", { skip: !isSupportedRc }, async () => {
+  const [{ default: Engine }, toolModule, dshTools, llm, session, toolsPipeline, compaction, tokenMeter, utilValues] = await Promise.all([
     import("../src/index.js"),
     import("../src/tool.js"),
     import("@deepseek-ai/dsh-tools"),
     import("@deepseek-ai/dsh-llm"),
     import("@deepseek-ai/dsh-session"),
-    import("@deepseek-ai/dsh-tools/pipeline")
+    import("@deepseek-ai/dsh-tools/pipeline"),
+    import("@deepseek-ai/dsh-compaction"),
+    import("@deepseek-ai/dsh-token-meter"),
+    import("@deepseek-ai/dsh-util-values")
   ]);
   await import("../src/search.js");
 
@@ -21,6 +44,15 @@ test("RC1 production APIs load plugin modules and schema", { skip: !isRc1 }, asy
   assert.doesNotThrow(() => Engine.Config({}));
   assert.throws(() => Engine.Config({ contextThresholdRatios: { below128k: "bad" } }));
   assert.equal(typeof session.isSurfaceEligibleType, "function");
+  assert.equal(typeof compaction.CompactionEngine, "function");
+  assert.equal(typeof compaction.toolPairingBalancedAfter, "function");
+  assert.equal(typeof llm.createUserMessage, "function");
+  assert.equal(typeof llm.LlmError, "function");
+  const { HarnessError } = llm;
+  assert.equal(typeof tokenMeter.TokenMeter, "function");
+  assert.equal(typeof utilValues.assertNever, "function");
+  assert.equal(typeof utilValues.deepFreeze, "function");
+  assert.equal(typeof dshTools.defineTool, "function");
   const tool = toolModule.defineRecallTool(toolModule.resolveConfig({}), "lcm_expand");
   assert.equal(tool.name, "lcm_expand");
   assert.equal(tool.parameters.type, "object");
@@ -33,7 +65,7 @@ test("RC1 production APIs load plugin modules and schema", { skip: !isRc1 }, asy
   assert.equal(officialNative, toolsPipeline.NativeToolRegistry, "official Native preset re-exports the package registry class");
 });
 
-test("RC1 compat contributions follow the host-selected Native and PTC roots", { skip: !isRc1 }, async () => {
+test("RC1/RC2 compat contributions follow the host-selected Native and PTC roots", { skip: !isSupportedRc }, async () => {
   const [{ Context }, { ToolsService }, { NativeToolRegistry }, { PtcToolRegistry }, { defineTool }, { registerToolCompat }] = await Promise.all([
     import("@deepseek-ai/cordis"),
     import("@deepseek-ai/dsh-tools"),
@@ -44,7 +76,7 @@ test("RC1 compat contributions follow the host-selected Native and PTC roots", {
   ]);
   const tool = defineTool({
     name: "lcm_fixture",
-    description: "RC1 registry contract fixture",
+    description: "RC1/RC2 registry contract fixture",
     parameters: { value: { type: "string", required: true } },
     output: {
       schema: { type: "object", additionalProperties: false, properties: { value: { type: "string", required: true } } },
