@@ -224,36 +224,48 @@ function mergeRow(existing, basic) {
  * silently discard one of two same-id configs. Further basic rows in the same
  * list collapse into the one migrated row, for the same reason.
  * @param {readonly unknown[]} rows the group's children.
- * @returns {{ rows: readonly unknown[], replaced: number }} the SAME array when
+ * @returns {{ rows: readonly unknown[], replaced: number, changed: boolean }}
+ *   the SAME array when
  *   nothing matched.
  */
+function isOfficialCompactRow(row) {
+  return isLeafRow(row) && (row.id === "command-compact" || row.name === "@deepseek-ai/dsh-command-compact");
+}
+
 function rewriteGroupChildren(rows) {
   const basicIndexes = [];
+  let hasLcm = false;
   for (let index = 0; index < rows.length; index += 1) {
     if (isBasicRow(rows[index])) basicIndexes.push(index);
+    if (isLcmRow(rows[index])) hasLcm = true;
   }
-  if (basicIndexes.length === 0) return { rows, replaced: 0 };
+  if (basicIndexes.length === 0 && !hasLcm) return { rows, replaced: 0, changed: false };
   const basics = new Set(basicIndexes);
-  const first = rows[basicIndexes[0]];
+  const first = basicIndexes.length > 0 ? rows[basicIndexes[0]] : undefined;
   const targetIndex = rows.findIndex((row, index) => !basics.has(index) && isLcmRow(row));
   const out = [];
+  let changed = basicIndexes.length > 0;
   for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
     if (basics.has(index)) {
-      // Merge into the existing row, or migrate the FIRST basic row in place
-      // and drop any duplicate behind it.
-      if (targetIndex < 0 && index === basicIndexes[0]) out.push(migrateRow(rows[index]));
+      if (targetIndex < 0 && index === basicIndexes[0]) out.push(migrateRow(row));
       continue;
     }
-    out.push(index === targetIndex ? mergeRow(rows[index], first) : rows[index]);
+    let next = row;
+    if (index === targetIndex && first !== undefined) next = mergeRow(row, first);
+    if (isOfficialCompactRow(next) && next.disabled !== true) next = { ...next, disabled: true };
+    if (next !== row) changed = true;
+    out.push(next);
   }
-  return { rows: out, replaced: basicIndexes.length };
+  return { rows: changed ? out : rows, replaced: basicIndexes.length, changed };
 }
 
 /**
  * Rewrite one row list. `insideGroup` is the whole rule: only rows nested in a
  * group are eligible, so a host-plane `compaction-basic` row (which the bundle
  * patch handles with `disabled: true`) is never touched here.
- * @returns {{ rows: readonly unknown[], replaced: number }} the SAME array when
+ * @returns {{ rows: readonly unknown[], replaced: number, changed: boolean }}
+ *   the SAME array when
  *   nothing changed, so callers can keep object identity.
  */
 function rewriteRows(rows, insideGroup) {
@@ -262,22 +274,22 @@ function rewriteRows(rows, insideGroup) {
   const expanded = rows.map((row) => {
     if (!isGroupRow(row)) return row;
     const child = rewriteRows(row.config, true);
-    if (child.replaced === 0) return row;
+    if (!child.changed) return row;
     replaced += child.replaced;
     changed = true;
     return { ...row, config: child.rows };
   });
   if (insideGroup) {
     const swapped = rewriteGroupChildren(expanded);
-    if (swapped.replaced > 0) return { rows: swapped.rows, replaced: replaced + swapped.replaced };
+    if (swapped.changed) return { rows: swapped.rows, replaced: replaced + swapped.replaced, changed: true };
   }
-  return { rows: changed ? expanded : rows, replaced };
+  return { rows: changed ? expanded : rows, replaced, changed };
 }
 
 /**
  * Replace every nested @deepseek-ai/dsh-compaction-basic row with the LCM row,
- * leaving the rest of each compaction group (command-compact,
- * tool-result-pruner and their config) exactly as shipped.
+ * and disable the official command only in that compaction group.
+ * Other children, including tool-result-pruner and its config, remain unchanged.
  *
  * Pure: returns detached copies along the changed paths and never mutates the
  * input rows — a resolved config may be shared with other consumers. Returns
@@ -309,10 +321,10 @@ function stalledPresetEntries(loader) {
     const effective = entry.fiber?.effectiveConfig;
     // Not resolved yet: its own activation runs the live middleware.
     if (!Array.isArray(effective?.plugins)) continue;
-    if (rewriteRows(effective.plugins, false).replaced === 0) continue;
+    if (!rewriteRows(effective.plugins, false).changed) continue;
     const config = entry.options.config;
-    const { rows, replaced } = rewriteRows(config?.plugins ?? [], false);
-    if (replaced === 0) continue;
+    const { rows, replaced, changed } = rewriteRows(config?.plugins ?? [], false);
+    if (!changed) continue;
     stalled.push({ entry, config, plugins: rows, replaced });
   }
   return stalled;
@@ -394,8 +406,8 @@ export function registerCompactionGate(ctx) {
       // Match STRUCTURALLY: any entry whose config nests a compaction group.
       // Unrelated entries keep their resolved config object identity.
       if (!Array.isArray(config.plugins)) return resolved;
-      const { rows, replaced } = rewriteRows(config.plugins, false);
-      if (replaced === 0) return resolved;
+      const { rows, replaced, changed } = rewriteRows(config.plugins, false);
+      if (!changed) return resolved;
       const entryName = entryNameOf(fiber);
       noteGateCoverage(entryName.slice(0, 120), replaced, entryName === DSH_AGENT_PRESET_PACKAGE);
       return { ...config, plugins: rows };

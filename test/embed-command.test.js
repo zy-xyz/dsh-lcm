@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { apply, buildEmbedStatus, defineEmbedCommand, embedBackfill, resolveConfig } from "../src/command.js";
+import { apply, buildEmbedStatus, defineCompactCommand, defineEmbedCommand, embedBackfill, resolveConfig } from "../src/command.js";
 
 /** Read one JSON request body. */
 function readJson(request) {
@@ -233,22 +233,53 @@ test("the window is what the model cannot read, and empty text is dropped", asyn
   }
 });
 
-test("the module's two rows mount disjoint command sets", () => {
+test("the two rows register one compact handler and otherwise disjoint command sets", async () => {
   const record = () => {
-    const names = [];
+    const definitions = [];
     return {
-      names,
-      commands: { register: (definition) => { names.push(definition.name); return () => {}; } },
+      definitions,
+      names: [],
+      compaction: { requestBackgroundCompaction: async () => ({ accepted: true, status: "queued", sessionId: "session-1" }) },
+      commands: { register: (definition) => { definitions.push(definition); return () => {}; } },
       effect: (callback) => callback()
     };
   };
   const search = record();
   apply(search, {});
-  assert.deepEqual(search.names, ["lcm-search", "lcm-status", "recall"]);
+  assert.deepEqual(search.definitions.map((definition) => definition.name), ["compact", "lcm-search", "lcm-status", "recall"]);
   const embed = record();
   apply(embed, { commandSet: "embed", vectorEnabled: false });
-  assert.deepEqual(embed.names, ["lcm-embed"], "a duplicate name would abort the second row");
+  assert.deepEqual(embed.definitions.map((definition) => definition.name), ["lcm-embed"], "the embed row cannot duplicate /compact");
+  assert.equal([...search.definitions, ...embed.definitions].filter((definition) => definition.name === "compact").length, 1);
   assert.equal(defineEmbedCommand(resolveConfig({})).name, "lcm-embed");
+
+  const { Context } = await import("@deepseek-ai/cordis");
+  const root = new Context();
+  const rootCalls = [];
+  root.provide("compaction");
+  root.set("compaction", { requestBackgroundCompaction: async (...args) => {
+    rootCalls.push(args);
+    return { accepted: true, status: "queued", sessionId: "session-root" };
+  } });
+  const scoped = root.isolate("compaction");
+  const scopedCalls = [];
+  scoped.provide("compaction");
+  scoped.set("compaction", { requestBackgroundCompaction: async (...args) => {
+    scopedCalls.push(args);
+    return { accepted: true, status: "queued", sessionId: "session-1" };
+  } });
+  const handler = defineCompactCommand().handler;
+  const agent = { session: { id: "session-1" }, ctx: scoped };
+  const signal = new AbortController().signal;
+  const invalid = await handler({ rawInput: "now", agent, signal, commandId: "cmd-bad" });
+  assert.equal(invalid.kind, "error");
+  assert.equal(invalid.text, "Usage: /compact (no arguments)");
+  assert.equal(scopedCalls.length, 0, "invalid input must not enqueue a background request");
+  const result = await handler({ rawInput: "", agent, signal, commandId: "cmd-1" });
+  assert.deepEqual(scopedCalls, [[agent, signal, "cmd-1"]], "forward the exact target, cancellation signal, and command identity");
+  assert.equal(rootCalls.length, 0, "the host compaction service must not receive a preset-scoped agent");
+  assert.equal(result.kind, "success");
+  assert.match(result.text, /preparation accepted.*session-1/u);
 });
 
 test("the command's argument grammar is enforced, not guessed", async () => {

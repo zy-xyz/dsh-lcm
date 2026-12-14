@@ -1,0 +1,8 @@
+{"type":"turn/start","data":{"turn":1},"seq":0,"time":1790000000000}
+{"type":"request/header","data":{"header":{"config":{"provider":"test-transport","model":"test-model","maxTokens":256}},"reason":"initial"},"seq":1,"time":1790000000001}
+{"type":"step/start","data":{"turn":1,"step":1},"seq":2,"time":1790000000002}
+{"type":"system/message","data":{"turn":1,"step":1,"message":{"role":"system","content":[{"type":"text","text":"isolated dsh-lcm integration system message"}],"source":{"kind":"system-prompt"},"id":"9ff09ba3-aa8e-4795-80d5-d0979224d3b0"}},"seq":3,"time":1790000000003,"surfaceOp":"append"}
+{"type":"user/message","data":{"content":[{"type":"text","text":"original integration fixture content"}],"source":{"kind":"user"},"role":"user","id":"a2da88ef-7d3c-4439-a9a0-f096c43ec57d"},"seq":4,"time":1790000000004,"surfaceOp":"append"}
+{"type":"assistant/message","data":{"turn":1,"step":1,"message":{"role":"assistant","content":[{"type":"text","text":"fixture assistant response"}],"source":{"kind":"model","provider":"test-transport","model":"test-model"},"id":"764ebd2d-1612-48dd-88c8-08ff507f8566"},"stream":[]},"seq":5,"time":1790000000005,"surfaceOp":"append"}
+{"type":"step/end","data":{"turn":1,"step":1},"seq":6,"time":1790000000006}
+{"type":"turn/end","data":{"turn":1,"reason":{"kind":"completed"}},"seq":7,"time":1790000000007}

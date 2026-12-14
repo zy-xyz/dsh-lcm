@@ -11,6 +11,7 @@
  * Skips when the package is not installed (outside a dsh profile).
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -79,4 +80,31 @@ test("the basic fixture is the installed backend's instruction, byte for byte", 
   // The fixture carries a three-line banner that the prompt builder prepends.
   const fixture = fs.readFileSync(fixturePath, "utf8").replace(/^\s*=== INSTRUCTION ===\s*\n/, "").trim();
   assert.equal(fixture, real.trim(), "basic fixture drifted from the installed instruction");
+});
+
+test("basic instruction provenance pins RC1 and preserves historical inputs and results", () => {
+  const root = path.join(here, "..");
+  const metadata = JSON.parse(fs.readFileSync(path.join(root, "bench/fixtures/basic-instruction.metadata.json"), "utf8"));
+  const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  const current = fs.readFileSync(path.join(root, metadata.current.path));
+  const archived = fs.readFileSync(path.join(root, metadata.historical.path));
+  assert.equal(metadata.source.package, "@deepseek-ai/dsh-compaction-basic");
+  assert.equal(metadata.source.version, "0.3.0-rc.1");
+  assert.equal(sha256(current), metadata.current.fileSha256);
+  assert.equal(sha256(current.toString("utf8").trim()), metadata.current.instructionSha256);
+  assert.equal(sha256(archived), metadata.historical.fileSha256);
+  const oldPrompt = archived.toString("utf8").replace(/^\s*=== INSTRUCTION ===\s*\n/, "").trim();
+  assert.equal(sha256(oldPrompt), metadata.historical.instructionSha256);
+  assert.notEqual(metadata.current.instructionSha256, metadata.historical.instructionSha256);
+  for (const result of metadata.historical.results) {
+    assert.equal(sha256(fs.readFileSync(path.join(root, result.path))), result.sha256, result.path + " must remain a historical result");
+  }
+  const entry = findPackage();
+  if (entry !== null) {
+    const version = JSON.parse(fs.readFileSync(path.join(path.dirname(entry), "../package.json"), "utf8")).version;
+    assert.equal(version, metadata.source.version, "review fixture provenance before another backend upgrade");
+    const real = extractReal(entry);
+    assert.notEqual(real, null, "the pinned RC1 instruction must remain extractable");
+    assert.equal(current.toString("utf8"), real, "the RC1 snapshot includes exact source trailing whitespace");
+  }
 });

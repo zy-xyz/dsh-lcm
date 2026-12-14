@@ -28,8 +28,9 @@
 #
 #     name: @deepseek-ai/dsh-compaction-basic -> { id: compaction-lcm, name: dsh-lcm }
 #
-# `command-compact`, `tool-result-pruner` and their config are left exactly as
-# shipped. The match is STRUCTURAL — on the row's `name`, never on its `id` —
+# The official `command-compact` row is disabled so the LCM command can dispatch
+# to the target agent's scoped engine; `tool-result-pruner` and its config remain
+# as shipped. Engine matching is STRUCTURAL — on the row's `name`, not its `id` —
 # so shipped presets need no restatement, upstream preset updates keep working,
 # and a profile that renames rows still resolves to the same package.
 #
@@ -215,6 +216,13 @@
 # profile only worked because @deepseek-ai/dsh-web-app happens to set
 # `disabled: true` on this same row; a profile without that bundle had nothing.
 - id: compaction-basic
+  disabled: true
+
+# Host plane: disable the root command row so it cannot shadow dsh-lcm's
+# registration there. Preset rows are resolved dynamically inside each preset's
+# internal/config scope and are not covered by this root patch; gate/index.js
+# disables command-compact in that resolved compaction group.
+- id: command-compact
   disabled: true
 
 # ── preset plane ──────────────────────────────────────────────────────────

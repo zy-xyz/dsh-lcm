@@ -50,7 +50,7 @@ export const HOT_KEYS = Object.freeze([
     surface: "compaction",
     type: "json",
     label: "按上下文容量分档的压缩触发比例",
-    desc: "完整 JSON 对象，必须含 below128k、from128kTo256k、from256kTo512k、from512k 四项，比例均须在 (0,1]。K=1000；默认值依次为 0.8、0.8、0.8、0.75。区间为 [0,128000)、[128000,256000)、[256000,512000)、[512000,∞)；超过 1,000,000 token 仍沿用末档。modelPolicies 的精确 provider/model thresholdRatio 优先。"
+    desc: "JSON 对象，可含 below128k、from128kTo256k、from256kTo512k、from512k 四项；缺失档位按默认值补齐，显式比例均须在 (0,1]。K=1000；默认值依次为 0.8、0.8、0.8、0.75。区间为 [0,128000)、[128000,256000)、[256000,512000)、[512000,∞)；超过 1,000,000 token 仍沿用末档。modelPolicies 的精确 provider/model thresholdRatio 优先。"
   },
   {
     key: "retainRatio",

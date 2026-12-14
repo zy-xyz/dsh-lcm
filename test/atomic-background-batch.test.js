@@ -32,7 +32,7 @@ import path from "node:path";
 process.env.DSH_HOME = mkdtempSync(path.join(tmpdir(), "lcm-atomic-batch-"));
 
 // Import failures must fail this integration suite instead of silently skipping it.
-const { Session, SessionStore } = await import('@deepseek-ai/dsh-session');
+const { SessionFixture: Session, SessionStore } = await import('./rc1-session-fixture.js');
 const { createUserMessage, createAssistantMessage, createSystemMessage, createDeveloperMessage, LlmError } = await import('@deepseek-ai/dsh-llm');
 const { Context } = await import('@deepseek-ai/cordis');
 const { TokenMeter } = await import('@deepseek-ai/dsh-token-meter');
@@ -148,6 +148,261 @@ function world({ turns = 12, leafConcurrency = 4, gated = false, failIndexes = n
 const summaries = (session) => session.log.filter((e) => e.type === "compaction/summary");
 const starts = (session) => session.log.filter((e) => e.type === "compaction/start");
 const surface = (session) => session.log.filter((e) => e.type === "user/message" && e.surfaceOp?.op === "replace");
+
+test("explicit manual request prepares below threshold with auto off and only publishes at the owned boundary", async () => {
+  const w = world({ turns: 12, leafConcurrency: 4, contextWindow: 100_000, extraConfig: {
+    auto: false,
+    contextThresholdRatios: { below128k: 0.9, from128kTo256k: 0.9, from256kTo512k: 0.9, from512k: 0.9 }
+  } });
+  const before = [...w.session.surface.nodes];
+  w.agent.inbox.hasPending = true;
+  w.engine.compactNow = () => { throw new Error("manual background API must not call compactNow"); };
+  const receipt = await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-command-1");
+  assert.deepEqual(receipt, { accepted: true, status: "queued", sessionId: w.session.id, commandId: "manual-command-1" });
+  assert.equal(await w.awaitReady(), true, "the request bypasses auto=false and the high threshold");
+  const job = w.job();
+  assert.equal(job.manual, true);
+  assert.equal(job.sourceCommandId, "manual-command-1");
+  assert.equal(job.floorTokens, 0, "manual intent drains all compactable ranges rather than one pressure share");
+  assert.equal(job.targetTokens, w.ctx.tokenMeter.measure(w.session).totalTokens,
+    "manual target covers the complete measured surface, independent of fullSweepTargetShare");
+  const duplicate = await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-command-2");
+  assert.equal(duplicate.commandId, "manual-command-1", "same-session requests coalesce onto the active job identity");
+  assert.equal(w.batchAppends(), 0, "preparation never publishes surface events");
+  assert.deepEqual([...w.session.surface.nodes], before);
+  const preStep = async () => await w.ctx.waterfall("agent/pre-step", {
+    agent: w.agent, messages: [], signal: new AbortController().signal
+  }, () => Promise.resolve({ kind: "enter", messages: [] }));
+  await preStep();
+  assert.equal(w.batchAppends(), 0, "pending inbox blocks publication through the real pre-step listener");
+  w.agent.inbox.hasPending = false;
+  await preStep();
+  assert.equal(w.batchAppends(), 1, "auto=false still installs the manual-only owned pre-step listener");
+  assert.equal(w.batchAppends(), 1, "the ready batch uses one atomic append");
+  assert.equal(w.flushes(), 1, "one flush follows the single append");
+  for (const event of w.session.log.filter((entry) => ["compaction/start", "compaction/summary", "compaction/end"].includes(entry.type))) {
+    assert.equal(event.data.sourceCommandId, "manual-command-1", event.type + " keeps the command identity");
+  }
+  assert.ok(surface(w.session).every((event) => (event.data?.message?.source?.sourceCommandId ?? event.data?.source?.sourceCommandId) === "manual-command-1"),
+    "replacement checkpoints carry the same durable command identity");
+});
+
+test("manual boundary identity refusal is terminal and carries command identity", async () => {
+  const w = world({ turns: 12, extraConfig: { auto: false } });
+  const rows = [];
+  const log = w.engine.logCompaction.bind(w.engine);
+  w.engine.logCompaction = (...args) => { rows.push(args[4]); return log(...args); };
+  await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-stale-1");
+  assert.equal(await w.awaitReady(), true);
+  w.session.requestHeader = () => ({ config: { provider: "moved-provider", model: "moved-model" }, tools: [] });
+  await assert.rejects(w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal));
+  assert.equal(w.engine.backgroundJobs.has(w.session.id), false, "identity failure settles the manual job");
+  assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false, "identity failure clears only its request");
+  const refusal = rows.find((row) => row?.phase === "batch-commit-refused");
+  assert.equal(refusal?.terminal, true);
+  assert.equal(refusal?.sourceCommandId, "manual-stale-1");
+  assert.equal(w.batchAppends(), 0, "stale batch did not publish");
+});
+
+test("manual batch persistence failure latches, discards batch, and ends command job", async () => {
+  const w = world({ turns: 12, failFlush: true, extraConfig: { auto: false } });
+  const rows = [];
+  const log = w.engine.logCompaction.bind(w.engine);
+  w.engine.logCompaction = (...args) => { rows.push(args[4]); return log(...args); };
+  await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-disk-1");
+  assert.equal(await w.awaitReady(), true);
+  const leaves = w.job().atomicBatch.bodies.length;
+  await assert.rejects(w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal));
+  assert.equal(w.engine._flushLatched(w.agent), true, "failed flush arms the fail-closed latch");
+  assert.equal(w.engine.backgroundJobs.has(w.session.id), false, "uncertain in-memory append is never replayed");
+  assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false, "command identity reaches a terminal record");
+  const terminal = rows.find((row) => row?.phase === "error" && row?.durable === false);
+  assert.equal(terminal?.sourceCommandId, "manual-disk-1");
+  assert.equal(w.batchAppends(), 1, "append happened once before failed durability checkpoint");
+  assert.equal(w.session.log.filter((event) => event.type === "compaction/summary").length, leaves,
+    "the complete in-memory batch remains appended but is not retried");
+});
+
+test("manual boundary without a proactive spec settles its associated job", async () => {
+  const w = world({ turns: 12, extraConfig: { auto: false } });
+  const rows = [];
+  const log = w.engine.logCompaction.bind(w.engine);
+  w.engine.logCompaction = (...args) => { rows.push(args[4]); return log(...args); };
+  await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-no-spec-1");
+  assert.equal(await w.awaitReady(), true);
+  w.engine._proactiveSpec = async () => undefined;
+  assert.equal(await w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal), null);
+  assert.equal(w.engine.backgroundJobs.has(w.session.id), false, "manual job is not orphaned when spec is unavailable");
+  assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false);
+  assert.ok(rows.some((row) => row?.phase === "error" && row?.reasonCode === "SPEC_UNAVAILABLE" && row?.sourceCommandId === "manual-no-spec-1"));
+});
+
+test("disposing during manual route metadata resolution terminates a no-job accepted request once", async () => {
+  const w = world({ turns: 12, extraConfig: { auto: false } });
+  let releaseInfo;
+  w.ctx.llm.resolveModelInfo = () => new Promise((resolve) => { releaseInfo = () => resolve({ context: { contextWindow: 20_000 }, defaultMaxTokens: 4096 }); });
+  const rows = [];
+  const log = w.engine.logCompaction.bind(w.engine);
+  w.engine.logCompaction = (...args) => { rows.push(args[4]); return log(...args); };
+  const accepted = await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-dispose-1");
+  assert.equal(accepted.status, "queued");
+  for (let spin = 0; spin < 100 && releaseInfo === undefined; spin += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(typeof releaseInfo, "function", "background runner reached route metadata await");
+  assert.equal(w.engine.backgroundJobs.has(w.session.id), false, "no job exists while metadata is pending");
+  w.engine._cancelBackgroundJobs("test disposal", { close: true });
+  releaseInfo();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const terminal = rows.filter((row) => row?.phase === "cancelled" && row?.sourceCommandId === "manual-dispose-1");
+  assert.equal(terminal.length, 1, "accepted request receives exactly one disposal terminal");
+  assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false);
+  assert.equal(w.engine.backgroundJobs.has(w.session.id), false);
+});
+
+test("failing a manual request settles only its associated job", async () => {
+  const w = world({ turns: 12, extraConfig: { auto: false } });
+  const rows = [];
+  const log = w.engine.logCompaction.bind(w.engine);
+  w.engine.logCompaction = (...args) => { rows.push(args[4]); return log(...args); };
+  await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-owned-job-1");
+  assert.equal(await w.awaitReady(), true);
+  const request = w.engine.manualBackgroundRequests.get(w.session.id);
+  w.engine._failManualBackgroundRequest(w.agent, request, "forced failure");
+  assert.equal(w.engine.backgroundJobs.has(w.session.id), false, "associated manual job is aborted and settled");
+  assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false);
+  const terminal = rows.find((row) => row?.phase === "error" && row?.sourceCommandId === "manual-owned-job-1");
+  assert.ok(terminal);
+});
+
+test("manual route metadata rejection ends once without runner re-entry for auto on/off", async (t) => {
+  for (const auto of [false, true]) await t.test("auto=" + auto, async () => {
+    const w = world({ turns: 12, extraConfig: { auto } });
+    w.ctx.llm.resolveModelInfo = async () => { throw new Error("metadata unavailable"); };
+    const rows = [];
+    const log = w.engine.logCompaction.bind(w.engine);
+    w.engine.logCompaction = (...args) => { rows.push(args[4]); return log(...args); };
+    const accepted = await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-meta-fail-" + auto);
+    assert.equal(accepted.status, "queued");
+    for (let spin = 0; spin < 100 && w.engine.manualBackgroundRequests.has(w.session.id); spin += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(rows.filter((row) => row?.terminal === true && row?.sourceCommandId === "manual-meta-fail-" + auto).length, 1);
+    assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false);
+    assert.equal(w.engine.backgroundJobs.has(w.session.id), false);
+    assert.equal(w.engine.backgroundPasses.has(w.session.id), false);
+  });
+});
+
+test("unexpected manual preparation throw settles created job for auto on/off", async (t) => {
+  for (const auto of [false, true]) await t.test("auto=" + auto, async () => {
+    const w = world({ turns: 12, extraConfig: { auto } });
+    const rows = [];
+    const log = w.engine.logCompaction.bind(w.engine);
+    w.engine.logCompaction = (...args) => { rows.push(args[4]); return log(...args); };
+    w.engine.prepareAtomicBatch = async () => { throw new Error("unexpected preparation failure"); };
+    const accepted = await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-prep-throw-" + auto);
+    assert.equal(accepted.status, "queued");
+    for (let spin = 0; spin < 100 && w.engine.manualBackgroundRequests.has(w.session.id); spin += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false);
+    assert.equal(w.engine.backgroundJobs.has(w.session.id), false, "associated job is aborted and settled");
+    assert.equal(w.engine.backgroundPasses.has(w.session.id), false);
+    assert.ok(rows.some((row) => row?.phase === "error" && row?.sourceCommandId === "manual-prep-throw-" + auto));
+  });
+});
+
+test("late metadata rejection from request A cannot fail replacement request B", async () => {
+  const w = world({ turns: 12, extraConfig: { auto: false } });
+  let rejectA;
+  let calls = 0;
+  w.ctx.llm.resolveModelInfo = () => {
+    calls += 1;
+    if (calls === 1) return new Promise((_, reject) => { rejectA = reject; });
+    return Promise.resolve({ context: { contextWindow: 20_000 }, defaultMaxTokens: 4096 });
+  };
+  const rows = [];
+  const log = w.engine.logCompaction.bind(w.engine);
+  w.engine.logCompaction = (...args) => { rows.push(args[4]); return log(...args); };
+  await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-request-A");
+  for (let spin = 0; spin < 100 && rejectA === undefined; spin += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(typeof rejectA, "function");
+  const requestA = w.engine.manualBackgroundRequests.get(w.session.id);
+  w.engine._failManualBackgroundRequest(w.agent, requestA, "replace A");
+  await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-request-B");
+  const requestB = w.engine.manualBackgroundRequests.get(w.session.id);
+  assert.notEqual(requestB, requestA);
+  rejectA(new Error("late A metadata failure"));
+  let ready = false;
+  for (let spin = 0; spin < 600 && !ready; spin += 1) {
+    ready = w.job()?.atomicBatch !== undefined;
+    if (!ready) await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(ready, true, "runner handoff allows B to finish preparation");
+  assert.equal(w.engine.manualBackgroundRequests.get(w.session.id), requestB, "A rejection does not clear B");
+  assert.equal(rows.some((row) => row?.sourceCommandId === "manual-request-B" && row?.reason === "late A metadata failure"), false);
+});
+
+test("manual pre-step probes recovered flush latch before accepting a new request", async () => {
+  const w = world({ turns: 12, failFlush: true, extraConfig: { auto: false } });
+  await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-latch-old");
+  assert.equal(await w.awaitReady(), true);
+  await assert.rejects(w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal));
+  assert.equal(w.engine.backgroundJobs.has(w.session.id), false);
+  assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false);
+  assert.equal(w.batchAppends(), 1, "failed commit appended one complete batch before latch");
+  w.ctx.sessions.flush = async () => {};
+  await w.ctx.waterfall("agent/pre-step", {
+    agent: w.agent, messages: [], signal: new AbortController().signal
+  }, () => Promise.resolve({ kind: "enter", messages: [] }));
+  assert.equal(w.engine._flushLatched(w.agent), false, "manual-only listener probes latch without pending request");
+  const accepted = await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-latch-new");
+  assert.equal(accepted.status, "queued", "fresh command can be accepted after durable recovery");
+  assert.equal(await w.awaitReady(), true);
+  assert.equal(w.batchAppends(), 1, "the uncertain old batch is not replayed");
+});
+
+test("the UI request signal is detached after acceptance", async () => {
+  const w = world({ turns: 12, gated: true, extraConfig: { auto: false } });
+  const controller = new AbortController();
+  const accepted = await w.engine.requestBackgroundCompaction(w.agent, controller.signal, "manual-detach-1");
+  assert.equal(accepted.status, "queued");
+  for (let spin = 0; spin < 200 && w.state.inFlight === 0; spin += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(w.state.inFlight > 0, "manual preparation started");
+  controller.abort(new Error("UI request ended"));
+  assert.ok(w.engine.manualBackgroundRequests.has(w.session.id), "accepted background work does not bind the transient UI signal");
+  w.releaseAll();
+  let ready = false;
+  for (let spin = 0; spin < 600 && !ready; spin += 1) {
+    ready = w.job()?.atomicBatch !== undefined;
+    if (!ready) { w.releaseAll(); await new Promise((resolve) => setTimeout(resolve, 5)); }
+  }
+  assert.equal(ready, true, "preparation survives request-signal abort");
+  assert.equal(w.batchAppends(), 0, "detached preparation remains off-surface");
+});
+
+test("a manual request with no target fails terminally and leaves no coalescing state", async () => {
+  const w = world({ turns: 12, extraConfig: { auto: false } });
+  w.session.requestHeader = () => ({ config: undefined, tools: [] });
+  const rows = [];
+  const log = w.engine.logCompaction.bind(w.engine);
+  w.engine.logCompaction = (...args) => { rows.push(args[4]); return log(...args); };
+  const accepted = await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-no-route");
+  assert.equal(accepted.status, "queued");
+  for (let spin = 0; spin < 50 && w.engine.manualBackgroundRequests.has(w.session.id); spin += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false);
+  assert.ok(rows.some((row) => row?.phase === "request-failed" && row?.sourceCommandId === "manual-no-route"));
+});
+
+test("a manual pass with no compactable ranges settles done and clears its request", async () => {
+  const w = world({ turns: 0, extraConfig: { auto: false } });
+  const rows = [];
+  const log = w.engine.logCompaction.bind(w.engine);
+  w.engine.logCompaction = (...args) => { rows.push(args[4]); return log(...args); };
+  const receipt = await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-empty-1");
+  assert.equal(receipt.status, "queued");
+  for (let spin = 0; spin < 100 && w.engine.manualBackgroundRequests.has(w.session.id); spin += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false, "the empty pass does not permanently coalesce later requests");
+  assert.ok(rows.some((row) => row?.phase === "done" && row?.reached === true && row?.sourceCommandId === "manual-empty-1"),
+    "no ranges is the full-pass terminal, not a synthetic floor=0 success");
+  assert.equal(w.batchAppends(), 0, "an empty pass never publishes");
+});
 
 test("a deferred crossing prepares at least two windows with zero surface change, then commits the whole round at one boundary", async () => {
   const w = world({ turns: 12, leafConcurrency: 4 });
@@ -333,7 +588,7 @@ test("late summarization route, stamp and source identity failures emit terminal
       assert.ok(receipt);
       assert.equal(receipt.identityReason, reason);
       assert.equal(receipt.reasonCode, "SPAN_UNSTABLE");
-      assert.equal(receipt.terminal, true);
+      assert.equal(receipt.terminal, false, "automatic identity refusal remains retryable, not a closed job terminal");
       assert.equal(receipt.surfaceUnchanged, true);
       assert.deepEqual(w.session.log, before);
       assert.deepEqual([...w.session.surface.nodes], nodes);

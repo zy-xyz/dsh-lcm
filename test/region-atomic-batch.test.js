@@ -5,7 +5,7 @@ import { preparedLeafKey } from "../src/prep.js";
 
 let H;
 try {
-  const { Session } = await import("@deepseek-ai/dsh-session");
+  const { SessionFixture: Session } = await import("./rc1-session-fixture.js");
   const { createUserMessage, createAssistantMessage, createSystemMessage } = await import("@deepseek-ai/dsh-llm");
   H = { Session, createUserMessage, createAssistantMessage, createSystemMessage };
 } catch { H = null; }

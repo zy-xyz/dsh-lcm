@@ -122,6 +122,35 @@ test("the schema rejects the wrong type for each newly declared key", () => {
   }
 });
 
+test("Loader validation completes omitted threshold tiers through the runtime resolver", () => {
+  const defaults = { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 };
+  const keys = Object.keys(defaults);
+  const samples = [{}, ...Array.from({ length: 16 }, (_, mask) => ({
+    contextThresholdRatios: Object.fromEntries(keys.filter((_, i) => mask & (1 << i)).map((key) => [key, 0.6]))
+  }))];
+  for (const sample of samples) {
+    // This is the same Standard Schema entry point the Cordis Loader uses on boot.
+    const parsed = LcmCompactionEngine.Config["~standard"].validate(sample);
+    assert.equal(parsed.issues, undefined, JSON.stringify(sample));
+    assert.deepEqual(resolveConfig(parsed.value).contextThresholdRatios,
+      { ...defaults, ...sample.contextThresholdRatios });
+    const simplified = LcmCompactionEngine.Config.simplify(parsed.value);
+    assert.deepEqual(resolveConfig(simplified ?? {}).contextThresholdRatios,
+      { ...defaults, ...sample.contextThresholdRatios });
+  }
+  assert.equal(Object.hasOwn(LcmCompactionEngine.Config({}), "contextThresholdRatios"), false,
+    "the schema must not manufacture an empty table for old configs");
+});
+
+test("explicit threshold defaults survive Loader simplify without schema default elision", () => {
+  const explicit = { contextThresholdRatios: { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 } };
+  assert.deepEqual(LcmCompactionEngine.Config.simplify(explicit), explicit);
+  for (const key of Object.keys(explicit.contextThresholdRatios)) {
+    const partial = { contextThresholdRatios: { [key]: explicit.contextThresholdRatios[key] } };
+    assert.deepEqual(LcmCompactionEngine.Config.simplify(partial), partial);
+  }
+});
+
 // ── the one key whose floor is semantic, not numeric ───────────────────────
 
 test("condensationFanin is floored at 2 in both configuration layers", () => {

@@ -18,6 +18,7 @@ import z from "@deepseek-ai/schemastery";
 import { CompactionEngine, ManualCompactionError } from "@deepseek-ai/dsh-compaction";
 import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, LlmError, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { registerToolCompat } from "./tool-compat.js";
+import { compactionForAgent } from "./compaction-owner.js";
 import { assertNever } from "@deepseek-ai/dsh-util-values";
 import { COMPILER_REV, estimateEntryTokens, isCheckpointSource, renderEventBody } from "./compiler.js";
 import { resolveEventAt, sessionEvents } from "./events.js";
@@ -652,7 +653,10 @@ export class LcmCompactionEngine extends CompactionEngine {
       from128kTo256k: thresholdRatioSchema,
       from256kTo512k: thresholdRatioSchema,
       from512k: thresholdRatioSchema
-    }),
+    // Schemastery objects implicitly default to {}. Keep an absent table absent
+    // through Loader validation; config.js supplies all omitted tier defaults.
+    // No numeric schema defaults: simplify() must preserve explicit values.
+    }).default(undefined),
     headroomTokens: headroomTokensSchema,
     retainRatio: retainRatioSchema,
     retainTokens: retainTokensSchema,
@@ -791,6 +795,7 @@ export class LcmCompactionEngine extends CompactionEngine {
    * Both are keyed by `preparedLeafKey`, so they agree about what "the same span" means.
    */
   backgroundJobs = new Map();
+  manualBackgroundRequests = new Map();
   /**
    * Floors a FOREGROUND sweep already committed to and did not reach.
    *
@@ -879,6 +884,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     });
     this.armNightlySweep();
     this._syncAuto();
+    this._manualBoundaryDisposer = this._registerManualBackgroundBoundary();
     this._registerProactiveTool();
     // The panel reaches this row through the live registry: the engine row and the
     // tool row are separate Cordis rows, so a key on one of them has no other way
@@ -897,6 +903,8 @@ export class LcmCompactionEngine extends CompactionEngine {
         // must explicitly revoke them before the old engine can outlive its plugin row.
         return () => {
           this._cancelBackgroundJobs("compaction engine disposed", { close: true });
+          this._manualBoundaryDisposer?.();
+          this._manualBoundaryDisposer = null;
           // A model-requested preparation is a detached model call as well, and its
           // body only lives in memory: report it as interrupted rather than letting a
           // reload erase the fact that it ever existed (the t3 blind spot).
@@ -1115,10 +1123,10 @@ export class LcmCompactionEngine extends CompactionEngine {
    * agent, and without this check all five price it, fold it, and append their own
    * threshold notice (measured: two identical notices 5 ms apart on one session).
    *
-   * The answer comes from the agent's OWN scope: `agent.ctx.get("compaction")` is the
-   * provider the agent will actually use. That returns a traceable Proxy rather than
-   * the instance, so the comparison unwraps `symbols.original` — comparing the raw
-   * proxy is always false, which would quietly turn compaction off everywhere.
+   * The answer comes from the retained preset composition when present, otherwise
+   * the agent's Cordis service realm. RC1 scope parenting does not propagate a
+   * preset's isolate realm to agent.ctx. Service reads may return a traceable Proxy,
+   * so the identity comparison still unwraps `symbols.original`.
    *
    * FAILS CLOSED. An agent with no ctx, a scope with no provider, or a throwing
    * lookup all mean "not mine". There is deliberately no "first engine wins" fallback:
@@ -1128,15 +1136,8 @@ export class LcmCompactionEngine extends CompactionEngine {
    */
   ownsAgent(agent) {
     if (agent === undefined || agent === null) return false;
-    const scope = agent.ctx;
-    if (scope === undefined || scope === null || typeof scope.get !== "function") return false;
     const unwrap = (value) => (value === undefined || value === null ? value : value[symbols.original] ?? value);
-    let provided;
-    try {
-      provided = scope.get("compaction");
-    } catch {
-      return false;
-    }
+    const provided = compactionForAgent(agent);
     if (provided === undefined || provided === null) return false;
     return unwrap(provided) === unwrap(this);
   }
@@ -1234,6 +1235,30 @@ export class LcmCompactionEngine extends CompactionEngine {
       suppressed: entry.suppressed
     });
     return false;
+  }
+
+  _registerManualBackgroundBoundary() {
+    const dispose = this.ctx.on("agent/pre-step", async ({ agent, signal }, next) => {
+      if (this.config.auto === true || !this.ownsAgent(agent)) return next();
+      const sessionId = agent?.session?.id;
+      if (sessionId === undefined) return next();
+      // Always probe a prior durability failure, even after its manual request was
+      // terminally cleared; recovery enables a fresh request, never replays old work.
+      if (await this._flushGate(agent)) return next();
+      if (!this.manualBackgroundRequests.has(sessionId)) return next();
+      try {
+        await this._commitBackgroundAtBoundary(agent, signal);
+      } catch (error) {
+        if (error?.code === "persistence" || error?.cause?.code === "persistence") this._latchFlushFailure(agent.session, error);
+        const job = this.backgroundJobs.get(sessionId);
+        if (job !== undefined) this._settleBackground(agent.session, "manual boundary commit failed", {
+          phase: "error", message: "manual background compaction ended at the pre-step boundary",
+          details: { sourceCommandId: job.sourceCommandId, error: diagnosticField(describeError(error)) }
+        });
+      }
+      return next();
+    });
+    return typeof dispose === "function" ? dispose : () => {};
   }
 
   /**
@@ -1989,7 +2014,40 @@ export class LcmCompactionEngine extends CompactionEngine {
       this._settleBackground({ id }, reason, { phase: "cancelled", details: { layer: "lifecycle" } });
     }
     this.backgroundJobs?.clear();
+    for (const [id, request] of [...(this.manualBackgroundRequests ?? [])]) {
+      if (this.manualBackgroundRequests.get(id) !== request) continue;
+      this._clearManualBackgroundRequest(id, request);
+      this.logCompaction({ id }, "compaction/background", "warn", "manual background request cancelled: " + reason, {
+        mode: "manual", phase: "cancelled", terminal: true, reached: false,
+        sourceCommandId: request.commandId, reasonCode: "ENGINE_LIFECYCLE"
+      });
+    }
     this.pendingFloors?.clear();
+  }
+
+  _clearManualBackgroundRequest(id, expected) {
+    const request = this.manualBackgroundRequests?.get(id);
+    if (request === undefined || (expected !== undefined && request !== expected)) return false;
+    this.manualBackgroundRequests.delete(id);
+    return true;
+  }
+
+  _failManualBackgroundRequest(agent, request, reason) {
+    const session = agent?.session;
+    if (session?.id === undefined || this.manualBackgroundRequests?.get(session.id) !== request) return;
+    const job = this.backgroundJobs?.get(session.id);
+    if (job?.manualRequest === request) {
+      this._settleBackground(session, reason, {
+        phase: "error", message: "manual background request ended: " + reason,
+        details: { sourceCommandId: request.commandId, reasonCode: "MANUAL_REQUEST_UNAVAILABLE" }
+      });
+      return;
+    }
+    this._clearManualBackgroundRequest(session.id, request);
+    this.logCompaction(session, "compaction/background", "warn", "manual background request ended: " + reason, {
+      mode: "manual", phase: "request-failed", terminal: true, reached: false,
+      sourceCommandId: request.commandId, reasonCode: "MANUAL_REQUEST_UNAVAILABLE"
+    });
   }
 
   _settleBackground(session, reason, options = {}) {
@@ -2038,12 +2096,14 @@ export class LcmCompactionEngine extends CompactionEngine {
             failures: job.failures,
             route: job.routeKey,
             stamp: job.stamp,
+            ...(job.sourceCommandId === undefined ? {} : { sourceCommandId: job.sourceCommandId }),
             ...(typeof options.details === "object" && options.details !== null ? options.details : {})
           }
         );
       }
     }
     if (options.keepFloor !== true) this.pendingFloors?.delete(id);
+    if (job?.manualRequest !== undefined) this._clearManualBackgroundRequest(id, job.manualRequest);
     engineDebug(this.config, `background settled (${reason})${options.keepFloor === true ? " floor kept" : ""}`);
   }
 
@@ -2228,7 +2288,15 @@ export class LcmCompactionEngine extends CompactionEngine {
     if (batch === undefined || batch.bodies.length !== batch.plan.length) return null;
     if (signal?.aborted === true || agent?.inbox?.hasPending === true) return null;
     const spec = await this._proactiveSpec(agent);
-    if (spec === undefined) return null;
+    if (spec === undefined) {
+      if (job.manual === true && this.manualBackgroundRequests?.get(session.id) === job.manualRequest) {
+        this._settleBackground(session, "manual boundary has no valid compaction spec", {
+          phase: "error", message: "manual background compaction ended: compaction spec unavailable",
+          details: { sourceCommandId: job.sourceCommandId, reasonCode: "SPEC_UNAVAILABLE" }
+        });
+      }
+      return null;
+    }
     const before = this.ctx.tokenMeter.measure(session).totalTokens;
     try {
       if (this.backgroundJobs?.get(session.id) !== job) return null;
@@ -2254,6 +2322,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         plan: batch.plan, bodies: progressBodies, identity: batch.identity
       }, {
         owner: "current-turn", signal,
+        sourceCommandId: job.manual === true ? job.sourceCommandId : undefined,
         flush: async () => { await this.ctx.sessions.flush(session); }
       });
       const after = this.ctx.tokenMeter.measure(session).totalTokens;
@@ -2270,10 +2339,19 @@ export class LcmCompactionEngine extends CompactionEngine {
       this.logCompaction(session, "compaction/batch", "info", "background atomic batch committed " + results.length + " leaves in one boundary", {
         mode: "background", phase: "batch-commit", decisionId: this.decisionFor(session.id),
         leaves: results.length, reclaimedActualTokens: net, floorTokens: job.floorTokens,
-        spans: batch.plan.map((range) => range.start + "-" + range.end)
+        spans: batch.plan.map((range) => range.start + "-" + range.end),
+        ...(job.sourceCommandId === undefined ? {} : { sourceCommandId: job.sourceCommandId })
       });
-      if (job.done) {
-        this._settleBackground(session, "floor reached", { phase: "done", message: "background job finished: reclaimed " + job.reclaimed + "/" + job.targetTokens + " tokens", details: { tokens: after } });
+      if (job.done && job.manual !== true) {
+        this._settleBackground(session, "floor reached", {
+          phase: "done", message: "background job finished: reclaimed " + job.reclaimed + "/" + job.targetTokens + " tokens",
+          details: { tokens: after }
+        });
+      } else if (job.manual === true && this.manualBackgroundRequests?.get(session.id) === job.manualRequest) {
+        // Each manual batch is published at this safe boundary; start the next
+        // off-surface batch so the planner can drain all remaining compactable ranges.
+        job.manualResumeRequested = true;
+        this._backgroundCompact(agent);
       }
       return results.at(-1) ?? null;
     } catch (error) {
@@ -2282,6 +2360,10 @@ export class LcmCompactionEngine extends CompactionEngine {
         // append(array) already published the complete in-memory batch. Never retry
         // those bodies; after the latch probe, the next plan starts from that surface.
         job.atomicBatch = undefined;
+        if (job.manual === true) this._settleBackground(session, "manual batch durability flush failed", {
+          phase: "error", message: "manual background compaction ended because its batch was not durable",
+          details: { sourceCommandId: job.sourceCommandId, durable: false, reasonCode: "PERSISTENCE" }
+        });
       } else {
         const identityReason = atomicBatchIdentityReason(error);
         if (identityReason !== undefined) {
@@ -2292,9 +2374,14 @@ export class LcmCompactionEngine extends CompactionEngine {
           this.logCompaction(session, "compaction/background", "warn", "background batch refused at commit boundary; no surface update", {
             mode: "background", phase: "batch-commit-refused", decisionId: decisionTag, decisionTag,
             jobTag: objectTag(job), sessionTag: sessionTag(session.id), reasonCode: "SPAN_UNSTABLE",
-            identityReason, terminal: true,
+            identityReason, terminal: job.manual === true,
+            ...(job.sourceCommandId === undefined ? {} : { sourceCommandId: job.sourceCommandId }),
             estimateScope: "batch-unavailable", preEstimateTokens: null, postEstimateTokens: null,
             surfaceUnchanged: true, preparedValidation: "identity-changed"
+          });
+          if (job.manual === true) this._settleBackground(session, "manual batch identity changed at commit boundary", {
+            phase: "invalidated", message: "manual background compaction ended because its source identity changed",
+            details: { sourceCommandId: job.sourceCommandId, identityReason }
           });
         }
       }
@@ -2394,7 +2481,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     // which one the caller's scope pointed at, without the tool arguments, the token or
     // the raw session id. Tags are per-process only, which is all this comparison needs.
     if (!this.ownsAgent(agent)) {
-      const expected = agent?.ctx?.get?.("compaction");
+      const expected = compactionForAgent(agent);
       this.logCompaction(agent?.session, "compaction/tool-rejected", "warn", `lcm_compact refused for a foreign agent: ${action}`,
         {
           sessionTag: sessionTag(agent?.session?.id),
@@ -2583,18 +2670,37 @@ export class LcmCompactionEngine extends CompactionEngine {
     })();
   }
 
+  async requestBackgroundCompaction(agent, signal, commandId) {
+    const session = agent?.session;
+    if (session?.id === undefined || !this.ownsAgent(agent)) return { accepted: false, reason: "not-owner" };
+    if (this.backgroundClosed === true) return { accepted: false, reason: "engine-closed" };
+    if (signal?.aborted === true) return { accepted: false, reason: "aborted" };
+    if (this._flushLatched(agent)) return { accepted: false, reason: "flush-latched" };
+    const prior = this.manualBackgroundRequests.get(session.id);
+    if (prior !== undefined) return { accepted: true, status: "queued", sessionId: session.id, commandId: prior.commandId };
+    const request = { commandId };
+    this.manualBackgroundRequests.set(session.id, request);
+    this._backgroundCompact(agent);
+    return { accepted: true, status: "queued", sessionId: session.id, commandId };
+  }
+
   _backgroundCompact(agent) {
     if (this.backgroundClosed === true) return;
     const session = agent?.session;
     if (session === undefined || session === null) return;
     // Nothing new is priced while the last checkpoint is still memory-only. The probe in
     // the pre-step path lifts this; idle is only a starvation valve, never a resume.
-    if (this._flushLatched(agent)) return;
+    const manualRequest = this.manualBackgroundRequests?.get(session.id);
+    const manual = manualRequest !== undefined;
+    if (this._flushLatched(agent)) {
+      if (manual) this._failManualBackgroundRequest(agent, manualRequest, "durability flush is latched");
+      return;
+    }
     // A MODEL-REQUESTED commit outranks an automatic job, and it runs even with
     // `auto` off: the conversation's owner asked for this one explicitly. The idle
     // gate is the second safe boundary — no turn is open, so the commit takes the
     // `owner: null` shape the background path already proves.
-    if (this.proactive?.hasScheduled(session.id) === true) {
+    if (this.proactive?.hasScheduled(session.id) === true && !manual) {
       this._runScheduledCommit(agent);
       return;
     }
@@ -2602,15 +2708,23 @@ export class LcmCompactionEngine extends CompactionEngine {
     // continuation of an automatic sweep, so `auto` is the switch. The prep switch would
     // be wrong twice over — off by default it would make this path dead, and on it would
     // silently enable a different feature (a speculative cache) that nobody asked for.
-    if (this.config.auto !== true) return;
+    if (this.config.auto !== true && !manual) return;
     // One pass at a time per session; `agent/status` can fire `idle` more than once.
-    if (this.backgroundPasses?.has(session.id) === true) return;
+    if (this.backgroundPasses?.has(session.id) === true) {
+      if (manual) {
+        const runningJob = this.backgroundJobs?.get(session.id);
+        if (runningJob !== undefined) runningJob.manualResumeRequested = true;
+        else manualRequest.resumeRequested = true;
+      }
+      return;
+    }
     this.backgroundPasses?.add(session.id);
     const generation = this.backgroundGeneration ?? 0;
     const owner = {};
     this.backgroundPassOwners ??= new Map();
     this.backgroundPassOwners.set(session.id, owner);
     void (async () => {
+      let attemptManualRequest;
       try {
         // SELF-DRIVING: one idle notification drives the job to its target. The old
         // shape advanced one step per idle signal, which meant one leaf per conversation
@@ -2619,7 +2733,8 @@ export class LcmCompactionEngine extends CompactionEngine {
         // the loop stops the moment it stops making progress.
         for (;;) {
           if (this.backgroundClosed === true || (this.backgroundGeneration ?? 0) !== generation) return;
-          const progressed = await this._backgroundCompactPass(agent, session);
+          attemptManualRequest = this.manualBackgroundRequests?.get(session.id) ?? manualRequest;
+          const progressed = await this._backgroundCompactPass(agent, session, { manualRequest: attemptManualRequest });
           if (this.backgroundClosed === true || (this.backgroundGeneration ?? 0) !== generation) return;
           if (progressed !== true) return;
           if (!this.backgroundJobs?.has(session.id)) return;
@@ -2628,13 +2743,27 @@ export class LcmCompactionEngine extends CompactionEngine {
           await new Promise((resolve) => setImmediate(resolve));
         }
       } catch (error) {
-        // A background pass that cannot price, plan or commit is an ordinary answer to
-        // "is there work?"; it must never become an error the operator has to dismiss.
-        engineDebug(this.config, `background compaction skipped: ${error instanceof Error ? error.message : String(error)}`);
+        const failureMessage = error instanceof Error ? error.message : String(error);
+        const ownsRunner = (this.backgroundGeneration ?? 0) === generation
+          && this.backgroundPassOwners?.get(session.id) === owner;
+        const activeManual = this.manualBackgroundRequests?.get(session.id);
+        if (ownsRunner && attemptManualRequest !== undefined && activeManual === attemptManualRequest) {
+          this._failManualBackgroundRequest(agent, attemptManualRequest, failureMessage);
+        }
+        // Automatic background work retains its established non-terminal logging and retry behavior.
+        engineDebug(this.config, "background compaction skipped: " + failureMessage);
       } finally {
         if (this.backgroundPassOwners?.get(session.id) === owner) {
           this.backgroundPassOwners.delete(session.id);
           this.backgroundPasses?.delete(session.id);
+          const pendingManual = this.manualBackgroundRequests?.get(session.id);
+          const pendingJob = this.backgroundJobs?.get(session.id);
+          const resumeRequested = pendingManual?.resumeRequested === true || pendingJob?.manualResumeRequested === true;
+          if (pendingManual !== undefined && resumeRequested && pendingJob?.atomicBatch === undefined) {
+            pendingManual.resumeRequested = false;
+            if (pendingJob !== undefined) pendingJob.manualResumeRequested = false;
+            this._backgroundCompact(agent);
+          }
         }
       }
     })();
@@ -2696,16 +2825,21 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param session - its session.
    * @returns when there was nothing to do.
    */
-  async _backgroundCompactPass(agent, session) {
+  async _backgroundCompactPass(agent, session, options = {}) {
+    const manualRequest = options.manualRequest ?? this.manualBackgroundRequests?.get(session.id);
     const generation = this.backgroundGeneration ?? 0;
+    const manual = manualRequest !== undefined && this.manualBackgroundRequests?.get(session.id) === manualRequest;
     const lifecycleCurrent = () => this.backgroundClosed !== true
-      && (this.backgroundGeneration ?? 0) === generation && this.config.auto === true;
+      && (this.backgroundGeneration ?? 0) === generation && (manual ? this.manualBackgroundRequests?.get(session.id) === manualRequest : this.config.auto === true);
     if (!lifecycleCurrent()) return false;
     // Inbox activity is not a cancellation condition: preparation only reads selected
     // old spans and keeps generated bodies off-surface until the safe boundary.
     const header = session.requestHeader();
     const target = header?.config;
-    if (target === undefined || target.provider.length === 0 || target.model.length === 0) return;
+    if (target === undefined || target.provider.length === 0 || target.model.length === 0) {
+      if (manual) this._failManualBackgroundRequest(agent, manualRequest, "request route is unavailable");
+      return false;
+    }
     const route = resolveSummarizationTarget(this.config, agent);
     const requestRouteKey = target.provider + "/" + target.model;
     const routeKey = route.provider + "/" + route.model;
@@ -2735,6 +2869,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       job = undefined;
     }
     let owed = this.pendingFloors?.get(session.id);
+    if (!manual && owed?.manual === true) return false;
     if (owed !== undefined && (owed.routeIdentity !== routeIdentity || owed.stamp !== stamp)) {
       this.pendingFloors.delete(session.id);
       engineDebug(this.config, `background floor discarded: its request/summary route or configuration changed (${owed.routeIdentity ?? "unknown"} → ${routeIdentity})`);
@@ -2744,17 +2879,29 @@ export class LcmCompactionEngine extends CompactionEngine {
     const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model);
     if (!lifecycleCurrent()) return false;
     const context = info.context;
-    if (context === undefined) return;
+    if (context === undefined) {
+      if (manual) this._failManualBackgroundRequest(agent, manualRequest, "model context is unavailable");
+      return false;
+    }
     const spec = resolveCompactSpec(policy, context.contextWindow, reservedCompletionTokens(header, info.defaultMaxTokens));
     // Model metadata may resolve asynchronously. Revalidate identity before creating a
     // job or paying for a body.
-    if (this.config.auto !== true || this.backgroundStamp() !== stamp) return;
+    if ((!manual && this.config.auto !== true) || this.backgroundStamp() !== stamp) {
+      if (manual) this._failManualBackgroundRequest(agent, manualRequest, "configuration identity changed before preparation");
+      return false;
+    }
     const currentRequestTarget = routedTarget(session);
     const currentRequestRouteKey = currentRequestTarget === undefined ? undefined : currentRequestTarget.provider + "/" + currentRequestTarget.model;
     const currentSummaryTarget = resolveSummarizationTarget(this.config, agent);
     const currentSummaryRouteKey = currentSummaryTarget === undefined ? undefined : currentSummaryTarget.provider + "/" + currentSummaryTarget.model;
-    if (currentRequestRouteKey !== requestRouteKey || currentSummaryRouteKey !== routeKey) return;
-    if (job !== undefined && this.backgroundJobs?.get(session.id) !== job) return;
+    if (currentRequestRouteKey !== requestRouteKey || currentSummaryRouteKey !== routeKey) {
+      if (manual) this._failManualBackgroundRequest(agent, manualRequest, "request or summary route changed before preparation");
+      return false;
+    }
+    if (job !== undefined && this.backgroundJobs?.get(session.id) !== job) {
+      if (manual) this._failManualBackgroundRequest(agent, manualRequest, "background job ownership changed");
+      return false;
+    }
     let measurement = this.ctx.tokenMeter.measure(session, header);
     if (job === undefined) {
       // Start only when compaction is actually near. One leaf of headroom, because a
@@ -2776,20 +2923,21 @@ export class LcmCompactionEngine extends CompactionEngine {
       }
       let sweepFloor;
       if (owed !== undefined) {
-        sweepFloor = owed.floorTokens;
+        sweepFloor = manual ? 0 : owed.floorTokens;
       } else {
-        if (measurement.totalTokens < spec.thresholdTokens) {
+        if (!manual && measurement.totalTokens < spec.thresholdTokens) {
           this._prepareNextLeaf(agent, { fromIdle: true, backgroundProbe: true });
           return;
         }
-        sweepFloor = measurement.totalTokens - Math.floor(spec.thresholdTokens * this.config.fullSweepTargetShare);
-        this.pendingFloors?.set(session.id, { floorTokens: sweepFloor, at: Date.now(), routeIdentity, stamp });
+        sweepFloor = manual ? 0 : Math.max(0, measurement.totalTokens - Math.floor(spec.thresholdTokens * this.config.fullSweepTargetShare));
+        this.pendingFloors?.set(session.id, { floorTokens: sweepFloor, at: Date.now(), routeIdentity, stamp, ...(manual ? { manual: true, sourceCommandId: manualRequest.commandId } : {}) });
       }
       // The sweep got there before us: nothing is owed, and re-folding a share would
       // push the session past the floor both paths were aiming at.
       if (measurement.totalTokens <= sweepFloor) {
         this.pendingFloors?.delete(session.id);
-        return;
+        if (manual) this._failManualBackgroundRequest(agent, manualRequest, "no compactable work remains");
+        return false;
       }
       job = new BackgroundCompactionJob({
         floorTokens: sweepFloor,
@@ -2803,6 +2951,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         stamp
       });
       job.observe(measurement.totalTokens);
+      if (manual) { job.manual = true; job.sourceCommandId = manualRequest.commandId; job.manualRequest = manualRequest; }
       job.capacity = Math.max(job.capacity, session.surface.nodes.length);
       // THE JOB'S DECISION ID: a background job outlives the boundary that started it,
       // so its leaves and commits carry the id of the decision that owed the floor.
@@ -2821,6 +2970,7 @@ export class LcmCompactionEngine extends CompactionEngine {
           phase: "prepare",
           floorTokens: sweepFloor,
           targetTokens: measurement.totalTokens - sweepFloor,
+          ...(job.sourceCommandId === undefined ? {} : { sourceCommandId: job.sourceCommandId }),
           route: diagnosticField(routeKey),
           maxFailures: (this.config.compactionRetries ?? 0) + 1
         });
@@ -2848,6 +2998,15 @@ export class LcmCompactionEngine extends CompactionEngine {
     }
     // READY HANDOFF: the full floor batch is immutable once prepared. Idle never
     // publishes it; the next current-turn pre-step consumes it through one append.
+    if (manual) {
+      job.manual = true;
+      job.sourceCommandId = manualRequest.commandId;
+      job.manualRequest = manualRequest;
+      job.floorTokens = 0;
+      job.targetTokens = measurement.totalTokens;
+      const owedFloor = this.pendingFloors?.get(session.id);
+      if (owedFloor !== undefined) this.pendingFloors.set(session.id, { ...owedFloor, floorTokens: 0, manual: true, sourceCommandId: manualRequest.commandId });
+    }
     if (job.atomicBatch !== undefined) return false;
 
     const remaining = Math.max(1, measurement.totalTokens - job.floorTokens);
@@ -2858,9 +3017,10 @@ export class LcmCompactionEngine extends CompactionEngine {
       this.config.leafSpanTokens, this.config.condensationFanin, Number.MAX_SAFE_INTEGER
     );
     if (candidates.length === 0) {
-      this._settleBackground(session, "no compactable ranges for the owed floor", {
-        phase: "no-range", message: "background job stopped: no compactable ranges for its floor",
-        details: { tokens: measurement.totalTokens }
+      this._settleBackground(session, manual ? "manual pass exhausted compactable ranges" : "no compactable ranges for the owed floor", {
+        phase: manual ? "done" : "no-range",
+        message: manual ? "manual background compaction finished: no compactable ranges remain" : "background job stopped: no compactable ranges for its floor",
+        details: { tokens: measurement.totalTokens, ...(job.sourceCommandId === undefined ? {} : { sourceCommandId: job.sourceCommandId }) }
       });
       return false;
     }
@@ -2943,7 +3103,11 @@ export class LcmCompactionEngine extends CompactionEngine {
         surfaceUnchanged: true, salvagedBodyCount: salvaged.length, preparedValidation: "not-checked",
         leaves: plan.length, prepared: salvaged.length, error: diagnosticField(describeError(batch.error ?? batch.stopReason))
       });
-      if (job.stalled) this._settleBackground(session, "atomic batch preparation exhausted", { phase: "stalled", message: "background job stopped after repeated batch preparation failures" });
+      if (manual) this._settleBackground(session, "manual batch preparation failed", {
+        phase: "error", message: "manual background compaction ended after batch preparation failed",
+        details: { sourceCommandId: job.sourceCommandId, reasonCode: "PREPARATION_FAILED" }
+      });
+      else if (job.stalled) this._settleBackground(session, "atomic batch preparation exhausted", { phase: "stalled", message: "background job stopped after repeated batch preparation failures" });
       return false;
     }
     try {
@@ -2961,7 +3125,11 @@ export class LcmCompactionEngine extends CompactionEngine {
         surfaceUnchanged: true, salvagedBodyCount: salvaged.length, preparedValidation: "not-checked",
         leaves: plan.length, prepared: salvaged.length, error: diagnosticField(describeError(error))
       });
-      if (job.stalled) this._settleBackground(session, "atomic batch validation exhausted", { phase: "stalled", message: "background job stopped after repeated batch validation failures" });
+      if (manual) this._settleBackground(session, "manual batch validation failed", {
+        phase: "invalidated", message: "manual background compaction ended because its source identity changed",
+        details: { sourceCommandId: job.sourceCommandId, reasonCode: "SPAN_UNSTABLE" }
+      });
+      else if (job.stalled) this._settleBackground(session, "atomic batch validation exhausted", { phase: "stalled", message: "background job stopped after repeated batch validation failures" });
       return false;
     }
     // Store each paid body independently for process recovery, then retain the complete
@@ -2980,6 +3148,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     this.logCompaction(session, "compaction/background", "info", "complete atomic batch ready for next current-turn boundary", {
       mode: "background", phase: "batch-ready", decisionId: this.decisionFor(session.id),
       leaves: batch.bodies.length, width: batch.width, floor: job.floorTokens,
+      ...(job.sourceCommandId === undefined ? {} : { sourceCommandId: job.sourceCommandId }),
       spans: batch.plan.map((range) => range.start + "-" + range.end)
     });
     return true;
@@ -3214,7 +3383,12 @@ export class LcmCompactionEngine extends CompactionEngine {
           // bank: stashing it here means the post-commit bank uses the same fresh
           // arithmetic the marker showed, never the stale prepare-time entry price.
           job.pendingHeuristic = Math.max(0, (prepared.shadowedTokenCount ?? 0) - replacement);
-          return `自动压缩进度：已压 ${job.commits + 1}/约${job.commits + 1 + job.entries.size} 片（另有 ${job.entries.size} 片已准备）；累计回收 ~${job.reclaimedHeuristic + job.pendingHeuristic} tokens（估算）；剩余原文保留。`;
+          // The entry being framed remains in the queue until the durable transaction
+          // returns and drop(entry.key) runs. Exclude it from the prepared count so
+          // the in-flight leaf is counted exactly once as the numerator, never again
+          // as “另有已准备”. A failed commit still never credits commits.
+          const preparedOthers = Math.max(0, job.entries.size - (job.entries.has(entry.key) ? 1 : 0));
+          return `自动压缩进度：已压 ${job.commits + 1}/约${job.commits + 1 + preparedOthers} 片（另有 ${preparedOthers} 片已准备）；累计回收 ~${job.reclaimedHeuristic + job.pendingHeuristic} tokens（估算）；剩余原文保留。`;
         },
         // Persist before the job reports progress        },
         // Persist before the job reports progress: a checkpoint that is not durable

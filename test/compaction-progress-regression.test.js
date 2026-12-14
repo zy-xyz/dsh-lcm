@@ -18,7 +18,7 @@ process.env.DSH_HOME = mkdtempSync(path.join(tmpdir(), "lcm-progress-t53-"));
 
 let H;
 try {
-  const { Session } = await import("@deepseek-ai/dsh-session");
+  const { SessionFixture: Session } = await import("./rc1-session-fixture.js");
   const { createUserMessage, createAssistantMessage, createSystemMessage } = await import("@deepseek-ai/dsh-llm");
   const { Context } = await import("@deepseek-ai/cordis");
   const { TokenMeter } = await import("@deepseek-ai/dsh-token-meter");
@@ -234,6 +234,12 @@ test("T53-5 the proactive commit path reports its commit through the same marker
   const texts = summaryTexts(w.session);
   const withMarker = texts.map(markerOf).filter(Boolean);
   assert.ok(withMarker.length >= 1, "the proactive fold carries the marker: " + JSON.stringify(texts.map(x => x.slice(0, 60))));
+  const landedSummary = w.session.log.filter((event) => event.type === "compaction/summary").at(-1);
+  const replacement = w.session.log.find((event) => event.type === "user/message"
+    && event.data?.source?.kind === "compact-checkpoint"
+    && event.data.source.compactionId === landedSummary?.data?.compactionId);
+  assert.ok(replacement, "the real proactive path appended its matching replacement event");
+  assert.ok(replacement.sourceEventSeqs.includes(landedSummary.seq), "the real Session event exposes the summary seq in top-level sourceEventSeqs");
   assert.match(withMarker.at(-1), /已压 1\/约1 片/u, "the single prepared leaf is the committed leaf");
   // The failure half: with no scheduled commit the boundary writes nothing.
   const before = w.session.log.filter((e) => e.type === "compaction/summary").length;

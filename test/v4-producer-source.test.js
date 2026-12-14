@@ -25,17 +25,18 @@ process.env.DSH_HOME = mkdtempSync(path.join(tmpdir(), "lcm-v4-src-"));
 
 let H;
 try {
-  const { Session, adoptSessionEvent } = await import("@deepseek-ai/dsh-session");
+  const { adoptSessionEvent } = await import("@deepseek-ai/dsh-session");
   const { createUserMessage, createAssistantMessage, createSystemMessage } = await import("@deepseek-ai/dsh-llm");
   const { Context } = await import("@deepseek-ai/cordis");
   const { TokenMeter } = await import("@deepseek-ai/dsh-token-meter");
+  const { createRc1TestSession } = await import("./rc1-session-fixture.js");
   const { LcmCompactionEngine } = await import("../src/index.js");
   const { isEngineNoticeMessage } = await import("../src/summarize.js");
   const { defineRecallCommand } = await import("../src/command.js");
   const { resolveConfig: resolveToolConfig } = await import("../src/tool.js");
   const { recallSession, resolveRecallReference } = await import("../src/recall.js");
   const format = await import("@deepseek-ai/dsh-session-format-v3-to-v4");
-  H = { Session, adoptSessionEvent, createUserMessage, createAssistantMessage, createSystemMessage, Context, TokenMeter, LcmCompactionEngine, isEngineNoticeMessage, defineRecallCommand, resolveToolConfig, recallSession, resolveRecallReference, codec: format.releasedV4SessionFormatCodec, assertV4RowAdmission: format.assertV4RowAdmission };
+  H = { createRc1TestSession, adoptSessionEvent, createUserMessage, createAssistantMessage, createSystemMessage, Context, TokenMeter, LcmCompactionEngine, isEngineNoticeMessage, defineRecallCommand, resolveToolConfig, recallSession, resolveRecallReference, codec: format.releasedV4SessionFormatCodec, assertV4RowAdmission: format.assertV4RowAdmission };
 } catch { H = null; }
 const skip = H === null;
 const T0 = 1790000000000;
@@ -63,9 +64,8 @@ function seed(turns) {
   return events;
 }
 
-function world({ turns = 12, contextWindow = 200000, config = {} } = {}) {
-  const { Session, Context, TokenMeter, LcmCompactionEngine } = H;
-  const session = Session.create("v4src-" + Math.random().toString(36).slice(2, 8), seed(turns));
+async function world({ turns = 12, contextWindow = 200000, config = {} } = {}) {
+  const { Context, TokenMeter, LcmCompactionEngine, createRc1TestSession } = H;
   const ctx = new Context();
   ctx.provide("llm");
   ctx.set("llm", {
@@ -73,8 +73,7 @@ function world({ turns = 12, contextWindow = 200000, config = {} } = {}) {
     imageRequestPricing() { return undefined; },
     async resolveModelInfo() { return { context: { contextWindow }, defaultMaxTokens: 4096 }; }
   });
-  ctx.provide("sessions");
-  ctx.set("sessions", { flush: async () => {} });
+  const session = await createRc1TestSession(ctx, seed(turns), "v4src-" + Math.random().toString(36).slice(2, 8));
   new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: 0.001, from128kTo256k: 0.001, from256kTo512k: 0.001, from512k: 0.001 }, idleCompact: false, thresholdFullSweep: false, ...config });
   const agent = { ctx: ctx, session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
@@ -136,7 +135,7 @@ test("T47-01 a retired kind:'plugin' producer source is refused at v4 encode", {
 
 // ── the notice: produced by the real pre-step, round-tripped ───────────────
 test("T47-02 the real pressure notice survives a v4 write/read/reopen", { skip }, async () => {
-  const w = world({ turns: 12 });
+  const w = await world({ turns: 12 });
   const tokens = w.engine.ctx.tokenMeter.measure(w.session).totalTokens;
   const window = 200000;
   const ratio = tokens / (0.95 * window);
@@ -144,8 +143,6 @@ test("T47-02 the real pressure notice survives a v4 write/read/reopen", { skip }
   const ctx = new Context();
   ctx.provide("llm");
   ctx.set("llm", { stream() { return (async function* () { yield { type: "text-delta", index: 0, text: SUMMARY }; yield { type: "finish", reason: { kind: "stop" }, replayState: undefined }; })(); }, imageRequestPricing() { return undefined; }, async resolveModelInfo() { return { context: { contextWindow: window }, defaultMaxTokens: 4096 }; } });
-  ctx.provide("sessions");
-  ctx.set("sessions", { flush: async () => {} });
   new TokenMeter(ctx, {});
   const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: ratio, from128kTo256k: ratio, from256kTo512k: ratio, from512k: ratio }, idleCompact: false, thresholdFullSweep: false, pressureNotice: true });
   const ww = { engine, session: w.session, agent: { ...w.agent, ctx }, ctx };
@@ -162,7 +159,7 @@ test("T47-02 the real pressure notice survives a v4 write/read/reopen", { skip }
 
 // ── the recall injection: produced by the real command handler ────────────
 test("T47-03 the real /lcm-search injection survives a v4 write/read/reopen", { skip }, async () => {
-  const w = world({ turns: 6 });
+  const w = await world({ turns: 6 });
   const command = H.defineRecallCommand(H.resolveToolConfig({}));
   const result = await command.handler({ agent: w.agent, rawInput: NEEDLE });
   assert.equal(result.kind, "success", "the real command appended its recall message: " + String(result.text));
@@ -175,7 +172,7 @@ test("T47-03 the real /lcm-search injection survives a v4 write/read/reopen", { 
 
 // ── the checkpoint: the host's own marker must stay legal ──────────────────
 test("T47-04 a real compact checkpoint keeps the host's compact-checkpoint kind", { skip }, async () => {
-  const w = world({ turns: 12, config: { leafSpanTokens: 2000 } });
+  const w = await world({ turns: 12, config: { leafSpanTokens: 2000 } });
   const result = await w.engine.compactNow(w.agent, new AbortController().signal, "cmd-v4");
   assert.notEqual(result, null, "the compact landed a checkpoint");
   const checkpoint = w.session.log.find((event) => event.type === "user/message" && event.data?.source?.kind === "compact-checkpoint");
@@ -187,18 +184,16 @@ test("T47-04 a real compact checkpoint keeps the host's compact-checkpoint kind"
 
 // ── the whole log: reopen it, then compact on the reopened session ─────────
 test("T47-05 a reopened v4 session compacts for real and still recalls the original", { skip }, async () => {
-  const { Session, Context, TokenMeter, LcmCompactionEngine } = H;
-  const w = world({ turns: 12, config: { leafSpanTokens: 2000 } });
+  const { Context, TokenMeter, LcmCompactionEngine, createRc1TestSession } = H;
+  const w = await world({ turns: 12, config: { leafSpanTokens: 2000 } });
   const before = w.engine.ctx.tokenMeter.measure(w.session).totalTokens;
   const { rows, reopened } = v4PersistAndReopen(w.session.log, "v4-reopen");
   assert.equal(rows.length, w.session.log.length, "every event encoded");
   assert.equal(reopened.length, w.session.log.length, "and every row was admitted back");
-  const reopenedSession = Session.create("v4-reopen", reopened);
   const ctx = new Context();
   ctx.provide("llm");
   ctx.set("llm", { stream() { return (async function* () { yield { type: "text-delta", index: 0, text: SUMMARY }; yield { type: "finish", reason: { kind: "stop" }, replayState: undefined }; })(); }, imageRequestPricing() { return undefined; }, async resolveModelInfo() { return { context: { contextWindow: 200000 }, defaultMaxTokens: 4096 }; } });
-  ctx.provide("sessions");
-  ctx.set("sessions", { flush: async () => {} });
+  const reopenedSession = await createRc1TestSession(ctx, reopened, "v4-reopen");
   new TokenMeter(ctx, {});
   // The EXACT engine config the user's session runs, minus the notice: this is the
   // path that reported UNKNOWN.

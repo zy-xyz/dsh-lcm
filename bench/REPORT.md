@@ -658,7 +658,9 @@ B 分片 19 次调用 / 906 秒，A 整段 4 次 / 261 秒。同样的预算，�
 
 ## 27. Layer 2：端到端判分，n=20 —— 这是判决性的那一张表
 
-`bench/results/layer2-qa-sample20-20261108.md`，`--sample 20`（等距抽样，覆盖全部 6 类题型），答案模型 `balanced-lite`、判分模型 `deepseek-v4-flash-auto`（`deepseek-v4.1-flash-1017`），严格串行，9316 秒。
+**历史结果：2026-11-08，以旧版 basic prompt fixture 运行；不是 `dsh-compaction-basic@0.3.0-rc.1` 的结果。** 原始文件未改：`bench/results/layer2-qa-sample20-20261108.md/.json`，各自哈希见 `bench/fixtures/basic-instruction.metadata.json`。新 RC1 prompt 已于 2026-12-14 同步；真实重跑未执行，不能沿用本表裁决来代表新 prompt。
+
+`--sample 20` 等距抽样，覆盖全部 6 类题型；请求模型别名为 `balanced-lite`，判分模型为 `deepseek-v4-flash-auto`（旧 run 实际解析为 `deepseek-v4.1-flash-1017`），严格串行，9316 秒。
 
 | arm | n | 模型判分 | 字符串判分 | judge 失败 | arm 错误 | 单题 token | 单题秒 |
 |---|---|---|---|---|---|---|---|
@@ -917,7 +919,7 @@ out (HTTP 504); Agent2API/hy4free: provi…
 所以叶块 + fanin + 降级阶梯的正确定位是：**让 checkpoint 成为更好的索引**（不截断、分节完整、事实带类型和日期、有 DAG 层次可合并），**而不是让 checkpoint 替代原文**。这与 §34 复盘的 LCM 立场一致。
 ### 与 dsh 自带压缩的正面对比：同一 15 题，**我们 4–5，它 1**
 
-用 `bench/fixtures/basic-instruction.txt`（冻结的自带指令，Layer 2 的 basic 臂用的同一份文件）、同一模型、同一答案器、同一字符串判据，跑同一批 15 题：
+**历史结果：旧版 basic prompt fixture，非 RC1。** 旧记录称其为冻结的自带指令，但当时未记录 backend package version。复跑尚未执行，不能把下表推广到 `dsh-compaction-basic@0.3.0-rc.1`。原 prompt 归档及本报告结果哈希见 `bench/fixtures/basic-instruction.metadata.json`。旧比较使用同一模型/答案器/字符串判据及同一批15题：
 
 | | 字符串判对 | 人工看语义 |
 |---|---|---|

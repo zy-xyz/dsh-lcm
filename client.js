@@ -144,6 +144,12 @@ window.__ModuleLoader__.load({
         progressLabel: 'Manual compaction',
         progressLabelAuto: 'Automatic compaction',
         progressUnit: ' slices',
+        progressDoneLabel: 'replaced',
+        progressPreparedLabel: 'prepared',
+        progressPlanLabel: 'planned',
+        progressUnknown: 'unknown',
+        progressPersistenceUnconfirmed: 'persistence unconfirmed',
+        progressFailed: 'compaction failed',
         progressAbout: '~',
         progressEstimateTag: 'estimate',
         progressEstimateHint: 'The slice count is a running estimate: condensation adds work, so the real total can grow.',
@@ -379,6 +385,12 @@ window.__ModuleLoader__.load({
         progressLabel: '手动压缩',
         progressLabelAuto: '自动压缩',
         progressUnit: ' 片',
+        progressDoneLabel: '已替换',
+        progressPreparedLabel: '已准备',
+        progressPlanLabel: '计划',
+        progressUnknown: '未知',
+        progressPersistenceUnconfirmed: '持久化未确认',
+        progressFailed: '压缩失败',
         progressAbout: '约',
         progressEstimateTag: '估计',
         progressEstimateHint: '片数是动态估计：凝聚会新增工作，实际总数可能变多。',
@@ -2785,16 +2797,20 @@ window.__ModuleLoader__.load({
         mode: line.indexOf(PROGRESS_PREFIX_AUTO) === 0 ? 'auto' : 'manual',
         done: null,
         estimate: null,
+        prepared: null,
         seconds: null,
         reclaimed: null,
         reclaimedUnit: '',
         keepsOriginal: line.includes('剩余原文保留')
       };
-      const pair = line.match(/已压\s*(\d+)\s*\/\s*约?\s*(\d+)\s*片/u);
-      if (pair !== null) {
-        out.done = Number(pair[1]);
-        out.estimate = Number(pair[2]);
-      }
+      // These are independent facts, not operands: never reconstruct a missing
+      // total from completed or prepared work, or accumulate snapshots again.
+      const done = line.match(/已压\s*(\d+)(?=\s*(?:\/|片))/u);
+      if (done !== null) out.done = Number(done[1]);
+      const estimate = line.match(/已压[^；;（）]*?\/\s*约?\s*(\d+)\s*片/u);
+      if (estimate !== null) out.estimate = Number(estimate[1]);
+      const prepared = line.match(/另有\s*(\d+)\s*片已准备/u);
+      if (prepared !== null) out.prepared = Number(prepared[1]);
       const seconds = line.match(/用时\s*([\d.]+)\s*(?:s|秒)/u);
       if (seconds !== null && Number.isFinite(Number(seconds[1]))) out.seconds = Number(seconds[1]);
       const reclaimed = line.match(/回收\s*~?\s*([\d.]+)\s*(万|k|K)?\s*(?:tokens?|个)/u);
@@ -2803,7 +2819,7 @@ window.__ModuleLoader__.load({
         out.reclaimedUnit = reclaimed[2] ?? '';
       }
       // A marker line with no numbers at all is not worth a row.
-      if (out.done === null && out.seconds === null && out.reclaimed === null) return null;
+      if (out.done === null && out.estimate === null && out.prepared === null && out.seconds === null && out.reclaimed === null) return null;
       return out;
     }
 
@@ -2851,6 +2867,11 @@ window.__ModuleLoader__.load({
             if (typeof id !== 'string' || id === '') return null;
             return { id, role: 'update' };
           }
+          if (event.type === 'compaction/end') {
+            const id = event.data?.compactionId;
+            if (typeof id !== 'string' || id === '') return null;
+            return { id, role: 'update' };
+          }
           return null;
         },
         start: () => ({}),
@@ -2860,14 +2881,37 @@ window.__ModuleLoader__.load({
           if (event.type === 'compaction/summary') {
             const progress = parseCompactionProgress(summaryTextOf(event.data));
             if (progress === null) return state;
-            return { ...state, progress, summarySeq: event.seq };
+            // Summaries are candidate/preparation events. Keep them pending until
+            // this compaction id has a replacement checkpoint; a later summary
+            // without its own replacement must not overwrite the prior completed
+            // snapshot while reusing its old checkpoint anchor.
+            return { ...state, pendingProgress: progress, summarySeq: event.seq };
           }
-          return { ...state, checkpointSeq: event.seq };
+          if (event.type === 'compaction/end') {
+            // Only an explicit same-id error is evidence of failure. An end marker
+            // without error is NOT evidence that the later flush succeeded.
+            return event.data?.error === undefined ? state : { ...state, failed: true };
+          }
+          // A replayed/reordered replacement must be newer than the pending summary
+          // it is intended to confirm; an older checkpoint cannot promote it.
+          if (typeof state.summarySeq === 'number' && typeof event.seq === 'number' && event.seq <= state.summarySeq) return state;
+          const replacementSources = event.sourceEventSeqs;
+          if (state.pendingProgress !== undefined
+            && (typeof state.summarySeq !== 'number' || !Array.isArray(replacementSources) || !replacementSources.includes(state.summarySeq))) return state;
+          return {
+            ...state,
+            ...(state.pendingProgress === undefined ? {} : { progress: state.pendingProgress }),
+            pendingProgress: undefined,
+            checkpointSeq: event.seq
+          };
         },
         buildViewNode: (context) => {
           const state = context.state;
-          if (state?.progress === undefined || state.progress === null) return null;
-          const anchor = state.checkpointSeq ?? state.summarySeq;
+          // A summary is only the prepared candidate. Show the engine's “已压”
+          // count after its replacement checkpoint has landed; a failed/in-flight
+          // attempt must not be presented as completed work.
+          if (state?.progress === undefined || state.progress === null || typeof state.checkpointSeq !== 'number') return null;
+          const anchor = state.checkpointSeq;
           if (typeof anchor !== 'number') return null;
           return {
             key: context.key,
@@ -2879,7 +2923,7 @@ window.__ModuleLoader__.load({
             anchorSeq: anchor + 0.1,
             location: context.start?.location ?? context.matches?.[0]?.location ?? { kind: 'unresolved' },
             visibility: 'visible',
-            data: { progress: state.progress }
+            data: { progress: state.progress, failed: state.failed === true, persistenceUnconfirmed: true }
           };
         }
       };
@@ -2936,15 +2980,29 @@ window.__ModuleLoader__.load({
       if (progress === undefined || progress === null) return null;
       const t = props?.t;
       const chips = [];
-      if (progress.done !== null) {
+      if (Number.isFinite(progress.done)) {
         chips.push(h('span', { key: 'done', className: 'lcmi-progress-item' },
+          say(t, 'progressDoneLabel', '已替换'),
           h('b', null, String(progress.done)),
+          h('span', null, say(t, 'progressUnit', ' 片'))
+        ));
+      }
+      if (Number.isFinite(progress.estimate) || Number.isFinite(progress.done)) {
+        chips.push(h('span', { key: 'plan', className: 'lcmi-progress-item' },
           h('span', { className: 'lcmi-progress-sep' }, '/'),
+          say(t, 'progressPlanLabel', '计划'),
           // The "about" word is localized: a seat in another language must not be
           // reading a Chinese qualifier glued to an estimated number.
-          h('span', { className: 'lcmi-progress-sep' }, say(t, 'progressAbout', '约')),
-          h('b', null, String(progress.estimate)),
-          h('span', null, say(t, 'progressUnit', ' 片'))
+          Number.isFinite(progress.estimate) ? h('span', { className: 'lcmi-progress-sep' }, say(t, 'progressAbout', '约')) : null,
+          h('b', null, Number.isFinite(progress.estimate) ? String(progress.estimate) : say(t, 'progressUnknown', '未知')),
+          Number.isFinite(progress.estimate) ? h('span', null, say(t, 'progressUnit', ' 片')) : null
+        ));
+      }
+      if (Number.isFinite(progress.prepared)) {
+        chips.push(h('span', { key: 'prepared', className: 'lcmi-progress-item' },
+          say(t, 'progressPreparedLabel', '已准备'),
+          h('b', null, String(progress.prepared)),
+          say(t, 'progressUnit', ' 片')
         ));
       }
       if (progress.seconds !== null) {
@@ -2964,9 +3022,15 @@ window.__ModuleLoader__.load({
       if (progress.keepsOriginal) {
         chips.push(h('span', { key: 'keeps', className: 'lcmi-progress-item' }, say(t, 'progressKeeps', '剩余原文保留')));
       }
+      if (chips.length === 0) return null;
+      chips.push(h('span', { key: 'persistence', className: 'lcmi-progress-item' },
+        props?.node?.data?.failed === true
+          ? say(t, 'progressFailed', '压缩失败')
+          : null,
+        say(t, 'progressPersistenceUnconfirmed', '持久化未确认')
+      ));
       // Nothing parsed means nothing worth a strip: an empty box would read as a
       // broken row rather than as a compaction without numbers.
-      if (chips.length === 0) return null;
       // The operator is the label's job: the same numbers come from two different
       // passes, and which one ran is the only thing that tells them apart.
       const label = progress.mode === 'auto'

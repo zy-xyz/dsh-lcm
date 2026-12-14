@@ -4,6 +4,10 @@
 
 它描述**方法**，不描述结论。结论在 [`bench/REPORT.md`](bench/REPORT.md)。
 
+## 基线版本与历史边界（2026-12-14）
+
+当前 basic fixture 显式同步到 `@deepseek-ai/dsh-compaction-basic@0.3.0-rc.1`。来源和 SHA-256 见 `bench/fixtures/basic-instruction.metadata.json`；原 fixture 逐字节归档在 `bench/fixtures/basic-instruction.pre-rc1.txt`。此前结果仍代表旧 prompt，不得重标为 RC1 数据。真实复跑样本、评分路径和费用/凭据边界见 [`rc1-baseline-refresh-20261214.md`](results/rc1-baseline-refresh-20261214.md)。Parity 通过只证明输入来源一致，不证明新 prompt 质量。
+
 ## 1. 两层，测的不是同一件事
 
 ### Layer 1 — 检索质量

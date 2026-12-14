@@ -25,7 +25,7 @@ let H;
 try {
   const { symbols } = await import("@deepseek-ai/cordis");
   const { Context } = await import("@deepseek-ai/cordis");
-  const { Session } = await import("@deepseek-ai/dsh-session");
+  const { SessionFixture: Session } = await import("./rc1-session-fixture.js");
   const { createUserMessage, createAssistantMessage, createSystemMessage } = await import("@deepseek-ai/dsh-llm");
   const { TokenMeter } = await import("@deepseek-ai/dsh-token-meter");
   const { LcmCompactionEngine } = await import("../src/index.js");

@@ -1,5 +1,23 @@
 # Putting this backend into the `web` profile
 
+## Current installation procedure (DSH 0.3.0-rc.1)
+
+Use Plugin Manager to update the installed bundle; do not hand-edit profile manifests or run a package manager in the profile directory. For a Git-installed bundle, use the verified release commit as the install spec so rollback has an exact source revision. Save a profile backup before changing the installation.
+
+After installation, use the returned `application` and `warnings` as the authority on whether the change was applied or requires another step. With Host HMR, recompose and exercise the updated capability before deciding that a restart is necessary; do not interrupt live sessions solely because the package files changed.
+
+Verify all of the following:
+
+- The installed package reports the intended release version and source revision.
+- The Host stock `compaction-basic` and `command-compact` rows are disabled. The gate disables the stock command inside dynamically resolved preset compaction groups too.
+- There is one effective `/compact` command in the target agent context, forwarding to its scoped LCM engine.
+- Missing threshold tables or tiers resolve to `0.8 / 0.8 / 0.8 / 0.75`.
+- In an isolated synthetic session, `/compact` acknowledges background preparation and a subsequent owned pre-step publishes the ready atomic batch. An acknowledgement alone is not a completed compaction.
+
+Rollback by reinstalling the previous exact bundle source through Plugin Manager, then verify its application outcome and effective composition. Never remove checkpoints or edit existing session history as part of rollback.
+
+The following sections preserve the earlier CLI deployment history; prefer the procedure above on current DSH.
+
 Everything below is prepared here; **the restart itself is yours to run** — it
 interrupts the live GUI session, and that is not a change to make on someone's
 behalf.

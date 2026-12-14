@@ -14,7 +14,8 @@ process.env.DSH_HOME = mkdtempSync(path.join(tmpdir(), "lcm-t57i-"));
 
 let H;
 try {
-  const { Session, adoptSessionEvent } = await import("@deepseek-ai/dsh-session");
+  const { SessionFixture: Session } = await import("./rc1-session-fixture.js");
+  const { adoptSessionEvent } = await import("@deepseek-ai/dsh-session");
   const llm = await import("@deepseek-ai/dsh-llm");
   const { Context } = await import("@deepseek-ai/cordis");
   const { TokenMeter } = await import("@deepseek-ai/dsh-token-meter");

@@ -25,7 +25,7 @@ process.env.DSH_HOME = mkdtempSync(path.join(tmpdir(), "lcm-notice-"));
 
 let H;
 try {
-  const { Session, SessionStore } = await import("@deepseek-ai/dsh-session");
+  const { SessionFixture: Session, SessionStore } = await import("./rc1-session-fixture.js");
   const { createUserMessage, createAssistantMessage, createSystemMessage } = await import("@deepseek-ai/dsh-llm");
   const { Context } = await import("@deepseek-ai/cordis");
   const { TokenMeter } = await import("@deepseek-ai/dsh-token-meter");

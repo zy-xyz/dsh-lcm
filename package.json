@@ -1,6 +1,6 @@
 {
   "name": "dsh-lcm",
-  "version": "0.43.2",
+  "version": "0.43.3",
   "description": "Lossless Context Management compaction engine for the DeepSeek Harness — LLM leaf summaries over an append-only log, with lcm_expand/lcm_search recovery",
   "type": "module",
   "main": "src/index.js",
@@ -55,13 +55,20 @@
     "README.md",
     "README.zh-CN.md",
     "config.example.yaml",
-    "docs",
+    "docs/ACCEPTANCE.md",
+    "docs/DESIGN.md",
+    "docs/G0-RUNBOOK.md",
+    "docs/PRODUCTION-INSTALL.md",
+    "docs/DSH-INTEGRATION-TEST.md",
+    "test/dsh-integration-runner.mjs",
+    "test/fixtures/dsh-integration-session.jsonl",
     "bench/REPORT.md",
     "bench/METHODOLOGY.md"
   ],
   "scripts": {
     "check": "node --check src/index.js && node --check src/journal.js && node --check src/pressure-notice.js && node --check src/log-store.js && node --check src/summarize.js && node --check src/region.js && node --check src/compiler.js && node --check src/tool.js && node --check src/command.js && node --check src/recall.js && node --check src/search.js && node --check src/vectors.js && node --check src/tool-compat.js && node --check src/session-compat.js && node --check gate/index.js",
-    "test": "node --import ./test/setup-temp-home.mjs --test"
+    "test": "node --import ./test/setup-temp-home.mjs --test",
+    "test:dsh": "node ./test/dsh-integration-runner.mjs"
   },
   "engines": {
     "node": ">=18"

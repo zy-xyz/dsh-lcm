@@ -16,7 +16,7 @@
 
 # ── 压缩阈值档位（adapter 提供 contextWindow；K=1000）─────────────────
 
-# 必须四项齐全；没有全局 thresholdRatio fallback。
+# 整个对象或个别档位可省略，配置解析层按以下四档默认值补齐；没有全局 thresholdRatio fallback。
 # [0,128000)、[128000,256000)、[256000,512000)、[512000,∞)。
 # 超过 1,000,000 token 仍沿用末档，直至另行定义。modelPolicies 精确路由的 thresholdRatio 可覆盖以上分档。
 contextThresholdRatios:

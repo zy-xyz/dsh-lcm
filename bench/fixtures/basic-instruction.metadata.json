@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "baselineId": "dsh-compaction-basic-0.3.0-rc.1",
+  "source": {
+    "package": "@deepseek-ai/dsh-compaction-basic",
+    "version": "0.3.0-rc.1",
+    "entry": "lib/index.js",
+    "entrySha256": "c140eb3624e511c3bae341312a90047511db31628e18a1a33ec428e7fa881e7c",
+    "symbol": "COMPACTION_INSTRUCTION",
+    "lines": [
+      274,
+      288
+    ],
+    "repository": {
+      "type": "git",
+      "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
+      "directory": "packages/compaction/compaction-basic"
+    }
+  },
+  "current": {
+    "path": "bench/fixtures/basic-instruction.txt",
+    "fileSha256": "1ae7e26f69afaf696dc64931ef12b99a0dc0be0cbce6a50e251e9cf0e6e0d57e",
+    "instructionSha256": "a075b4163c9e7cc4e69d588cdc67815ce42a79b0d53de4fb85d29fec6f7ea76b",
+    "normalization": "trim whitespace; strip optional === INSTRUCTION === banner as fixture-parity.test.js does"
+  },
+  "historical": {
+    "path": "bench/fixtures/basic-instruction.pre-rc1.txt",
+    "fileSha256": "52af753e227407fd807ee569bd3d7e42c5eb24a7e4a497fdc7473d762f3c57c8",
+    "instructionSha256": "3b7aa71f525b9a82afc2f1747c4434ceb7b3bc1fadf8b64c37c4e97db70d074b",
+    "packageVersion": null,
+    "provenance": "Exact repository fixture before RC1 refresh; original producing package version was not recorded and is not inferred.",
+    "results": [
+      {
+        "path": "bench/results/basic-15pairs-20261108.json",
+        "sha256": "214bfc807b626fba96e3a3f5255b39366e7ea3b464e60a4028afd86b4abb43fe"
+      },
+      {
+        "path": "bench/results/layer2-qa-sample20-20261108.json",
+        "sha256": "a98b7e92547817026b8df6e3cd3490315073b7f1322b5c07eaa339a7cf17811d"
+      },
+      {
+        "path": "bench/results/layer2-qa-sample20-20261108.md",
+        "sha256": "25d7d12a9da2a92d8860d4979b1a3677390a286e060986cbd9418d66f41229e3"
+      }
+    ]
+  },
+  "qualityBoundary": "Fixture parity is not benchmark quality validation. Historical results remain old-prompt results; no RC1 benchmark has run as part of this update."
+}

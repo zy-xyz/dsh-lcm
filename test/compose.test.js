@@ -16,6 +16,8 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const patchPath = path.join(here, "..", "cordis.patch.yml");
+import { rewriteCompactionRows } from "../gate/index.js";
+import { apply as applyCommands } from "../src/command.js";
 
 test("the bundle patch leaves exactly one active compaction engine", async (t) => {
   let boot;
@@ -64,8 +66,8 @@ test("the bundle patch leaves exactly one active compaction engine", async (t) =
     "the built-in summarizer is stood down for real, not merely muted"
   );
   assert.ok(
-    composed.some((e) => e.id === "command-compact" && !e.disabled),
-    "/compact survives the swap"
+    composed.some((e) => e.id === "command-compact" && e.disabled === true),
+    "the official /compact handler is disabled so dsh-lcm owns the sole registration"
   );
   assert.ok(
     composed.some((e) => e.id === "tool-lcm-expand" && !e.disabled),
@@ -110,4 +112,107 @@ test("the patch wires the vector keys onto the row that reads them", async (t) =
   // /lcm-search is deliberately lexical (src/command.js): it must not carry a
   // rank this bundle never gives it.
   assert.equal(rows.find((row) => row.id === "command-lcm-search").config, undefined);
+});
+
+
+test("the official compact command override reaches nested native group rows", async (t) => {
+  let boot;
+  let yaml;
+  try {
+    boot = await import("@deepseek-ai/dsh-app-boot");
+    yaml = await import("yaml");
+  } catch {
+    t.skip("@deepseek-ai/dsh-app-boot and yaml are only resolvable inside a dsh profile");
+    return;
+  }
+  const ourRows = yaml.parse(fs.readFileSync(patchPath, "utf8"));
+  const upstream = [{ insert: [{
+    id: "preset-group",
+    name: "cordis:group",
+    group: true,
+    config: [{ id: "command-compact", name: "@deepseek-ai/dsh-command-compact" }]
+  }] }];
+  const composed = boot.composeEntries([upstream, ourRows]);
+  const nested = composed[0].config.find((row) => row.id === "command-compact");
+  assert.equal(nested?.disabled, true, "the loader patch index walks native group children");
+});
+
+
+test("one active compact handler remains after host composition and preset gate rewrite", async (t) => {
+  let boot;
+  let yaml;
+  let cordis;
+  try {
+    boot = await import("@deepseek-ai/dsh-app-boot");
+    yaml = await import("yaml");
+    cordis = await import("@deepseek-ai/cordis");
+  } catch {
+    t.skip("DSH composition dependencies are only resolvable inside a dsh profile");
+    return;
+  }
+
+  const patchRows = yaml.parse(fs.readFileSync(patchPath, "utf8"));
+  const host = boot.composeEntries([[
+    { insert: [
+      { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" },
+      { id: "compaction-basic", name: "@deepseek-ai/dsh-compaction-basic" }
+    ] }
+  ], patchRows]);
+  const hostCompact = host.find((row) => row.id === "command-compact");
+  assert.equal(hostCompact?.disabled, true, "the root command row is disabled by the host patch");
+
+  const preset = rewriteCompactionRows([{
+    id: "compaction",
+    name: "cordis:group",
+    group: true,
+    isolate: { compaction: true },
+    config: [
+      { id: "compaction-basic", name: "@deepseek-ai/dsh-compaction-basic" },
+      { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" },
+      { id: "tool-result-pruner", name: "@deepseek-ai/dsh-compaction-tool-result-pruner", config: { thresholdChars: 4096 } }
+    ]
+  }]);
+  const presetRows = preset[0].config;
+  const presetCompact = presetRows.find((row) => row.id === "command-compact");
+  assert.equal(presetCompact?.disabled, true, "the dynamic preset command row is disabled by the gate");
+  assert.equal(presetRows.find((row) => row.id === "compaction-lcm")?.name, "dsh-lcm");
+  assert.equal(presetRows.find((row) => row.id === "tool-result-pruner")?.config.thresholdChars, 4096);
+
+  const registered = new Map();
+  const commands = {
+    register(definition) {
+      if (registered.has(definition.name)) throw new Error("duplicate command " + definition.name);
+      registered.set(definition.name, definition);
+      return () => registered.delete(definition.name);
+    }
+  };
+  const commandCtx = { commands, effect: (callback) => callback() };
+  applyCommands(commandCtx, {});
+  applyCommands(commandCtx, { commandSet: "embed" });
+  const activeCount = Number(hostCompact?.disabled !== true)
+    + Number(presetCompact?.disabled !== true)
+    + Number(registered.has("compact"));
+  assert.equal(activeCount, 1, "there is exactly one active /compact handler across host, preset and LCM registrations");
+
+  const { Context } = cordis;
+  const root = new Context();
+  const rootCalls = [];
+  root.provide("compaction");
+  root.set("compaction", { requestBackgroundCompaction: async (...args) => {
+    rootCalls.push(args);
+    return { accepted: true, status: "queued", sessionId: "host-session" };
+  } });
+  const agentScope = root.isolate("compaction");
+  const scopedCalls = [];
+  agentScope.provide("compaction");
+  agentScope.set("compaction", { requestBackgroundCompaction: async (...args) => {
+    scopedCalls.push(args);
+    return { accepted: true, status: "queued", sessionId: "preset-session" };
+  } });
+  const agent = { session: { id: "preset-session" }, ctx: agentScope };
+  const signal = new AbortController().signal;
+  const result = await registered.get("compact").handler({ rawInput: "", agent, signal, commandId: "cmd-integration" });
+  assert.equal(result.kind, "success");
+  assert.deepEqual(scopedCalls, [[agent, signal, "cmd-integration"]], "dispatch uses the agent's isolated engine");
+  assert.deepEqual(rootCalls, [], "the host engine never receives the preset-scoped request");
 });

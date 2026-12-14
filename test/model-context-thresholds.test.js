@@ -43,10 +43,36 @@ test("one exact route resolves against different window buckets, with route over
   assert.equal(resolveCompactSpec(policy, 1048576).thresholdRatio, 0.6);
 });
 
-test("explicit bucket config must be complete and each ratio valid", () => {
-  assert.throws(() => resolveConfig({ contextThresholdRatios: { below128k: 0.8 } }), /from128kTo256k/u);
-  assert.throws(() => resolveConfig({ contextThresholdRatios: { below128k: 0, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 } }), /below128k/u);
-  assert.throws(() => resolveConfig({ contextThresholdRatios: { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75, extra: 0.4 } }), /unknown key/u);
+const DEFAULT_RATIOS = { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 };
+
+test("omitted table and every combination of omitted tiers resolve default ratios", () => {
+  assert.deepEqual(resolveConfig({}).contextThresholdRatios, DEFAULT_RATIOS);
+  const keys = Object.keys(DEFAULT_RATIOS);
+  for (let mask = 0; mask < 16; mask += 1) {
+    const supplied = Object.fromEntries(keys.filter((_, i) => mask & (1 << i)).map((key) => [key, 0.6]));
+    assert.deepEqual(resolveConfig({ contextThresholdRatios: supplied }).contextThresholdRatios,
+      { ...DEFAULT_RATIOS, ...supplied }, "provided tier mask " + mask);
+    assert.deepEqual(supplied, Object.fromEntries(keys.filter((_, i) => mask & (1 << i)).map((key) => [key, 0.6])), "resolution must not mutate input");
+  }
+  assert.deepEqual(resolveConfig({ contextThresholdRatios: { from512k: undefined } }).contextThresholdRatios, DEFAULT_RATIOS);
+  assert.equal(Object.isFrozen(resolveConfig({ contextThresholdRatios: {} }).contextThresholdRatios), true);
+});
+
+test("supplied bucket values and table shape remain strictly validated", () => {
+  for (const key of Object.keys(DEFAULT_RATIOS)) {
+    for (const bad of [0, -0.1, 1.01, NaN, Infinity, "0.8", null, false]) {
+      assert.throws(() => resolveConfig({ contextThresholdRatios: { [key]: bad } }), new RegExp(key));
+    }
+  }
+  for (const bad of [null, [], "0.8", 0.8]) {
+    assert.throws(() => resolveConfig({ contextThresholdRatios: bad }), /contextThresholdRatios must be an object/u);
+  }
+  assert.throws(() => resolveConfig({ contextThresholdRatios: { extra: 0.4 } }), /unknown key/u);
+});
+
+test("retention validation uses completed defaults as well as supplied tiers", () => {
+  assert.throws(() => resolveConfig({ contextThresholdRatios: { below128k: 0.9 }, retainRatio: 0.76 }), /retainRatio/u);
+  assert.throws(() => resolveConfig({ contextThresholdRatios: { from512k: 0.04 } }), /retainRatio/u);
 });
 
 test("legacy global thresholdRatio is no longer accepted", () => {

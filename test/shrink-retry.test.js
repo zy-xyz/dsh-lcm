@@ -259,7 +259,7 @@ test("a transport failure still propagates: a rate limit is not a summary outcom
 /** Harness packages resolve only inside a dsh profile; outside one this skips. */
 let harness = null;
 try {
-  const { Session } = await import("@deepseek-ai/dsh-session");
+  const { SessionFixture: Session } = await import("./rc1-session-fixture.js");
   const { createUserMessage, createAssistantMessage, createSystemMessage } = await import("@deepseek-ai/dsh-llm");
   const { Context } = await import("@deepseek-ai/cordis");
   const { TokenMeter } = await import("@deepseek-ai/dsh-token-meter");

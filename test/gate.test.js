@@ -116,14 +116,14 @@ test("gate entry declares the expected plugin name and no dependencies", () => {
   assert.deepEqual(inject, []);
 });
 
-test("replaces basic with lcm inside a nested compaction group, keeping command-compact", () => {
+test("replaces basic with lcm and disables official command only inside nested compaction group", () => {
   const out = rewriteCompactionRows(presetTree());
   const group = out.find((row) => row.id === "compaction");
   // The basic row's tuned config rides along: this engine accepts every basic
   // key with the same meaning, so dropping it would silently retune a preset.
   assert.deepEqual(group.config[0], { ...LCM_ROW, config: { contextThresholdRatios: { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.8 }} });
-  // The rest of the group survives untouched, config included.
-  assert.deepEqual(group.config[1], { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" });
+  // The command is stood down; the tool-result-pruner and its config survive unchanged.
+  assert.deepEqual(group.config[1], { id: "command-compact", name: "@deepseek-ai/dsh-command-compact", disabled: true });
   assert.deepEqual(group.config[2], {
     id: "tool-result-pruner",
     name: "@deepseek-ai/dsh-compaction-tool-result-pruner",
@@ -199,13 +199,15 @@ test("the replacement row keeps the basic row's config and disabled flag", () =>
       group: true,
       config: [
         { id: "compaction-basic", name: BASIC, config: { contextThresholdRatios: { below128k: 0.7, from128kTo256k: 0.7, from256kTo512k: 0.7, from512k: 0.7 }, retainTokens: 5000 }, disabled: true },
-        { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" }
+        { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" },
+        { id: "tool-result-pruner", name: "@deepseek-ai/dsh-compaction-tool-result-pruner", config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 } }
       ]
     }
   ]);
   assert.deepEqual(out[0].config, [
     { id: "compaction-lcm", name: "dsh-lcm", config: { contextThresholdRatios: { below128k: 0.7, from128kTo256k: 0.7, from256kTo512k: 0.7, from512k: 0.7 }, retainTokens: 5000 }, disabled: true },
-    { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" }
+    { id: "command-compact", name: "@deepseek-ai/dsh-command-compact", disabled: true },
+    { id: "tool-result-pruner", name: "@deepseek-ai/dsh-compaction-tool-result-pruner", config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 } }
   ]);
 });
 
@@ -250,7 +252,7 @@ test("a group that already carries compaction-lcm is merged, never given a secon
     name: "dsh-lcm",
     config: { contextThresholdRatios: { below128k: 0.7, from128kTo256k: 0.7, from256kTo512k: 0.7, from512k: 0.7 }, retainTokens: 5000, summaryRatio: 0.2 }
   });
-  assert.deepEqual(rows[1], { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" });
+  assert.deepEqual(rows[1], { id: "command-compact", name: "@deepseek-ai/dsh-command-compact", disabled: true });
 });
 
 test("an explicit lcm row keeps its own disabled flag over the retired basic row's", () => {
@@ -319,6 +321,25 @@ test("middleware rewrites the resolved config and records coverage", () => {
   // An entry that nests no compaction group keeps its resolved config identity.
   const untouched = { plugins: [{ id: "tool-bash", name: "@deepseek-ai/dsh-tool-bash" }] };
   assert.equal(middleware.listener.call({}, fakeFiber(PRESET), () => untouched), untouched);
+});
+
+test("dynamic preset middleware disables official command and preserves LCM engine and pruner", () => {
+  _resetDshLcmCompactionGateTelemetryForTest();
+  const { ctx, listeners } = fakeCtx();
+  apply(ctx);
+  const middleware = listeners.find((listener) => listener.event === "internal/config");
+  const pruner = { id: "tool-result-pruner", name: "@deepseek-ai/dsh-compaction-tool-result-pruner", config: { thresholdChars: 4096 } };
+  const command = { id: "command-compact", name: "@deepseek-ai/dsh-command-compact" };
+  // This is the preset's internal/config result. It is delivered after the
+  // root cordis.patch.yml tree has already been composed, so the gate must
+  // handle the scoped command row here.
+  const resolved = { plugins: [{ id: "compaction", name: "cordis:group", group: true, config: [LCM_ROW, command, pruner] }] };
+  const out = middleware.listener.call({}, fakeFiber(PRESET), () => resolved);
+  const children = out.plugins[0].config;
+  assert.equal(children[0], LCM_ROW, "the already-resolved engine row is reused");
+  assert.deepEqual(children[1], { ...command, disabled: true });
+  assert.equal(children[2], pruner, "the tool-result-pruner and config preserve identity");
+  assert.notEqual(out, resolved, "a changed dynamic preset config is returned as a new object");
 });
 
 test("telemetry reads the entry from the fiber argument, not from this", () => {

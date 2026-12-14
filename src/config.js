@@ -632,23 +632,20 @@ export function resolveConfig(config = {}) {
   });
 }
 
-/** Resolve a complete explicit or default context-capacity threshold table. */
+/** Complete omitted capacity tiers from defaults; validate every supplied value. */
 function resolveContextThresholdRatios(configured) {
   if (configured === undefined) return { ...DEFAULT_CONTEXT_THRESHOLD_RATIOS };
   if (!isUnknownRecord(configured)) throw new Error("LcmCompactionConfig.contextThresholdRatios must be an object");
   for (const key of Object.keys(configured)) {
     if (!CONTEXT_THRESHOLD_RATIO_KEYS.has(key)) throw new Error("LcmCompactionConfig.contextThresholdRatios: unknown key " + JSON.stringify(key));
   }
+  const resolved = { ...DEFAULT_CONTEXT_THRESHOLD_RATIOS };
   for (const key of CONTEXT_THRESHOLD_RATIO_KEYS) {
-    if (!Object.hasOwn(configured, key)) throw new Error("LcmCompactionConfig.contextThresholdRatios." + key + " is required");
+    if (!Object.hasOwn(configured, key) || configured[key] === undefined) continue;
     assertRatio("LcmCompactionConfig.contextThresholdRatios." + key, configured[key]);
+    resolved[key] = configured[key];
   }
-  return {
-    below128k: configured.below128k,
-    from128kTo256k: configured.from128kTo256k,
-    from256kTo512k: configured.from256kTo512k,
-    from512k: configured.from512k
-  };
+  return resolved;
 }
 
 /**

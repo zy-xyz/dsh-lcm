@@ -92,7 +92,7 @@ stability checks, the shrink guarantee, and the failure vocabulary.
 
 ## Configuration
 
-Thresholds are selected from contextThresholdRatios using adapter-provided contextWindow. There is no global thresholdRatio fallback; modelPolicies may override it for an exact provider/model route.
+Thresholds are selected from contextThresholdRatios using adapter-provided contextWindow. An omitted table or tier is filled from the defaults shown below. There is no global thresholdRatio fallback; modelPolicies may override it for an exact provider/model route.
 Full annotated file: [`config.example.yaml`](config.example.yaml).
 
 Migration: a former top-level thresholdRatio is rejected. Move a general value into all four contextThresholdRatios buckets, or move a model-specific value into that modelPolicies row.
@@ -139,8 +139,8 @@ Migration: a former top-level thresholdRatio is rejected. Move a general value i
     # is the JSONL writer's best-effort torn-tail truncation, not absolute atomic
     # disk rollback. Measured on one seed and a stubbed 2.5 s leaf: serial
     # 15 046 ms, four-wide 5 028 ms (2.99x), same tokens reclaimed.
-    # Manual /compact, overflow recovery, the nightly pass and the idle force pass
-    # stay serial.
+    # /compact requests background preparation and atomic pre-step publication.
+    # The compactNow API, overflow recovery, nightly and idle force passes stay serial.
     condensationFanin: 4       # same-depth checkpoints merge into one higher node at this fanin
     anchorPointers: true       # post-hoc (seq N) on each verbatim anchor
     emptySummaryRetries: 2     # retry a response with no text block (a truncated-but-textual one is never retried)
@@ -290,8 +290,14 @@ holding every leaf's
   truncation, not absolute atomic disk rollback.
 
 The LCM panel's run-values card shows the configured parallel-leaf width;
-`leafConcurrency` is hot-configurable and only re-prices future rounds. Manual /compact, overflow recovery, the nightly pass
-and the idle force pass keep the serial one-leaf transaction.
+`leafConcurrency` is hot-configurable and only re-prices future rounds.
+The `/compact` command queues background preparation (also with `auto: false`),
+leaves the original surface untouched during preparation, and publishes complete
+validated batches at the target agent’s owned pre-step boundaries. Acceptance is
+not completion; an idle session needs a later agent step before a ready batch can
+publish. Repeated requests coalesce onto the existing per-session request.
+The `compactNow()` API stays idle-only; overflow recovery, nightly and idle force
+passes keep the serial one-leaf transaction.
 
 ## Tools
 

@@ -521,7 +521,7 @@ export async function commitBatchSurface(dependencies, session, agent, batch, op
     const expectedKey = preparedLeafKey(body.prepared, bodyIdentity.route);
     if (bodyKey !== expectedKey) throw new SurfaceChangedError("compaction: prepared leaf key no longer matches its source span or route");
     const compactionId = CompactionId(randomUUID());
-    entries.push({ prepared: frameCompiled(dependencies, prepared, body.compiled, compactionId, undefined, body.progress), compactionId });
+    entries.push({ prepared: frameCompiled(dependencies, prepared, body.compiled, compactionId, options.sourceCommandId, body.progress), compactionId });
   }
   options.signal?.throwIfAborted();
   assertNoActiveCompaction(session, "batch compaction commit");
@@ -530,11 +530,16 @@ export async function commitBatchSurface(dependencies, session, agent, batch, op
   const inputs = [];
   const pending = [];
   for (const { prepared, compactionId } of entries) {
-    const lifecycle = { compactionId, turn: owner };
+    const lifecycle = {
+      compactionId, turn: owner,
+      ...(options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId })
+    };
     const startIndex = inputs.length;
     inputs.push(["compaction/start", lifecycle]);
     const summaryData = withoutUndefined({
-      compactionId, summary: prepared.summary, shadowedRange: { start: prepared.start, end: prepared.end },
+      compactionId,
+      ...(options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId }),
+      summary: prepared.summary, shadowedRange: { start: prepared.start, end: prepared.end },
       shadowedSeqs: [...prepared.shadowedSeqs], shadowedTokenCount: prepared.shadowedTokenCount,
       provider: prepared.provider, model: prepared.model,
       ...(prepared.maxTokens === undefined ? {} : { maxTokens: prepared.maxTokens }),

@@ -17,7 +17,7 @@ import path from "node:path";
 let H;
 try {
   const mod = await import("../src/index.js");
-  const { Session } = await import("@deepseek-ai/dsh-session");
+  const { SessionFixture: Session } = await import("./rc1-session-fixture.js");
   const llm = await import("@deepseek-ai/dsh-llm");
   const { Context } = await import("@deepseek-ai/cordis");
   const { TokenMeter } = await import("@deepseek-ai/dsh-token-meter");

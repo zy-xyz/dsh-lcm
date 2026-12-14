@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.43.3 — 2026-12-14 — asynchronous /compact and threshold defaults
+
+### Changed
+
+- The LCM-owned `/compact` command accepts background preparation while an agent is busy and publishes complete validated batches at owned pre-step boundaries. The underlying `compactNow()` API remains idle-only.
+- Disable the stock compact command in both Host and dynamically resolved preset scopes; resolve the target agent’s scoped compaction provider when dispatching.
+- Accepted preparation is independent of the transient UI request signal, drains all compactable ranges, and records source-command provenance on durable compaction events.
+
+### Fixed
+
+- Fill omitted `contextThresholdRatios` tables or tiers with `0.8 / 0.8 / 0.8 / 0.75` during configuration resolution, including Loader validation and simplify roundtrips.
+- Keep manual requests functional with automatic compaction disabled; close unavailable, invalidated, failed and disposed requests without orphaning jobs or replaying failed durability batches.
+- Bound unexpected preparation failures, reject late stale-runner results, and permit durability recovery before a fresh manual request.
+
 ## 0.43.2 — 2026-12-13 — context thresholds, Redis vector backend, and DSH RC1 compatibility
 
 Adds capacity-tiered compaction thresholds, an opt-in Redis vector-store/read-cache prototype with SQLite and cache-off defaults, and compatibility support scoped to DSH 0.3.0-rc.1. Migration remains explicit; no data or configuration is migrated automatically. RC1 support is not a claim of compatibility with stable DSH 0.3.0.

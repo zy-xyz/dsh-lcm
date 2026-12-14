@@ -21,6 +21,7 @@
  */
 import z from "@deepseek-ai/schemastery";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
+import { compactionForAgent } from "./compaction-owner.js";
 import { estimateEntryTokens } from "./compiler.js";
 import { sessionEvents } from "./events.js";
 import { DEFAULT_MAX_RECALL_TOKENS } from "./recall.js";
@@ -34,6 +35,7 @@ const inject = ["commands"];
 const USAGE = "Usage: /lcm-search <keyword|regex>";
 const EMBED_NAME = "lcm-embed";
 const EMBED_USAGE = "Usage: /lcm-embed status | /lcm-embed backfill [--apply] [--limit N] [--window]";
+const COMPACT_USAGE = "Usage: /compact (no arguments)";
 
 /**
  * lcm-x's backfill default. A pass is bounded because the cost is the texts,
@@ -228,16 +230,37 @@ function defineRecallCommand(resolved, commandName = "lcm-search") {
   };
 }
 
-/**
- * Register this row's commands for every composed human-command adapter.
- *
- * One row, one command family: `commandSet` decides which, because the two
- * rows that mount this module share one global registry and a duplicate name
- * aborts the second row. Default `search` keeps a patch written before
- * `/lcm-embed` existed working byte for byte.
- * @param ctx - context carrying the command registry.
- * @param config - `{ commandSet?, maxRecallTokens?, maxSearchHits?, vector* }`.
- */
+/** Register the sole LCM-owned /compact command over the engine background API. */
+function defineCompactCommand() {
+  return {
+    name: "compact",
+    description: "Prepare older conversation history for background compaction",
+    handler: async (invocation) => {
+      if (invocation.rawInput.trim().length > 0) return { kind: "error", text: COMPACT_USAGE };
+      // Presets isolate Cordis services separately from registration scopes.
+      // Read the retained preset provider before the no-preset host fallback.
+      const compaction = compactionForAgent(invocation.agent);
+      if (typeof compaction?.requestBackgroundCompaction !== "function") {
+        return { kind: "error", text: "Background compaction is unavailable for this agent." };
+      }
+      const request = await compaction.requestBackgroundCompaction(
+        invocation.agent,
+        invocation.signal,
+        invocation.commandId
+      );
+      if (request?.accepted !== true) {
+        return { kind: "error", text: "Background compaction was not accepted." };
+      }
+      const sessionId = request.sessionId ?? invocation.agent.session.id;
+      return {
+        kind: "success",
+        text: "Background compaction preparation accepted for session " + sessionId + "."
+      };
+    }
+  };
+}
+
+/** Register the command family selected for this Loader row. */
 function apply(ctx, config) {
   // Same overlay-before-resolve rule as the tool row: a panel edit is also the
   // value a restart starts with.
@@ -270,6 +293,7 @@ function apply(ctx, config) {
     if (resolved.commandSet === "embed") {
       disposers.push(ctx.commands.register(defineEmbedCommand(resolved)));
     } else {
+      disposers.push(ctx.commands.register(defineCompactCommand()));
       disposers.push(ctx.commands.register(defineRecallCommand(resolved, "lcm-search")));
       // G6.1: the state surface. A command, not a tool - it answers an operator's
       // question, and a tool would spend model attention on every request.
@@ -789,4 +813,4 @@ function defineEmbedCommand(resolved, commandName = EMBED_NAME) {
   };
 }
 
-export { Config, EMBED_USAGE, USAGE, apply, buildEmbedStatus, buildStatus, defineEmbedCommand, defineRecallCommand, defineStatusCommand, embedBackfill, inject, name, parseEmbedArgs, resolveConfig };
+export { Config, COMPACT_USAGE, EMBED_USAGE, USAGE, apply, buildEmbedStatus, buildStatus, defineCompactCommand, defineEmbedCommand, defineRecallCommand, defineStatusCommand, embedBackfill, inject, name, parseEmbedArgs, resolveConfig };

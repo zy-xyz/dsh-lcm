@@ -114,6 +114,47 @@ test("the automatic sweep's marker parses, and says it is automatic", () => {
   assert.equal(block.parseCompactionProgress("- 参考：自动压缩进度：已压 2/约5 片"), null);
 });
 
+test("extended progress keeps committed, estimated total, and prepared counts separate", () => {
+  const marker = "自动压缩进度：已压 3/约8 片（另有 2 片已准备）；累计用时 45s；累计回收 ~26000 tokens（估算）；剩余原文保留。";
+  const progress = block.parseCompactionProgress(marker);
+  assert.equal(progress.done, 3, "the committed/progress number comes from the explicit 已压 field");
+  assert.equal(progress.estimate, 8, "the round total remains the engine's own approximate plan");
+  assert.equal(progress.prepared, 2, "prepared work remains a separate value, never added to done again");
+  const shown = texts(renderRow(progress)).join(" ");
+  assert.match(shown, /已替换 3/u);
+  assert.match(shown, /约 8/u);
+  assert.match(shown, /已准备 2/u);
+  assert.match(shown, /持久化未确认/u);
+  assert.doesNotMatch(shown, /已提交|成功|已持久化|完成/u);
+});
+
+test("absent denominator and prepared clause stay unknown", () => {
+  const progress = block.parseCompactionProgress("自动压缩进度：累计用时 8s");
+  assert.equal(progress.done, null);
+  assert.equal(progress.estimate, null, "no total is inferred when the marker omits it");
+  assert.equal(progress.prepared, null, "no prepared count is inferred when omitted");
+});
+
+test("an incomplete count pair preserves only its explicit fields", () => {
+  const noTotal = block.parseCompactionProgress("自动压缩进度：已压 4 片（另有 2 片已准备）");
+  assert.equal(noTotal.done, 4);
+  assert.equal(noTotal.estimate, null);
+  assert.equal(noTotal.prepared, 2);
+  const shown = texts(renderRow(noTotal)).join(" ");
+  assert.match(shown, /已替换 4/u);
+  assert.match(shown, /计划 未知/u);
+  assert.doesNotMatch(shown, /null|undefined|NaN/);
+  const noDone = block.parseCompactionProgress("自动压缩进度：已压 ?/约8 片（另有 2 片已准备）");
+  assert.equal(noDone.done, null);
+  assert.equal(noDone.estimate, 8);
+  assert.match(texts(renderRow(noDone)).join(" "), /计划 约 8/u);
+  assert.doesNotMatch(texts(renderRow(noDone)).join(" "), /已替换|已提交/u);
+  const onlyPrepared = block.parseCompactionProgress("自动压缩进度：另有 0 片已准备");
+  assert.equal(onlyPrepared.done, null);
+  assert.equal(onlyPrepared.estimate, null);
+  assert.match(texts(renderRow(onlyPrepared)).join(" "), /已准备 0/u);
+});
+
 test("a partial marker still shows what it has", () => {
   // The line may grow or lose a field; losing one must not lose the row.
   const onlyPair = block.parseCompactionProgress("手动压缩进度：已压 5/约 20 片");
@@ -121,6 +162,7 @@ test("a partial marker still shows what it has", () => {
   assert.equal(onlyPair.seconds, null);
   assert.equal(onlyPair.reclaimed, null);
   assert.equal(onlyPair.keepsOriginal, false);
+  assert.equal(onlyPair.prepared, null, "legacy markers do not invent a prepared count");
 
   const onlyTime = block.parseCompactionProgress("手动压缩进度：累计用时 7.5s");
   assert.equal(onlyTime.seconds, 7.5);
@@ -157,6 +199,7 @@ function manualCompactionEvents(id, text, options = {}) {
       // the host's own recognizer would reject the fixture and silently fall back to
       // the command-only card.
       surfaceOp: "replace",
+      sourceEventSeqs: [11, 12],
       data: { content: [{ type: "text", text: "(compacted)" }], source: { kind: COMPACT_KIND, compactionId: id, sourceCommandId: "c1" } }
     });
   }
@@ -168,7 +211,7 @@ function automaticCompactionEvents(id, text) {
   return [
     { type: "compaction/start", seq: 20, time: 5, data: { compactionId: id } },
     { type: "compaction/summary", seq: 21, time: 6, data: { compactionId: id, summary: [{ type: "text", text }], shadowedSeqs: [17, 18], shadowedTokenCount: 24000 } },
-    { type: "user/message", seq: 22, time: 7, surfaceOp: "replace", data: { content: [{ type: "text", text: "(compacted)" }], source: { kind: COMPACT_KIND, compactionId: id } } }
+    { type: "user/message", seq: 22, time: 7, surfaceOp: "replace", sourceEventSeqs: [20, 21], data: { content: [{ type: "text", text: "(compacted)" }], source: { kind: COMPACT_KIND, compactionId: id } } }
   ];
 }
 
@@ -600,17 +643,101 @@ test("an ordinary automatic summary without a marker is untouched: no progress r
   assert.deepEqual(run.nodes.map((node) => node.kind), ["compaction"]);
 });
 
-test("the progress row survives a checkpoint that has not landed yet", () => {
-  // The summary is in the window but the replacement message is not: the row still
-  // has numbers to show, and it anchors on the summary it read them from.
+test("a summary without its replacement checkpoint is not shown as completed", () => {
+  // A summary is prepared work. Without the replacement event, no completed
+  // checkpoint exists, so the progress row must not claim its “已压” count.
   const run = runPipeline(manualCompactionEvents("cmp-3", MARKER, { checkpoint: false }));
   const progress = run.nodes.find((node) => node.kind === "lcm-compaction-progress");
-  assert.notEqual(progress, undefined);
-  assert.equal(progress.anchorSeq, 12.1);
+  assert.equal(progress, undefined);
   // The host's own card follows the COMMAND lifecycle and is not this plugin's to
   // gate: whatever it publishes with no checkpoint, we add exactly one row and never
   // a second command card.
   assert.equal(run.nodes.filter((node) => node.kind === "manual-compaction").length <= 1, true);
+});
+
+test("preparing and failed attempts never publish completed counts", () => {
+  const prepared = manualCompactionEvents("cmp-pending", MARKER, { checkpoint: false });
+  const failed = [...prepared, { type: "compaction/end", seq: 13, data: { compactionId: "cmp-pending", error: "commit failed" } }];
+  for (const events of [prepared.slice(0, 2), prepared, failed]) {
+    assert.equal(runPipeline(events).nodes.some((node) => node.kind === block.PROGRESS_KIND), false);
+  }
+});
+
+test("replacement without explicit matching source provenance cannot promote a marker", () => {
+  const good = manualCompactionEvents("cmp-no-provenance", MARKER);
+  const replacement = good.at(-1);
+  const variants = [
+    { ...replacement, sourceEventSeqs: undefined },
+    { ...replacement, sourceEventSeqs: null },
+    { ...replacement, sourceEventSeqs: "11,12" },
+    { ...replacement, sourceEventSeqs: [11, 999] }
+  ];
+  for (const invalid of variants) {
+    const events = [...good.slice(0, -1), invalid];
+    assert.equal(runPipeline(events).nodes.some((node) => node.kind === block.PROGRESS_KIND), false,
+      "invalid or non-matching provenance cannot confirm the pending summary: " + String(invalid.sourceEventSeqs));
+  }
+  const valid = runPipeline(good).nodes.find((node) => node.kind === block.PROGRESS_KIND);
+  assert.ok(valid, "a replacement explicitly citing the marker summary still displays progress");
+  assert.equal(valid.data.progress.done, 3);
+});
+
+test("replacement states only the in-memory fact and never implies persistence", () => {
+  const events = manualCompactionEvents("cmp-memory-only", MARKER);
+  const noEnd = runPipeline(events).nodes.find((node) => node.kind === block.PROGRESS_KIND);
+  assert.ok(noEnd);
+  const noEndText = texts(renderProgressNode(noEnd)).join(" ");
+  assert.equal(noEnd.data.persistenceUnconfirmed, true);
+  assert.equal(noEnd.data.failed, false);
+  assert.match(noEndText, /已替换/u);
+  assert.match(noEndText, /持久化未确认/u);
+  assert.doesNotMatch(noEndText, /已提交|成功|已持久化|完成/u);
+
+  const endWithoutError = [...events, { type: "compaction/end", seq: 14, data: { compactionId: "cmp-memory-only" } }];
+  const ended = runPipeline(endWithoutError).nodes.find((node) => node.kind === block.PROGRESS_KIND);
+  assert.equal(ended.data.failed, false, "end without error is not flush-success evidence");
+  assert.equal(ended.data.persistenceUnconfirmed, true);
+  assert.doesNotMatch(texts(renderProgressNode(ended)).join(" "), /已提交|成功|已持久化|完成/u);
+});
+
+test("same-id end errors mark failure before or after replacement, never success", () => {
+  const withReplacement = manualCompactionEvents("cmp-fail-after", MARKER);
+  const errorAfter = [...withReplacement, { type: "compaction/end", seq: 14, data: { compactionId: "cmp-fail-after", error: "flush failed" } }];
+  const after = runPipeline(errorAfter).nodes.find((node) => node.kind === block.PROGRESS_KIND);
+  assert.ok(after);
+  assert.equal(after.data.failed, true);
+  assert.equal(after.data.persistenceUnconfirmed, true);
+  assert.match(texts(renderProgressNode(after)).join(" "), /压缩失败.*持久化未确认/u);
+  assert.doesNotMatch(texts(renderProgressNode(after)).join(" "), /已提交|成功|已持久化|完成/u);
+
+  const started = manualCompactionEvents("cmp-fail-before", MARKER, { checkpoint: false });
+  const errorBefore = [...started, { type: "compaction/end", seq: 13, data: { compactionId: "cmp-fail-before", error: "commit failed" } }];
+  assert.equal(runPipeline(errorBefore).nodes.some((node) => node.kind === block.PROGRESS_KIND), false, "an error without replacement cannot promote the pending marker");
+  const laterReplacement = [...errorBefore, {
+    type: "user/message", seq: 14, time: 5, surfaceOp: "replace",
+    sourceEventSeqs: [11, 12],
+    data: { content: [{ type: "text", text: "(compacted)" }], source: { kind: COMPACT_KIND, compactionId: "cmp-fail-before", sourceCommandId: "c1" } }
+  }];
+  const before = runPipeline(laterReplacement).nodes.find((node) => node.kind === block.PROGRESS_KIND);
+  assert.ok(before);
+  assert.equal(before.data.failed, true);
+  assert.equal(before.data.persistenceUnconfirmed, true);
+  assert.match(texts(renderProgressNode(before)).join(" "), /压缩失败.*持久化未确认/u);
+});
+
+test("checkpoint replay uses marker snapshots without accumulating them", () => {
+  const first = "自动压缩进度：已压 3/约8 片（另有 2 片已准备）";
+  const next = "自动压缩进度：已压 4/约8 片（另有 1 片已准备）";
+  const one = automaticCompactionEvents("cmp-snapshot-1", first);
+  const two = automaticCompactionEvents("cmp-snapshot-2", next).map((event) => ({ ...event, seq: event.seq + 10, ...(event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs.map((seq) => seq + 10) }) }));
+  const events = [...one, ...two];
+  for (const replay of [events, events]) {
+    const nodes = runPipeline(replay).nodes.filter((node) => node.kind === block.PROGRESS_KIND);
+    assert.deepEqual(nodes.map((node) => [node.data.progress.done, node.data.progress.estimate, node.data.progress.prepared]), [[3, 8, 2], [4, 8, 1]]);
+  }
+  const complete = block.parseCompactionProgress("手动压缩进度：已压 8/约8 片");
+  assert.equal(complete.prepared, null, "equal counts cannot invent zero prepared work");
+  assert.doesNotMatch(texts(renderRow(complete)).join(" "), /完成|100%/u, "an estimated total is not an exact completion signal");
 });
 
 test("the Definition never claims, and its kind is not the host's", () => {
@@ -654,6 +781,10 @@ function elements(node, out = []) {
 
 function renderRow(progress, t = (key) => key) {
   return block.CompactionProgressRow({ node: { data: { progress } }, t });
+}
+
+function renderProgressNode(node, t = (key) => key) {
+  return block.CompactionProgressRow({ node, t });
 }
 
 test("the row states the numbers and never a proportion", () => {
@@ -700,7 +831,7 @@ test("a partial row renders only what it has", () => {
 
   // Nothing to show at all: no row, rather than an empty strip.
   assert.equal(renderRow(null), null);
-  assert.equal(renderRow({ raw: "x", done: null, estimate: null, seconds: null, reclaimed: null, keepsOriginal: false }), null);
+  assert.equal(renderRow({ raw: "x", done: null, estimate: null, prepared: null, seconds: null, reclaimed: null, keepsOriginal: false }), null);
 });
 
 test("localized seats are used when they resolve, and the Chinese copy otherwise", () => {
@@ -709,6 +840,12 @@ test("localized seats are used when they resolve, and the Chinese copy otherwise
   // would: everything the row prints then comes from the seat.
   const english = {
     progressLabel: "Manual compaction",
+    progressDoneLabel: "replaced",
+    progressPreparedLabel: "prepared",
+    progressPlanLabel: "planned",
+    progressUnknown: "unknown",
+    progressPersistenceUnconfirmed: "persistence unconfirmed",
+    progressFailed: "compaction failed",
     progressUnit: " slices",
     progressAbout: "~",
     progressEstimateTag: "estimate",
@@ -805,8 +942,32 @@ test("the anchor survives the window update paths the engine actually uses", () 
   assert.notEqual(appended, undefined, "the row survives an append");
   assert.equal(appended.key, key, "and keeps its identity, so React does not remount it");
   assert.equal(appended.anchorSeq, 13.1, "the anchor is the landed checkpoint, not the newer summary");
-  assert.equal(appended.data.progress.done, 7, "the numbers are the newest the engine reported");
-  assert.equal(appended.data.progress.seconds, 95);
+  assert.equal(appended.data.progress.done, 3, "an unpaired newer summary cannot overwrite the last completed count");
+  assert.equal(appended.data.progress.seconds, 41);
+
+  // A same-id but older replacement only names the prior summary and therefore
+  // cannot promote this newer marker.
+  pipeline.assembler.append({ event: {
+    type: "user/message", seq: 16, time: 7, surfaceOp: "replace",
+    sourceEventSeqs: [11, 12],
+    data: { content: [{ type: "text", text: "(older replacement)" }], source: { kind: COMPACT_KIND, compactionId: "cmp-w", sourceCommandId: "c1" } }
+  } });
+  const afterOldReplacement = pipeline.read().nodes.find((node) => node.kind === "lcm-compaction-progress");
+  assert.equal(afterOldReplacement.data.progress.done, 3, "a replacement of an older summary cannot promote the newer marker");
+  // Once the matching replacement checkpoint lands, and only then, pending
+  // progress becomes the new in-memory replacement snapshot.
+  pipeline.assembler.append({ event: {
+    type: "user/message", seq: 17, time: 8, surfaceOp: "replace",
+    sourceEventSeqs: [11, 12, 15],
+    data: { content: [{ type: "text", text: "(compacted)" }], source: { kind: COMPACT_KIND, compactionId: "cmp-w", sourceCommandId: "c1" } }
+  } });
+  const afterReplacement = pipeline.read();
+  const replaced = afterReplacement.nodes.find((node) => node.kind === "lcm-compaction-progress");
+  assert.notEqual(replaced, undefined);
+  assert.equal(replaced.key, key);
+  assert.equal(replaced.anchorSeq, 17.1);
+  assert.equal(replaced.data.progress.done, 7);
+  assert.equal(replaced.data.progress.seconds, 95);
 
   // PREPEND: an older page arrives. The row must keep its key; a changed key would
   // scroll the transcript to a row that no longer exists.

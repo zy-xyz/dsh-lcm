@@ -50,19 +50,19 @@ test("legacyNames: false drops the original names", () => {
   assert.deepEqual(tools.sort(), ["lcm_expand", "lcm_search", "lcm_timeline"]);
 });
 
-test("commands register both /lcm-search and /recall", () => {
+test("commands register /compact plus /lcm-search and /recall", () => {
   const { ctx, commands } = recorder();
   command.apply(ctx, {});
   // /lcm-status joined the surface for G6.1: an operator needs to see what the
   // engine holds after a compaction, and it is a command rather than a tool so it
   // costs no model attention on ordinary requests.
-  assert.deepEqual(commands.sort(), ["lcm-search", "lcm-status", "recall"]);
+  assert.deepEqual(commands.sort(), ["compact", "lcm-search", "lcm-status", "recall"]);
 });
 
 test("legacyNames: false drops the original command name", () => {
   const { ctx, commands } = recorder();
   command.apply(ctx, { legacyNames: false });
-  assert.deepEqual(commands, ["lcm-search", "lcm-status"]);
+  assert.deepEqual(commands.sort(), ["compact", "lcm-search", "lcm-status"]);
 });
 
 test("/lcm-search stays lexical and refuses a vector rank instead of ignoring it", () => {
