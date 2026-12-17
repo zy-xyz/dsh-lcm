@@ -7,13 +7,41 @@ import { join } from "node:path";
 import test from "node:test";
 import { openVectorStore, writeVector, embeddedIdOf } from "../src/vector-store.js";
 import { makeRedisVectorStore } from "../src/redis-vector-store.js";
-import { migrateSqliteVectorsToRedis, previewSqliteToRedisMigration, verifySqliteRedisMigration, planRedisToSqliteMigration, applyRedisToSqliteMigration, resumeRedisToSqliteMigration, verifyRedisSqliteMigration } from "../src/vector-store-migration.js";
+import { fakeRedisStore } from "./fake-redis-store.js";
+import { migrateSqliteVectorsToRedis, planSqliteToRedisMigration, resumeSqliteToRedisMigration, previewSqliteToRedisMigration, verifySqliteRedisMigration, planRedisToSqliteMigration, applyRedisToSqliteMigration, resumeRedisToSqliteMigration, verifyRedisSqliteMigration } from "../src/vector-store-migration.js";
 const serverPolicyEvidence={maxmemoryPolicy:"noeviction",persistenceVerified:true,configuredMaxMemoryBytes:1000000};
-function fakeRedis(){const m=new Map();const sets=new Map();return{async get(k){return m.get(k)??null;},async set(k,v){m.set(k,v);return"OK";},async del(...ks){for(const k of ks)m.delete(k);},async hSet(k,o){const x=JSON.parse(m.get(k)||"{}");Object.assign(x,o);m.set(k,JSON.stringify(x));},async hGetAll(k){return JSON.parse(m.get(k)||"{}");},async hGet(k,f){return(JSON.parse(m.get(k)||"{}")[f]??null);},async sAdd(k,...v){const x=sets.get(k)||new Set();v.forEach(a=>x.add(a));sets.set(k,x);},async sMembers(k){return[...(sets.get(k)||[])];},async sRem(k,...v){const x=sets.get(k)||new Set();v.forEach(a=>x.delete(a));sets.set(k,x);}};}
+const fakeRedis = () => fakeRedisStore();
 
 test("migration preview rejects insufficient capacity before writing",async()=>{const dir=await mkdtemp(join(tmpdir(),"lcm-migrate-"));const cfg={cacheDir:dir,dim:2,model:"m"},s=openVectorStore(cfg);try{writeVector(s,"a",Float32Array.from([1,2]));const id=s.identity;const plan=previewSqliteToRedisMigration({sqlitePath:s.file,identityHash:id,targetAvailableBytes:1,redisMemoryBudgetBytes:1000000,hostAvailableThresholdBytes:1000000,serverPolicyEvidence});assert.equal(plan.capacityOk,false);const target=makeRedisVectorStore({redis:fakeRedis(),databasePath:s.file,identityHash:id,dim:2,model:"m"});await assert.rejects(migrateSqliteVectorsToRedis({sqlitePath:s.file,identityHash:id,targetStore:target,targetAvailableBytes:1,redisMemoryBudgetBytes:1000000,hostAvailableThresholdBytes:1000000,serverPolicyEvidence}),/migration refused/u);assert.equal((await target.allEmbeddedIds()).size,0);await target.close();}finally{s.db.close();await rm(dir,{recursive:true,force:true});}});
 
-test("migration copies exact bytes, resumes by cursor and verifies idempotently",async()=>{const dir=await mkdtemp(join(tmpdir(),"lcm-migrate-"));const cfg={cacheDir:dir,dim:2,model:"m"},s=openVectorStore(cfg);const id=s.identity,redis=fakeRedis(),target=makeRedisVectorStore({redis,databasePath:s.file,identityHash:id,dim:2,model:"m"});try{for(const [t,v] of [["a",[1,2]],["b",[3,4]],["c",[5,6]]])writeVector(s,t,Float32Array.from(v),7);await assert.rejects(migrateSqliteVectorsToRedis({sqlitePath:s.file,identityHash:id,targetStore:target,targetAvailableBytes:100000,redisMemoryBudgetBytes:100000,hostAvailableThresholdBytes:100000,serverPolicyEvidence,batchSize:1,onProgress:({copied})=>{if(copied===1)throw Error("crash");}}),/crash/u);const result=await migrateSqliteVectorsToRedis({sqlitePath:s.file,identityHash:id,targetStore:target,targetAvailableBytes:100000,redisMemoryBudgetBytes:100000,hostAvailableThresholdBytes:100000,serverPolicyEvidence,batchSize:1});assert.equal(result.complete,true);assert.equal(result.copied,2);assert.deepEqual(await verifySqliteRedisMigration({sqlitePath:s.file,identityHash:id,targetStore:target}),{ok:true,entries:3,bytes:24,sha256:result.verification.sha256,targetEntries:3,targetBytes:24});const again=await migrateSqliteVectorsToRedis({sqlitePath:s.file,identityHash:id,targetStore:target,targetAvailableBytes:100000,redisMemoryBudgetBytes:100000,hostAvailableThresholdBytes:100000,serverPolicyEvidence,batchSize:2});assert.equal(again.complete,true);assert.equal((await target.allEmbeddedIds()).size,3);}finally{await target.close();s.db.close();await rm(dir,{recursive:true,force:true});}});
+test("migration copies exact bytes, resumes by immutable plan and verifies idempotently",async()=>{
+  const dir=await mkdtemp(join(tmpdir(),"lcm-migrate-")),cfg={cacheDir:dir,dim:2,model:"m"},s=openVectorStore(cfg),id=s.identity;
+  const target=makeRedisVectorStore({redis:fakeRedis(),databasePath:s.file,identityHash:id,dim:2,model:"m"});
+  try{
+    for(const [t,v] of [["a",[1,2]],["b",[3,4]],["c",[5,6]]])writeVector(s,t,Float32Array.from(v),7);
+    const plan=planSqliteToRedisMigration({sqlitePath:s.file,identityHash:id,targetKey:target.migrationTargetKey,targetAvailableBytes:100000,redisMemoryBudgetBytes:100000,hostAvailableThresholdBytes:100000,serverPolicyEvidence});
+    await assert.rejects(migrateSqliteVectorsToRedis({sqlitePath:s.file,identityHash:id,targetStore:target,plan,batchSize:1,onProgress:({copied})=>{if(copied===1)throw Error("crash");}}),/crash/u);
+    const result=await resumeSqliteToRedisMigration({sqlitePath:s.file,identityHash:id,targetStore:target,plan,batchSize:1});
+    assert.equal(result.complete,true);assert.equal(result.copied,2);
+    assert.deepEqual(await verifySqliteRedisMigration({sqlitePath:s.file,identityHash:id,targetStore:target,plan}),{ok:true,entries:3,bytes:24,sha256:result.verification.sha256,targetEntries:3,targetBytes:24});
+    const again=await resumeSqliteToRedisMigration({sqlitePath:s.file,identityHash:id,targetStore:target,plan,batchSize:2});
+    assert.equal(again.complete,true);assert.equal((await target.allEmbeddedIds()).size,3);
+  }finally{await target.close();s.db.close();await rm(dir,{recursive:true,force:true});}
+});
+
+test("forward plan is immutable and rejects source drift before resuming",async()=>{
+  const dir=await mkdtemp(join(tmpdir(),"lcm-forward-drift-")),s=openVectorStore({cacheDir:dir,dim:2,model:"m"}),id=s.identity;
+  const target=makeRedisVectorStore({redis:fakeRedis(),databasePath:s.file,identityHash:id,dim:2,model:"m"});
+  try{
+    writeVector(s,"a",Float32Array.from([1,2]),3);
+    const plan=planSqliteToRedisMigration({sqlitePath:s.file,identityHash:id,targetKey:target.migrationTargetKey,targetAvailableBytes:100000,redisMemoryBudgetBytes:100000,hostAvailableThresholdBytes:100000,serverPolicyEvidence});
+    const forged={...plan,targetAvailableBytes:0};
+    await assert.rejects(migrateSqliteVectorsToRedis({sqlitePath:s.file,identityHash:id,targetStore:target,plan:forged}),/MIGRATION_PLAN_MISMATCH/u);
+    writeVector(s,"b",Float32Array.from([3,4]),3);
+    await assert.rejects(resumeSqliteToRedisMigration({sqlitePath:s.file,identityHash:id,targetStore:target,plan}),/SOURCE_CHANGED/u);
+    assert.equal((await target.allEmbeddedIds()).size,0);
+  }finally{await target.close();s.db.close();await rm(dir,{recursive:true,force:true});}
+});
 
 test("Redis-to-SQLite reverse migration plans, resumes, verifies bytes and metadata, and is idempotent", async () => {
   const dir = await mkdtemp(join(tmpdir(), "lcm-reverse-"));
@@ -236,7 +264,25 @@ test("reverse migration verification requires marker target inode, not only iden
     for (const verifyPlan of [undefined, plan]) {
       const checked = await verifyRedisSqliteMigration({ sourceStore: source, targetPath, plan: verifyPlan });
       assert.equal(checked.ok, false);
-      assert.match(checked.reason, /TARGET_CHANGED: target inode differs from migration marker/u);
+      assert.match(checked.reason, /TARGET_CHANGED: target inode\/directory differs from migration marker/u);
     }
   } finally { await source.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("reverse snapshot refuses metadata-only Redis rows instead of silently dropping them", async () => {
+  const dir=await mkdtemp(join(tmpdir(),"lcm-reverse-meta-only-")),source=makeRedisVectorStore({redis:fakeRedis(),databasePath:"isolated-meta-source",identityHash:"identity",dim:2,model:"m"});
+  try {
+    await source.registerProfile(); await source.writeVector("a",Float32Array.from([1,2]),1);
+    const normal=source.allMetaIds.bind(source); source.allMetaIds=async()=>new Set([...await normal(),"metadata-without-vector"]);
+    await assert.rejects(planRedisToSqliteMigration({sourceStore:source,targetPath:join(dir,"target.sqlite"),targetAvailableBytes:100000}),/UNSUPPORTED_SOURCE_SCHEMA/u);
+    assert.equal(existsSync(join(dir,"target.sqlite")),false);
+  } finally { await source.close(); await rm(dir,{recursive:true,force:true}); }
+});
+
+test("reverse snapshot rejects a target path in a shared non-private directory", async () => {
+  const source=makeRedisVectorStore({redis:fakeRedis(),databasePath:"isolated-path-source",identityHash:"identity",dim:2,model:"m"});
+  try {
+    await source.registerProfile(); await source.writeVector("a",Float32Array.from([1,2]),1);
+    await assert.rejects(planRedisToSqliteMigration({sourceStore:source,targetPath:join(tmpdir(),"lcm-unsafe-target.sqlite"),targetAvailableBytes:100000}),/UNSAFE_TARGET_DIRECTORY/u);
+  } finally { await source.close(); }
 });

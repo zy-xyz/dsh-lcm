@@ -154,6 +154,7 @@ const Config = z.object({
   vectorEnabled: z.boolean(),
   vectorStoreBackend: z.union([z.const("sqlite"), z.const("redis")]),
   vectorReadCache: z.union([z.const("off"), z.const("redis")]),
+  vectorRedisNamespace: z.string().min(2).max(256),
   vectorRedisUrlEnv: z.string().min(1),
   vectorRedisMaxEntries: z.number().step(1).min(1),
   vectorRedisMaxBytes: z.number().step(1).min(1),
@@ -230,32 +231,60 @@ function defineRecallCommand(resolved, commandName = "lcm-search") {
   };
 }
 
-/** Register the sole LCM-owned /compact command over the engine background API. */
+/** Register the sole LCM-owned /compact command over the engine compaction APIs. */
 function defineCompactCommand() {
   return {
     name: "compact",
-    description: "Prepare older conversation history for background compaction",
+    description: "Compact older conversation history",
     handler: async (invocation) => {
       if (invocation.rawInput.trim().length > 0) return { kind: "error", text: COMPACT_USAGE };
       // Presets isolate Cordis services separately from registration scopes.
       // Read the retained preset provider before the no-preset host fallback.
       const compaction = compactionForAgent(invocation.agent);
-      if (typeof compaction?.requestBackgroundCompaction !== "function") {
-        return { kind: "error", text: "Background compaction is unavailable for this agent." };
+      try {
+        // Agent.status is the host-owned activity signal. An idle agent has no
+        // open turn, so the command can wait for the complete foreground pass and
+        // its durable commits. Never infer idleness from inbox shape: maintenance
+        // and wake races make that an unsafe proxy.
+        if (invocation.agent.status === "idle") {
+          if (typeof compaction?.compactNow !== "function") {
+            return { kind: "error", text: "Foreground compaction is unavailable for this agent." };
+          }
+          const result = await compaction.compactNow(
+            invocation.agent,
+            invocation.signal,
+            invocation.commandId
+          );
+          const sessionId = invocation.agent.session.id;
+          return {
+            kind: "success",
+            text: "Foreground compaction completed for session " + sessionId +
+              (result === null ? " (nothing to compact)." : ".")
+          };
+        }
+        if (typeof compaction?.requestBackgroundCompaction !== "function") {
+          return { kind: "error", text: "Background compaction is unavailable for this agent." };
+        }
+        const request = await compaction.requestBackgroundCompaction(
+          invocation.agent,
+          invocation.signal,
+          invocation.commandId
+        );
+        if (request?.accepted !== true) {
+          return { kind: "error", text: "Background compaction was not accepted." };
+        }
+        const sessionId = request.sessionId ?? invocation.agent.session.id;
+        return {
+          kind: "success",
+          text: "Background compaction preparation accepted for session " + sessionId + "."
+        };
+      } catch (error) {
+        // Accepted means only queued for an active turn, never completed.
+        return {
+          kind: "error",
+          text: error instanceof Error ? error.message : String(error)
+        };
       }
-      const request = await compaction.requestBackgroundCompaction(
-        invocation.agent,
-        invocation.signal,
-        invocation.commandId
-      );
-      if (request?.accepted !== true) {
-        return { kind: "error", text: "Background compaction was not accepted." };
-      }
-      const sessionId = request.sessionId ?? invocation.agent.session.id;
-      return {
-        kind: "success",
-        text: "Background compaction preparation accepted for session " + sessionId + "."
-      };
     }
   };
 }

@@ -1,6 +1,6 @@
 {
   "name": "dsh-lcm",
-  "version": "0.43.4",
+  "version": "0.43.5",
   "description": "Lossless Context Management compaction engine for the DeepSeek Harness — LLM leaf summaries over an append-only log, with lcm_expand/lcm_search recovery",
   "type": "module",
   "main": "src/index.js",
@@ -60,15 +60,22 @@
     "docs/G0-RUNBOOK.md",
     "docs/PRODUCTION-INSTALL.md",
     "docs/DSH-INTEGRATION-TEST.md",
-    "test/dsh-integration-runner.mjs",
+    "scripts/dsh-integration-runner.mjs",
+    "scripts/dsh-root-owner-runner.mjs",
+    "scripts/dsh-redis-headless-runner.mjs",
+    "scripts/redis-preflight.mjs",
+    "scripts/redis-staging-integrity.mjs",
+    "scripts/prepare-rc3-staging.mjs",
+    "docs/OFFLINE-TEST-DISCOVERY.md",
     "test/fixtures/dsh-integration-session.jsonl",
     "bench/REPORT.md",
     "bench/METHODOLOGY.md"
   ],
   "scripts": {
     "check": "node --check src/index.js && node --check src/journal.js && node --check src/pressure-notice.js && node --check src/log-store.js && node --check src/summarize.js && node --check src/region.js && node --check src/compiler.js && node --check src/tool.js && node --check src/command.js && node --check src/recall.js && node --check src/search.js && node --check src/vectors.js && node --check src/tool-compat.js && node --check src/session-compat.js && node --check gate/index.js",
-    "test": "node --import ./test/setup-temp-home.mjs --test",
-    "test:dsh": "node ./test/dsh-integration-runner.mjs"
+    "test": "node --import ./test/setup-temp-home.mjs --test test/*.test.js",
+    "test:dsh": "node ./scripts/dsh-integration-runner.mjs --run-profile",
+    "test:dsh:owner": "node ./scripts/dsh-root-owner-runner.mjs --run-profile"
   },
   "engines": {
     "node": ">=18"
@@ -84,12 +91,12 @@
   "license": "MIT",
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
-    "@deepseek-ai/dsh-compaction": ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2",
-    "@deepseek-ai/dsh-llm": ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2",
-    "@deepseek-ai/dsh-session": ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2",
-    "@deepseek-ai/dsh-token-meter": ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2",
-    "@deepseek-ai/dsh-util-values": ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2",
+    "@deepseek-ai/dsh-compaction": ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3",
+    "@deepseek-ai/dsh-llm": ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3",
+    "@deepseek-ai/dsh-session": ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3",
+    "@deepseek-ai/dsh-token-meter": ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3",
+    "@deepseek-ai/dsh-tools": ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3",
+    "@deepseek-ai/dsh-util-values": ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3",
     "@deepseek-ai/schemastery": "^3.18.1"
   },
   "peerDependenciesMeta": {

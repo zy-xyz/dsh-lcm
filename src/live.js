@@ -559,7 +559,7 @@ export const HOT_KEYS = Object.freeze([
     surface: "vector",
     type: "string",
     label: "向量缓存目录",
-    desc: "向量缓存放在哪。默认 .lcm-vectors，按模型名再分一层子目录。",
+    desc: "向量缓存默认 .lcm-vectors；相对路径基于当前 DSH_HOME（未设置则 ~/.dsh），不随启动目录改变。显式绝对路径原样使用。",
     risk: "换目录等于现有缓存全部看不见，需要重新回填。"
   },
   {

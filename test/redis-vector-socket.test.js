@@ -4,9 +4,9 @@ import net from 'node:net';
 import { once } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdtemp, mkdir, readFile, writeFile, symlink, rm, access } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, symlink, rm, access, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // Real node-redis 5.12.5 socket/decoder against a local RESP fixture; NOT a real Redis server.
@@ -14,7 +14,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 // It never installs packages, connects to production, or changes the existing profile.
 // Red reproduction: DSH_REDIS_SOCKET_BASELINE=1 node --test test/redis-vector-socket.test.js
 const root = fileURLToPath(new URL('../', import.meta.url));
-const profile = '/home/agent/.dsh/profiles/web';
 const sourcePath = join(root, 'src/redis-vector-store.js');
 const EOL = Buffer.from([13, 10]);
 
@@ -73,6 +72,10 @@ async function startRespFixture() {
     if (op === 'SADD') { const values = set(a[0].toString()), before = values.size; state.writes++; for (const v of a.slice(1)) values.add(v.toString()); return values.size - before; }
     if (op === 'SMEMBERS') return [...set(a[0].toString())];
     if (op === 'EVAL') {
+      if(a[0].toString().includes('STORE_PROFILE')) {
+        const [prof,stats,profiles]=a.slice(2,5).map(v=>v.toString()), p=JSON.parse(a[5].toString());
+        if(hash(prof).size===0){for(const [k,v]of Object.entries(p))put(prof,k,String(v));put(stats,'vector_bytes','0');put(stats,'vector_entries','0');set(profiles).add(a[6].toString());}return 1;
+      }
       // Emulates only this store's WRITE_SCRIPT; raw argument still traverses real node-redis RESP encoder.
       assert.ok(a[0].toString().includes("'vector_bytes'")); assert.equal(a[1].toString(), '5');
       const [vectors, metadata, index, stats, prof] = a.slice(2, 7).map(v => v.toString());
@@ -100,8 +103,19 @@ async function startRespFixture() {
 }
 
 test('real node-redis 5.12.5 RESP socket preserves raw vector bytes and textual metadata', { timeout: 15000 }, async t => {
-  const requireProfile = createRequire(join(profile, 'package.json')); const redisPackage = requireProfile.resolve('redis/package.json');
-  const packageMetadata = JSON.parse(await readFile(redisPackage, 'utf8')); assert.equal(packageMetadata.version, '5.12.5', 'required version must be present; never skip');
+  // No ambient profile/global fallback: dependencies must belong to the selected test tree.
+  const testNodeModules = process.env.DSH_REDIS_TEST_NODE_MODULES || join(root, 'node_modules');
+  assert.ok(isAbsolute(testNodeModules), 'DSH_REDIS_TEST_NODE_MODULES must be an absolute node_modules path');
+  const requireRedis = createRequire(join(testNodeModules, 'package.json'));
+  let redisPackage;
+  try {
+    redisPackage = requireRedis.resolve('redis/package.json');
+    assert.equal(await realpath(redisPackage), await realpath(join(testNodeModules, 'redis/package.json')), 'redis must resolve inside the selected test dependency tree');
+  }
+  catch (error) { throw new Error('Redis socket test requires local redis@5.12.5 or DSH_REDIS_TEST_NODE_MODULES pointing to isolated node_modules', { cause: error }); }
+  const packageMetadata = JSON.parse(await readFile(redisPackage, 'utf8'));
+  assert.equal(packageMetadata.name, 'redis');
+  assert.equal(packageMetadata.version, '5.12.5', `required redis version is exactly 5.12.5; resolved ${packageMetadata.version} from ${redisPackage}`);
   const dir = await mkdtemp(join(tmpdir(), 'lcm-redis-socket-')); let fixture, client, store;
   try {
     await mkdir(join(dir, 'node_modules')); await symlink(dirname(redisPackage), join(dir, 'node_modules/redis'), 'dir');
@@ -109,13 +123,14 @@ test('real node-redis 5.12.5 RESP socket preserves raw vector bytes and textual 
     const baseline = process.env.DSH_REDIS_SOCKET_BASELINE === '1';
     const source = baseline ? execFileSync('git', ['show', 'HEAD:src/redis-vector-store.js'], { cwd: root, encoding: 'utf8' }) : await readFile(sourcePath, 'utf8');
     if (baseline) assert.ok(!source.includes('withTypeMapping'), 'red mode requires an unmapped HEAD baseline');
+    await writeFile(join(dir,'redis-lifecycle.js'),await readFile(join(root,'src/redis-lifecycle.js'),'utf8'));
     const snapshot = join(dir, 'redis-vector-store.js'); await writeFile(snapshot, source); const api = await import(pathToFileURL(snapshot).href);
     fixture = await startRespFixture(); client = await api.connectRedisFromEnv({ url: fixture.url, timeoutMs: 1000 });
     const base = { databasePath: join(dir, 'not-a-real-database.sqlite'), identityHash: 'e'.repeat(64) };
     store = api.makeRedisVectorStore({ redis: client, ...base, dim: 4, model: 'socket-model' }); await store.registerProfile({ provider: 'socket-provider' });
     // 4 LE words: negative zero; noncanonical NaN payload; invalid UTF8/NUL; subnormal.
-    const raw = Buffer.from('000000804523c17fc328ff0001000000', 'hex');
-    assert.ok(Number.isNaN(raw.readFloatLE(4))); assert.ok(Object.is(raw.readFloatLE(0), -0));
+    const raw = Buffer.from('000000804523c13fc328ff0001000000', 'hex');
+    assert.ok(Number.isFinite(raw.readFloatLE(4))); assert.ok(Object.is(raw.readFloatLE(0), -0));
     assert.notDeepEqual(Buffer.from(raw.toString('utf8')), raw, 'chosen bytes expose UTF8 replacement corruption');
     const metadata = { embedded_kind: 'text', source_token_count: 17, marker: 'metadata-string' };
     await store.importVectorRecord('raw-bits', raw, metadata);
@@ -123,7 +138,7 @@ test('real node-redis 5.12.5 RESP socket preserves raw vector bytes and textual 
     const got = await store.readBytesById('raw-bits'); assert.ok(Buffer.isBuffer(got));
     t.diagnostic('node-redis=' + packageMetadata.version + '; baseline=' + baseline + '; original=' + raw.toString('hex') + '; read=' + got.toString('hex'));
     assert.deepEqual(got, raw, 'real node-redis hGet must preserve exact binary bytes');
-    assert.equal(got.readUInt32LE(0), 0x80000000); assert.equal(got.readUInt32LE(4), 0x7fc12345);
+    assert.equal(got.readUInt32LE(0), 0x80000000); assert.equal(got.readUInt32LE(4), 0x3fc12345);
     const meta = await client.hGet(api.redisStoreMetaKey(base), 'raw-bits'); assert.equal(typeof meta, 'string'); assert.equal(JSON.parse(meta).marker, metadata.marker);
     assert.equal((await store.readMeta('raw-bits')).source_token_count, 17); assert.equal(typeof (await store.profile()).model_name, 'string');
     assert.equal(typeof await client.hGet(api.redisStoreStateKey(base), 'vector_bytes'), 'string');

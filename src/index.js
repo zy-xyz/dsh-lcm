@@ -730,6 +730,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     vectorEnabled: z.boolean(),
     vectorStoreBackend: z.union([z.const("sqlite"), z.const("redis")]),
     vectorReadCache: z.union([z.const("off"), z.const("redis")]),
+    vectorRedisNamespace: z.string().min(2).max(256),
     vectorRedisUrlEnv: z.string(),
     vectorRedisMaxEntries: maxTokensSchema,
     vectorRedisMaxBytes: maxTokensSchema,
@@ -1460,7 +1461,19 @@ export class LcmCompactionEngine extends CompactionEngine {
       // the user did next. The job continues to the SAME floor instead — generating
       // off-surface and committing in short transactions — so the old branch is gone
       // rather than kept beside it.
-      this._backgroundCompact(agent);
+      const session = agent.session;
+      const manualBatch = this.backgroundJobs?.get(session.id);
+      if (manualBatch?.manual === true && manualBatch.atomicBatch !== undefined) {
+        void this._commitBackgroundAtBoundary(agent, undefined, null).catch((error) => {
+          engineDebug(this.config, "manual background commit at idle failed: " + describeError(error));
+        }).then(() => {
+          const current = this.backgroundJobs?.get(session.id);
+          if (current?.manual === true && current.atomicBatch === undefined && this.manualBackgroundRequests?.has(session.id)) {
+            this._backgroundCompact(agent);
+          }
+        });
+      }
+      else this._backgroundCompact(agent);
       // The speculative cache is a different feature with its own switch: unchanged, and
       // never while a job is folding this session.
       this._prepareNextLeaf(agent, { fromIdle: true });
@@ -2280,12 +2293,18 @@ export class LcmCompactionEngine extends CompactionEngine {
    * @param signal - the turn signal.
    * @returns the compaction result, or null when nothing is ready.
    */
-  async _commitBackgroundAtBoundary(agent, signal) {
+  async _commitBackgroundAtBoundary(agent, signal, owner = "current-turn") {
     const session = agent?.session;
     if (session === undefined || session === null || this._flushLatched(agent) || !this.ownsAgent(agent)) return null;
     const job = this.backgroundJobs?.get(session.id);
     const batch = job?.atomicBatch;
     if (batch === undefined || batch.bodies.length !== batch.plan.length) return null;
+    // A manual request may prepare while its call is active, but later model/tool
+    // events can legitimately shift the planner's source ranges. Keep the prepared
+    // batch off-surface until the agent is truly idle; then runMaintenance reserves
+    // the idle window and the full identity check still protects the atomic append.
+    if (job.manual === true && owner === "current-turn") return null;
+    if (owner === null) return agent.runMaintenance((idleSignal) => this._commitBackgroundAtBoundary(agent, idleSignal, "idle-safe"));
     if (signal?.aborted === true || agent?.inbox?.hasPending === true) return null;
     const spec = await this._proactiveSpec(agent);
     if (spec === undefined) {
@@ -2321,7 +2340,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       const results = await commitBatchSurface(this.regionDependencies(), session, agent, {
         plan: batch.plan, bodies: progressBodies, identity: batch.identity
       }, {
-        owner: "current-turn", signal,
+        owner: owner === "idle-safe" ? null : "current-turn", signal,
         sourceCommandId: job.manual === true ? job.sourceCommandId : undefined,
         flush: async () => { await this.ctx.sessions.flush(session); }
       });
@@ -2367,6 +2386,18 @@ export class LcmCompactionEngine extends CompactionEngine {
       } else {
         const identityReason = atomicBatchIdentityReason(error);
         if (identityReason !== undefined) {
+          if (job.manual === true && identityReason === "source-plan") {
+            // New conversation events may legitimately change how the planner
+            // groups the old prefix while an active-turn preparation is running.
+            // Keep the manual request alive, discard only this stale plan and
+            // prepare against the current idle surface instead of terminally
+            // failing a command whose summary work itself succeeded.
+            job.atomicBatch = undefined;
+            this.logCompaction(session, "compaction/background", "warn", "manual batch replanned after source identity changed", {
+              mode: "manual", phase: "replanned", sourceCommandId: job.sourceCommandId, identityReason
+            });
+            return null;
+          }
           // A source-key miss retires the complete plan, not its independent cached
           // siblings. The next preparation revalidates each saved body's own key.
           job.atomicBatch = undefined;

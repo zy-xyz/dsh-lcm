@@ -28,9 +28,10 @@
  * @module dsh-lcm/config
  */
 import { deepFreeze } from "@deepseek-ai/dsh-util-values";
+import { assertRedisNamespace, REDIS_VECTOR_NAMESPACE } from "./redis-vector-store.js";
 import {
   DEFAULT_VECTOR_BASE_URL,
-  DEFAULT_VECTOR_CACHE_DIR,
+  resolveVectorCacheDir,
   DEFAULT_VECTOR_DIM,
   DEFAULT_VECTOR_ENABLED,
   DEFAULT_VECTOR_MODEL,
@@ -469,6 +470,7 @@ const LCM_KEYS = [
   "vectorEnabled",
   "vectorStoreBackend",
   "vectorReadCache",
+  "vectorRedisNamespace",
   "vectorBaseUrl",
   "vectorModel",
   "vectorDim",
@@ -622,9 +624,10 @@ export function resolveConfig(config = {}) {
     vectorDim: config.vectorDim ?? DEFAULT_VECTOR_DIM,
     vectorTopK: config.vectorTopK ?? DEFAULT_VECTOR_TOPK,
     vectorTimeoutMs: config.vectorTimeoutMs ?? DEFAULT_VECTOR_TIMEOUT_MS,
-    vectorCacheDir: config.vectorCacheDir ?? DEFAULT_VECTOR_CACHE_DIR,
+    vectorCacheDir: resolveVectorCacheDir(config.vectorCacheDir),
     vectorApiKeyEnv: config.vectorApiKeyEnv ?? "",
     vectorRedisUrlEnv: config.vectorRedisUrlEnv ?? "DSH_LCM_REDIS_URL",
+    vectorRedisNamespace: config.vectorRedisNamespace ?? REDIS_VECTOR_NAMESPACE,
     vectorRedisMaxEntries: config.vectorRedisMaxEntries ?? 1000,
     vectorRedisMaxBytes: config.vectorRedisMaxBytes ?? 64 * 1024 * 1024,
     vectorRedisTtlMs: config.vectorRedisTtlMs ?? 30000,
@@ -875,6 +878,7 @@ function validatePolicy(config, name) {
   if (config.vectorStoreBackend !== undefined && !["sqlite", "redis"].includes(config.vectorStoreBackend)) throw new Error(name + ".vectorStoreBackend invalid");
   if (config.vectorReadCache !== undefined && !["off", "redis"].includes(config.vectorReadCache)) throw new Error(name + ".vectorReadCache invalid");
   if (config.vectorRedisUrlEnv !== undefined) assertNonEmptyString(name + ".vectorRedisUrlEnv", config.vectorRedisUrlEnv);
+  if (config.vectorRedisNamespace !== undefined) assertRedisNamespace(config.vectorRedisNamespace);
   if (config.vectorRedisMaxEntries !== undefined) assertPositiveInteger(name + ".vectorRedisMaxEntries", config.vectorRedisMaxEntries);
   if (config.vectorRedisMaxBytes !== undefined) assertPositiveInteger(name + ".vectorRedisMaxBytes", config.vectorRedisMaxBytes);
   if (config.vectorRedisTtlMs !== undefined) assertPositiveInteger(name + ".vectorRedisTtlMs", config.vectorRedisTtlMs);

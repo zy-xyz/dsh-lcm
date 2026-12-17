@@ -19,7 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 
-import { allEmbeddedIds, embeddedIdOf, openVectorStore, storeVersion } from "./vector-store.js";
+import { embeddedIdOf } from "./vector-store.js";
 import { VECTOR_TEXT_LIMIT, resolveVectorConfig, vectorCache, vectorCacheStats } from "./vectors.js";
 import { collectVectorItems } from "./search.js";
 import { deriveEventMessage } from "./events.js";
@@ -708,64 +708,21 @@ export function analyzeApplication(sessions) {
  * @returns `{ probe, generation, close }` — `probe` is a Set, which `has()` satisfies.
  */
 async function embeddedStateFor(cfg) {
-  if (cfg.storeBackend === "redis") {
-    const cache = vectorCache(cfg);
-    try { const ids = await cache.knownIds(); const version = await cache.version(); const key = cfg.cacheDir + "\u0000" + cache.identity; idCache = { key, version, ids }; return { probe: ids, generation: version, close: () => cache.close() }; }
-    catch (error) { await cache.close(); throw error; }
-  }
-  let store;
+  let cache;
   try {
-    store = openVectorStore(cfg);
-  } catch {
+    cache=vectorCache(cfg);
+    const key=cfg.storeBackend+"\u0000"+cfg.cacheDir+"\u0000"+cache.identity;
+    const version=await cache.version();
+    if(idCache.key===key&&idCache.version===version){await cache.close();return{probe:idCache.ids,generation:version,close:()=>{}};}
+    const ids=await cache.knownIds();
+    idCache={key,version,ids};
+    return {probe:ids,generation:version,close:()=>cache.close()};
+  } catch(error) {
+    await cache?.close();
+    if(cfg.storeBackend==="redis")throw error;
     return null;
   }
-  let version;
-  try {
-    version = storeVersion(store);
-  } catch {
-    try { store.db.close(); } catch {}
-    return null;
-  }
-  const key = store.file + "\u0000" + store.identity;
-  if (idCache.key === key && idCache.version === version) {
-    try { store.db.close(); } catch {}
-    return { probe: idCache.ids, generation: version, close: () => {} };
-  }
-  const cold = idCache.key !== key;
-  if (cold) {
-    // Nothing to serve: this is the only call allowed to wait for the load.
-    try {
-      const ids = allEmbeddedIds(store);
-      idCache = { key, version, ids };
-      return { probe: ids, generation: version, close: () => store.db.close() };
-    } catch {
-      try { store.db.close(); } catch {}
-      return null;
-    }
-  }
-  // Warm but stale: answer with what we have, refresh behind the response.
-  if (!idRefreshInFlight) {
-    idRefreshInFlight = true;
-    void (async () => {
-      try {
-        const ids = allEmbeddedIds(store);
-        idCache = { key, version, ids };
-      } catch {
-        // A failed refresh keeps the previous set; the next version change retries.
-      } finally {
-        try { store.db.close(); } catch {}
-        idRefreshInFlight = false;
-      }
-    })();
-  } else {
-    try { store.db.close(); } catch {}
-  }
-  return { probe: idCache.ids, generation: idCache.version, close: () => {} };
 }
-
-/** One rebuild at a time, so a burst of polls cannot stack loads. */
-let idRefreshInFlight = false;
-
 /** The last id set, keyed by database file and the store's own data_version. */
 let idCache = { key: null, version: -1, ids: new Set() };
 

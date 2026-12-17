@@ -101,9 +101,10 @@ test("the embedded check is a probe, not a snapshot of every id", async () => {
   // SELECT of every id costs 504 ms and the counts then come from a Set in 58 ms, so
   // the set is loaded once and reused until data_version moves.
   assert.match(source, /function embeddedStateFor\(cfg\)/u, "the state helper exists");
-  assert.match(source, /allEmbeddedIds\(store\)/u, "it loads the ids in one query");
-  assert.match(source, /idCache\.version === version/u, "and reuses them until the store version moves");
-  assert.match(source, /storeVersion\(store\)/u, "the version is one row read");
+  assert.match(source, /cache\.knownIds\(\)/u, "coverage reads the selected backend through its facade");
+  assert.match(source, /idCache\.version\s*===\s*version/u, "and reuses them until the store version moves");
+  assert.match(source, /cache\.version\(\)/u, "version is read through the same facade");
+  assert.doesNotMatch(source, /openVectorStore\(cfg\)/u, "coverage cannot bypass backend selection");
   assert.doesNotMatch(source, /embeddedProbe\(store\)/u, "the per-candidate probe is gone");
   assert.match(source, /coverageFrom\(hit\.digests/u, "cached coverage is re-derived from its digests");
 });

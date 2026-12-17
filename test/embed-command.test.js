@@ -269,7 +269,7 @@ test("the two rows register one compact handler and otherwise disjoint command s
     return { accepted: true, status: "queued", sessionId: "session-1" };
   } });
   const handler = defineCompactCommand().handler;
-  const agent = { session: { id: "session-1" }, ctx: scoped };
+  const agent = { session: { id: "session-1" }, ctx: scoped, status: "running" };
   const signal = new AbortController().signal;
   const invalid = await handler({ rawInput: "now", agent, signal, commandId: "cmd-bad" });
   assert.equal(invalid.kind, "error");
@@ -280,6 +280,44 @@ test("the two rows register one compact handler and otherwise disjoint command s
   assert.equal(rootCalls.length, 0, "the host compaction service must not receive a preset-scoped agent");
   assert.equal(result.kind, "success");
   assert.match(result.text, /preparation accepted.*session-1/u);
+});
+
+test("/compact runs foreground and waits for completion while the agent is idle", async () => {
+  const { Context } = await import("@deepseek-ai/cordis");
+  const root = new Context();
+  root.provide("compaction");
+  let resolvePass;
+  let backgroundCalls = 0;
+  const compactCalls = [];
+  root.set("compaction", {
+    compactNow: (...args) => { compactCalls.push(args); return new Promise((resolve) => { resolvePass = resolve; }); },
+    requestBackgroundCompaction: async () => { backgroundCalls += 1; return { accepted: true, sessionId: "session-idle" }; }
+  });
+  const agent = { session: { id: "session-idle" }, ctx: root, status: "idle" };
+  const signal = new AbortController().signal;
+  const pending = defineCompactCommand().handler({ rawInput: "", agent, signal, commandId: "cmd-idle" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(typeof resolvePass, "function");
+  assert.equal(backgroundCalls, 0);
+  let settled = false;
+  pending.then(() => { settled = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, false, "idle command waits for the foreground pass");
+  resolvePass({ committed: true });
+  const result = await pending;
+  assert.equal(result.kind, "success");
+  assert.match(result.text, /Foreground compaction completed/u);
+  assert.deepEqual(compactCalls, [[agent, signal, "cmd-idle"]]);
+});
+
+test("/compact surfaces foreground errors instead of reporting success", async () => {
+  const { Context } = await import("@deepseek-ai/cordis");
+  const root = new Context();
+  root.provide("compaction");
+  root.set("compaction", { compactNow: async () => { throw Object.assign(new Error("atomic batch identity changed"), { code: "ATOMIC_BATCH_IDENTITY_CHANGED" }); } });
+  const result = await defineCompactCommand().handler({ rawInput: "", agent: { session: { id: "session-stale" }, ctx: root, status: "idle" }, commandId: "cmd-stale" });
+  assert.equal(result.kind, "error");
+  assert.match(result.text, /atomic batch identity changed/u);
 });
 
 test("the command's argument grammar is enforced, not guessed", async () => {

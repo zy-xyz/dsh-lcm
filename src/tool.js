@@ -137,6 +137,7 @@ const Config = z.object({
   vectorEnabled: z.boolean(),
   vectorStoreBackend: z.union([z.const("sqlite"), z.const("redis")]),
   vectorReadCache: z.union([z.const("off"), z.const("redis")]),
+  vectorRedisNamespace: z.string().min(2).max(256),
   vectorRedisUrlEnv: z.string().min(1),
   vectorRedisMaxEntries: z.number().step(1).min(1),
   vectorRedisMaxBytes: z.number().step(1).min(1),
