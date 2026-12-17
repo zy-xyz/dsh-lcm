@@ -21,6 +21,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import z from "@deepseek-ai/schemastery";
+import { credentialRef, resolveCredentialRef } from "@deepseek-ai/dsh-credentials";
 import { HarnessError } from "@deepseek-ai/dsh-llm";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { DEFAULT_MAX_RECALL_TOKENS, MAX_RECALL_TOKENS, recallSession, resolveRecallBudget, resolveRecallReference } from "./recall.js";
@@ -37,7 +38,7 @@ const name = "tool-lcm-expand";
 // `webServer` carries the insight endpoints. Declaring it here rather than adding a
 // second bundle keeps the read-only panel in the package it reads: one install, one
 // row, and the panel cannot drift from the engine it reports on.
-const inject = ["tools", "webServer"];
+const inject = ["tools", "webServer", "credentials"];
 /**
  * Texts one incremental embedding pass may embed. Two batches of 32.
  *
@@ -138,7 +139,7 @@ const Config = z.object({
   vectorStoreBackend: z.union([z.const("sqlite"), z.const("redis")]),
   vectorReadCache: z.union([z.const("off"), z.const("redis")]),
   vectorRedisNamespace: z.string().min(2).max(256),
-  vectorRedisUrlEnv: z.string().min(1),
+  vectorRedisCredential: z.string().min(1),
   vectorRedisMaxEntries: z.number().step(1).min(1),
   vectorRedisMaxBytes: z.number().step(1).min(1),
   vectorRedisTtlMs: z.number().step(1).min(1),
@@ -404,6 +405,8 @@ function apply(ctx, config) {
   // patched to.
   const declared = config;
   const resolved = resolveConfig({ ...config, ...overlayFor("vector") });
+  const redisCredentialResolver = async () => (await resolveCredentialRef(ctx, credentialRef(resolved.vectorRedisCredential)))?.value;
+  resolved.redisCredentialResolver = redisCredentialResolver;
   // Live surface for the panel: the search row owns the vector keys, so it is the
   // row that receives them. `Object.assign` onto the SAME resolved record is the
   // mechanism — every handler reads `resolved.key` at call time, so replacing the
@@ -411,7 +414,7 @@ function apply(ctx, config) {
   const liveKeys = () => hotKeysFor("vector");
   const applyConfig = (patch, options = {}) => {
     const next = resolveConfig({ ...declared, ...overlayFor("vector"), ...patch });
-    const commit = () => { Object.assign(resolved, next); };
+    const commit = () => { Object.assign(resolved, next, { redisCredentialResolver }); };
     if (options.dryRun === true) return commit;
     commit();
     return undefined;

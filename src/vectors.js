@@ -389,8 +389,8 @@ export function resolveVectorConfig(config = {}) {
   // backend keeps working byte for byte.
   const apiKeyEnv = config.vectorApiKeyEnv ?? "";
   if (typeof apiKeyEnv !== "string") throw new Error("LcmVectorConfig.vectorApiKeyEnv must be a string");
-  const redisUrlEnv=config.vectorRedisUrlEnv??"DSH_LCM_REDIS_URL";
-  assertNonEmptyString("LcmVectorConfig.vectorRedisUrlEnv",redisUrlEnv);
+  const redisCredential=config.vectorRedisCredential??"DSH_LCM_REDIS_URL";
+  assertNonEmptyString("LcmVectorConfig.vectorRedisCredential",redisCredential);
   const redisNamespace=assertRedisNamespace(config.vectorRedisNamespace===undefined?REDIS_VECTOR_NAMESPACE:config.vectorRedisNamespace);
   const redisMaxEntries=config.vectorRedisMaxEntries??1000;assertPositiveInteger("LcmVectorConfig.vectorRedisMaxEntries",redisMaxEntries);
   const redisMaxBytes=config.vectorRedisMaxBytes??64*1024*1024;assertPositiveInteger("LcmVectorConfig.vectorRedisMaxBytes",redisMaxBytes);
@@ -411,7 +411,8 @@ export function resolveVectorConfig(config = {}) {
     cacheDir,
     redisCacheEnabled: readCache === "redis",
     redisNamespace,
-    redisUrlEnv: config.vectorRedisUrlEnv ?? "DSH_LCM_REDIS_URL",
+    redisCredential: config.vectorRedisCredential ?? "DSH_LCM_REDIS_URL",
+    redisCredentialResolver: config.redisCredentialResolver,
     redisMaxEntries: config.vectorRedisMaxEntries ?? 1000,
     redisMaxBytes: config.vectorRedisMaxBytes ?? 64 * 1024 * 1024,
     redisTtlMs: config.vectorRedisTtlMs ?? 30000,
@@ -1016,8 +1017,8 @@ function redisVectorCacheFacade(resolved, rawConfig = {}) {
         let redis=rawConfig.redisClient;
         try {
           if (!redis) {
-            const url=process.env[resolved.redisUrlEnv];
-            if(!url&&!rawConfig._redisClientFactory)throw new Error("Redis vector backend URL environment variable is unset");
+            const url=resolved.redisCredentialResolver ? await resolved.redisCredentialResolver() : process.env[resolved.redisCredential];
+            if(!url&&!rawConfig._redisClientFactory)throw new Error("Redis credentials are not configured");
             const acquisition=Promise.resolve().then(()=>rawConfig._redisClientFactory ? rawConfig._redisClientFactory(url,resolved.redisTimeoutMs) : connectRedisFromEnv({url,timeoutMs:resolved.redisTimeoutMs}));
             acquisition.then(client=>{if(closed)void closeRedis(client,resolved.redisTimeoutMs);},()=>{});
             redis=await redisDeadline(()=>acquisition,resolved.redisTimeoutMs*8,"backend initialization");
@@ -1029,7 +1030,7 @@ function redisVectorCacheFacade(resolved, rawConfig = {}) {
           guard();return store;
         } catch(error) {
           if(ownedClient===redis){ownedClient=undefined;await closeRedis(redis,resolved.redisTimeoutMs);}
-          throw new VectorBackendError(error?.message?.includes("URL environment variable is unset")?"Redis vector backend URL environment variable is unset":"Redis vector backend unavailable");
+          throw new VectorBackendError(error?.message?.includes("Redis credentials are not configured")?"Redis credentials are not configured":"Redis vector backend unavailable");
         }
       })();
       storePromise=pending;
@@ -1060,13 +1061,17 @@ export function vectorCache(cfg) {
   let redisCache = null;
   let redisClientPromise = null;
   const redisClientFactory = cfg._redisClientFactory ?? connectOptionalRedis;
-  if (resolved.redisCacheEnabled && (cfg.redisClient || process.env[resolved.redisUrlEnv] || cfg._redisClientFactory)) {
+  if (resolved.redisCacheEnabled && (cfg.redisClient || resolved.redisCredentialResolver || process.env[resolved.redisCredential] || cfg._redisClientFactory)) {
     const redis = {
       async eval(script, options) { return cfg.redisClient ? cfg.redisClient.eval(script, options) : (await redisClient()).eval(script, options); }
     };
     async function redisClient() {
       if (!redisClientPromise) {
-        const pending = Promise.resolve().then(() => redisClientFactory(process.env[resolved.redisUrlEnv], resolved.redisTimeoutMs));
+        const pending = Promise.resolve().then(async () => {
+          const url = resolved.redisCredentialResolver ? await resolved.redisCredentialResolver() : process.env[resolved.redisCredential];
+          if (!url) throw new Error("Redis credentials are not configured");
+          return redisClientFactory(url, resolved.redisTimeoutMs);
+        });
         redisClientPromise = pending;
         pending.then(client => { if (closed) void closeRedis(client,resolved.redisTimeoutMs); }, () => { if (redisClientPromise === pending) redisClientPromise = null; });
       }
@@ -1257,11 +1262,13 @@ export async function pruneForeignVectorCaches(cfg) {
         store.db.exec("ROLLBACK");
         throw error;
       }
-      if (resolved.redisCacheEnabled && invalidationIds.length > 0 && (cfg.redisClient || process.env[resolved.redisUrlEnv] || cfg._redisClientFactory)) {
+      if (resolved.redisCacheEnabled && invalidationIds.length > 0 && (cfg.redisClient || resolved.redisCredentialResolver || process.env[resolved.redisCredential] || cfg._redisClientFactory)) {
         let client;
         let proxy;
         try {
-          client = cfg.redisClient ?? await (cfg._redisClientFactory ?? connectOptionalRedis)(process.env[resolved.redisUrlEnv], resolved.redisTimeoutMs);
+          const url = resolved.redisCredentialResolver ? await resolved.redisCredentialResolver() : process.env[resolved.redisCredential];
+          if (!url) throw new Error("Redis credentials are not configured");
+          client = cfg.redisClient ?? await (cfg._redisClientFactory ?? connectOptionalRedis)(url, resolved.redisTimeoutMs);
           proxy = makeRedisVectorCache({ redis: client, databasePath: resolvePath(store.file), namespace: resolved.redisNamespace, identityHash: identity, maxEntries: resolved.redisMaxEntries, maxBytes: resolved.redisMaxBytes, ttlMs: resolved.redisTtlMs, timeoutMs: resolved.redisTimeoutMs, readEpoch: async () => 0 });
           for (const id of invalidationIds) await proxy.invalidate(id);
         } catch {}

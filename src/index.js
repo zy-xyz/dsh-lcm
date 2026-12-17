@@ -731,7 +731,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     vectorStoreBackend: z.union([z.const("sqlite"), z.const("redis")]),
     vectorReadCache: z.union([z.const("off"), z.const("redis")]),
     vectorRedisNamespace: z.string().min(2).max(256),
-    vectorRedisUrlEnv: z.string(),
+    vectorRedisCredential: z.string(),
     vectorRedisMaxEntries: maxTokensSchema,
     vectorRedisMaxBytes: maxTokensSchema,
     vectorRedisTtlMs: maxTokensSchema,

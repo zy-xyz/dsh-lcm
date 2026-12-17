@@ -110,7 +110,7 @@ test('Redis facade exposes stats and foreign-profile pruning through production 
 test('SQLite cache prune bounds a hung owned Redis quit and preserves prune result',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'lcm-prune-close-')),client=fakeRedisCache();let destroyed=0,quitCalls=0;
  client.quit=()=>{quitCalls++;return new Promise(()=>{});};client.destroy=()=>{destroyed++;};
- const base={vectorEnabled:true,vectorDim:2,vectorModel:'current',vectorCacheDir:dir,vectorReadCache:'redis',vectorRedisTimeoutMs:20,_redisClientFactory:async()=>client};
+ const base={vectorEnabled:true,vectorDim:2,vectorModel:'current',vectorCacheDir:dir,vectorReadCache:'redis',vectorRedisTimeoutMs:20,redisCredentialResolver:async()=>"redis://localhost",_redisClientFactory:async()=>client};
  const current=vectorCache({...base,vectorReadCache:'off'}),foreign=vectorCache({...base,vectorModel:'foreign',vectorReadCache:'off'});
  try{await current.set('keep',Float32Array.from([1,2]));await foreign.set('drop',Float32Array.from([3,4]));await Promise.all([current.close(),foreign.close()]);
    const pruneStarted=Date.now(),result=await pruneForeignVectorCaches(base),elapsed=Date.now()-pruneStarted;
@@ -119,5 +119,5 @@ test('SQLite cache prune bounds a hung owned Redis quit and preserves prune resu
 });
 test('Redis facade closes an acquired client when profile initialization fails',async()=>{let closed=0;const redis=fakeRedis();redis.hSet=async()=>{throw Error('profile write failed');};redis.quit=async()=>{closed++;};const cache=vectorCache({vectorEnabled:true,vectorStoreBackend:'redis',vectorDim:2,vectorModel:'m',vectorCacheDir:'/tmp/unused',_redisClientFactory:async()=>redis});await assert.rejects(cache.get('x'),/unavailable/u);await cache.close();assert.equal(closed,1,'failed initialization must release acquired client exactly once');});
 test('redis backend does not fallback to SQLite when connection is unavailable',async()=>{
- const cache=vectorCache({vectorEnabled:true,vectorStoreBackend:'redis',vectorDim:2,vectorModel:'m',vectorCacheDir:'/tmp/unused',vectorRedisUrlEnv:'MISSING_REDIS_FOR_TEST'}); await assert.rejects(cache.get('x'),/URL environment variable is unset/u);
+ const cache=vectorCache({vectorEnabled:true,vectorStoreBackend:'redis',vectorDim:2,vectorModel:'m',vectorCacheDir:'/tmp/unused',vectorRedisCredential:'MISSING_REDIS_FOR_TEST'}); await assert.rejects(cache.get('x'),/Redis credentials are not configured/u);
 });

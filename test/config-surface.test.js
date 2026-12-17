@@ -316,7 +316,7 @@ const KEY_SAMPLES = {
   vectorStoreBackend: { config: { vectorStoreBackend: "redis" }, bad: { vectorStoreBackend: "memcached" } },
   vectorReadCache: { config: { vectorReadCache: "redis" }, bad: { vectorReadCache: "memcached" } },
   vectorRedisNamespace: { config: { vectorRedisNamespace: "dsh-lcm:acceptance:fixture:dsh-lcm:vector:v1:" }, bad: { vectorRedisNamespace: false } },
-  vectorRedisUrlEnv: { config: { vectorRedisUrlEnv: "TEST_REDIS_URL" }, bad: { vectorRedisUrlEnv: 4 } },
+  vectorRedisCredential: { config: { vectorRedisCredential: "TEST_REDIS_URL" }, bad: { vectorRedisCredential: 4 } },
   vectorRedisMaxEntries: { config: { vectorRedisMaxEntries: 512 }, bad: { vectorRedisMaxEntries: 0 } },
   vectorRedisMaxBytes: { config: { vectorRedisMaxBytes: 1024*1024 }, bad: { vectorRedisMaxBytes: 0 } },
   vectorRedisTtlMs: { config: { vectorRedisTtlMs: 30000 }, bad: { vectorRedisTtlMs: 0 } },
