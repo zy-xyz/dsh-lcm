@@ -126,9 +126,9 @@ test("Redis cache settings survive the live overlay whitelist", () => {
   fs.rmSync(path.join(home, "lcm-live.json"), { force: true });
   const tool = consumer("tool", "vector", {});
   const off = tool.register();
-  live.applyLive({ vectorReadCache: "redis", vectorRedisCredential: "DSH_LCM_REDIS_URL" });
-  assert.deepEqual(live.overlayFor("vector"), { vectorReadCache: "redis", vectorRedisCredential: "DSH_LCM_REDIS_URL" });
-  assert.deepEqual(tool.state, { vectorReadCache: "redis", vectorRedisCredential: "DSH_LCM_REDIS_URL" });
+  live.applyLive({ vectorReadCache: "redis", vectorRedisCredential: "DSH_LCM_REDIS_URL", vectorRedisMaxEntries: 40000, vectorRedisMaxBytes: 805306368, vectorRedisTtlMs: 604800000 });
+  assert.deepEqual(live.overlayFor("vector"), { vectorReadCache: "redis", vectorRedisCredential: "DSH_LCM_REDIS_URL", vectorRedisMaxEntries: 40000, vectorRedisMaxBytes: 805306368, vectorRedisTtlMs: 604800000 });
+  assert.deepEqual(tool.state, { vectorReadCache: "redis", vectorRedisCredential: "DSH_LCM_REDIS_URL", vectorRedisMaxEntries: 40000, vectorRedisMaxBytes: 805306368, vectorRedisTtlMs: 604800000 });
   off();
 });
 
@@ -231,7 +231,8 @@ test("a vector row's resolved record surfaces under its config key names", async
   const raw = {
     vectorEnabled: true, vectorBaseUrl: "http://x/v1", vectorModel: "m", vectorDim: 4,
     vectorConcurrency: 19, vectorTimeoutMs: 1000, vectorTopK: 5,
-    vectorCandidateLimit: 10, vectorCandidateTokens: 100, vectorCacheDir: "/tmp/c", vectorApiKeyEnv: "K"
+    vectorCandidateLimit: 10, vectorCandidateTokens: 100, vectorCacheDir: "/tmp/c", vectorApiKeyEnv: "K",
+    vectorRedisMaxEntries: 40000, vectorRedisMaxBytes: 805306368, vectorRedisTtlMs: 604800000
   };
   const resolved = resolveVectorConfig(raw);
   const off = live.registerLiveConsumer("vector-row", "vector", () => live.hotKeysFor("vector"), () => undefined, () => ({ ...resolved }));
@@ -271,7 +272,7 @@ test("every field carries a Chinese name and an explanation", async () => {
   // and a label without a sentence about what the value does leaves the reader
   // guessing at 39 compaction knobs.
   const keys = live.describeKeys();
-  assert.equal(keys.length, 67, "the whole surface is exposed");
+  assert.equal(keys.length, 70, "the whole surface is exposed");
   for (const entry of keys) {
     assert.equal(typeof entry.label, "string", entry.key + " has a label");
     assert.notEqual(entry.label, entry.key, entry.key + " must have a human name, not the raw key");
@@ -308,6 +309,9 @@ test("no field's explanation describes a different field", async () => {
     vectorBaseUrl: /端点|地址/,
     vectorCacheDir: /缓存/,
     vectorApiKeyEnv: /环境变量|变量名/,
+    vectorRedisMaxEntries: /缓存|条数/,
+    vectorRedisMaxBytes: /缓存|字节/,
+    vectorRedisTtlMs: /缓存|过期/,
     condensationFanin: /合并|扇入/,
     contextThresholdRatios: /触发|阈值|比例/,
     summaryFloorTokens: /下限|不得低于/,

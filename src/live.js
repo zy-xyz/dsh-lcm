@@ -583,6 +583,30 @@ export const HOT_KEYS = Object.freeze([
     type: "string",
     label: "Redis 凭据引用",
     desc: "DSH credentials store 中 Redis URL 的引用名，不是 URL 或密码本身。"
+  },
+  {
+    key: "vectorRedisMaxEntries",
+    surface: "vector",
+    type: "integer",
+    min: 1,
+    label: "Redis 缓存条数上限",
+    desc: "每个 SQLite 向量身份空间最多保留的 Redis 缓存条数；命中后按最近使用顺序续期，写入超限时淘汰最旧项。"
+  },
+  {
+    key: "vectorRedisMaxBytes",
+    surface: "vector",
+    type: "integer",
+    min: 1,
+    label: "Redis 缓存记账字节上限",
+    desc: "每个 SQLite 向量身份空间的缓存记账上限，包含向量编码与每条对象开销估算；不等同于 Redis 实例的物理内存。"
+  },
+  {
+    key: "vectorRedisTtlMs",
+    surface: "vector",
+    type: "integer",
+    min: 1,
+    label: "Redis 缓存滑动过期时间（毫秒）",
+    desc: "缓存条目的空闲过期时间；每次成功命中会重新计时，持续访问的热向量会保留更久。"
   }
 ]);
 
@@ -610,7 +634,10 @@ const RESOLVED_NAMES = Object.freeze({
   vectorCacheDir: "cacheDir",
   vectorApiKeyEnv: "apiKeyEnv",
   vectorReadCache: "readCache",
-  vectorRedisCredential: "redisCredential"
+  vectorRedisCredential: "redisCredential",
+  vectorRedisMaxEntries: "redisMaxEntries",
+  vectorRedisMaxBytes: "redisMaxBytes",
+  vectorRedisTtlMs: "redisTtlMs"
 });
 
 /**

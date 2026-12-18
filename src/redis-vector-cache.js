@@ -16,7 +16,7 @@ function namespaceKeys({databasePath,namespace=PREFIX,identityHash}) {
 }
 // Per-namespace accounting charges 2x encoded payload plus 1 KiB/object for allocator/hash/zset headroom.
 const CAPS_LUA=`-- CACHE_CAPS
-local entries=redis.call('HGET',KEYS[5],'cap_entries'); local bytes=redis.call('HGET',KEYS[5],'cap_bytes'); if entries and tonumber(entries)~=tonumber(ARGV[1]) then return 0 end; if bytes and tonumber(bytes)~=tonumber(ARGV[2]) then return 0 end; if not entries then redis.call('HSET',KEYS[5],'cap_entries',ARGV[1]) end; if not bytes then redis.call('HSET',KEYS[5],'cap_bytes',ARGV[2]) end; return 1;`;
+local entries=redis.call('HGET',KEYS[5],'cap_entries'); local bytes=redis.call('HGET',KEYS[5],'cap_bytes'); if entries and tonumber(entries)>tonumber(ARGV[1]) then return 0 end; if bytes and tonumber(bytes)>tonumber(ARGV[2]) then return 0 end; redis.call('HSET',KEYS[5],'cap_entries',ARGV[1],'cap_bytes',ARGV[2]); return 1;`;
 const PUT_LUA=`-- CACHE_PUT
 local now=tonumber(ARGV[1]); local maxEntries=tonumber(ARGV[2]); local maxBytes=tonumber(ARGV[3]); local ttl=tonumber(ARGV[4]); local id=ARGV[5]; local epoch=ARGV[6]; local payload=ARGV[7]; local charge=tonumber(ARGV[8]);
 local expired=redis.call('ZRANGEBYSCORE',KEYS[4],'-inf',now,'LIMIT',0,maxEntries+1);
