@@ -2,6 +2,8 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
+Version history: [CHANGELOG.md](CHANGELOG.md). It records `package.json` version snapshots in Git; commit dates do not establish registry publication.
+
 Lossless Context Management compaction engine for the [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
 
 A drop-in replacement for `@deepseek-ai/dsh-compaction-basic`: the same
@@ -175,6 +177,8 @@ Migration: a former top-level thresholdRatio is rejected. Move a general value i
 ```
 
 Vector cache paths are resolved against the current `DSH_HOME` (or `~/.dsh` when unset), never the process working directory. Omit `vectorCacheDir` or use `.lcm-vectors` for a portable default. Explicit absolute paths remain authoritative; an imported Linux path must be corrected in both tool/command row overrides and `$DSH_HOME/lcm-live.json` (`vector.vectorCacheDir`). No data is moved or deleted automatically.
+
+Redis read-cache mode is optional and off by default. In that mode Redis is a bounded cache and SQLite remains the primary vector store/source of truth (the separately selected Redis vector-store backend is a different option). Code defaults for the Redis read cache are 1,000 entries, 64 MiB accounted bytes and a 30-second sliding TTL. The current web profile overrides these with 40,000 entries, 768 MiB and 7 days; these profile values are not package defaults.
 
 ### Optional semantic search
 
