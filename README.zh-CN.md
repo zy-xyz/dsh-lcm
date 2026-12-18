@@ -2,6 +2,8 @@
 
 [English](README.md) · **简体中文**
 
+版本历史：[CHANGELOG.md](CHANGELOG.md)。按 Git 中 `package.json` 版本快照整理；提交日期不证明已在 npm 发布。
+
 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的无损上下文压缩引擎（LCM）。
 
 `@deepseek-ai/dsh-compaction-basic` 的即插即用替代品：同一个 `ctx.compaction` 接口、**同一套配置面、同样的默认值**、同一套持久化事务协议。变的只有摘要器——由模型写一段结构化 checkpoint，被折叠的每个节点仍留在只追加的会话日志里，checkpoint 携带 `seq N` 指针，agent 可以用 `lcm_expand` 把原始 token 逐字取回。
@@ -122,6 +124,8 @@
 ```
 
 向量缓存相对路径统一基于当前 `DSH_HOME`（未设置则 `~/.dsh`），不依赖启动目录。省略 `vectorCacheDir` 或设为 `.lcm-vectors` 即为跨平台默认。显式绝对路径仍有效；从 Linux 移植的旧值须同时检查工具/命令 row 覆盖及 `$DSH_HOME/lcm-live.json` 的 `vector.vectorCacheDir`，改为 `.lcm-vectors` 或本机已有缓存绝对目录。不会自动搬移、删除缓存或更换嵌入模型。
+
+Redis 读缓存可选且默认关闭。该模式下 Redis 只是有界缓存，SQLite 仍是主向量库/事实来源（单独显式选择 Redis 向量存储后端是另一种模式）。代码默认的 Redis 读缓存上限为 1,000 条、记账字节 64 MiB、滑动 TTL 30 秒。本机当前 web profile 覆盖为 40,000 条、768 MiB、7 天；这些 profile 值不是包的默认值。
 ### 可选的语义检索
 
 `lcm_search` 是跑在持久日志上的正则——为“agent 记得某个字符串”而做，不是为自然语言问题。在 LongMemEval_S 上，把问题原文直接喂进去，**500 个问题里有 499 个零命中**；那是查询形态不匹配，不是匹配器的 bug。两条出路，都是开关式的：

@@ -1,5 +1,27 @@
 # Changelog
 
+> Version entries describe `package.json` version snapshots found in Git history. Dates on reconstructed entries are commit dates, not verified publication dates; neither a commit subject nor branch membership proves an npm release. The commit titled `0.4.0: optional vector recall layer, off by default` (`48b3bbb`) left `package.json` at `0.3.0`; the next observed package version is `0.4.1`.
+
+## 0.43.8 — 2026-12-18 — hot Redis cache limits
+
+- Add live-configurable per-identity Redis read-cache entry and accounted-byte limits plus sliding TTL (`vectorRedisMaxEntries`, `vectorRedisMaxBytes`, `vectorRedisTtlMs`). The source defaults remain 1,000 entries, 64 MiB and 30 seconds; profile overrides are separate (see the README).
+
+## 0.43.7 — 2026-12-18 — persist Redis mode and credential settings
+
+- Add `vectorReadCache` and `vectorRedisCredential` to LCM live configuration so the Redis read-cache mode and its DSH credential reference can be persisted in the profile overlay. Entry/byte limits and TTL become live-configurable in 0.43.8.
+
+## 0.43.6 — 2026-12-18 — resolve Redis authentication through DSH credentials
+
+- Resolve the Redis connection credential through the DSH credentials service and use the same reference setting across engine, tool and command configuration.
+
+## 0.43.5 — 2026-12-18 — Redis cache, vector storage and async compaction
+
+- Commit `b53891c` bumps the package from `0.43.4` to `0.43.5` and adds the bounded Redis read cache, optional Redis vector storage with explicit SQLite snapshot migration, and asynchronous compaction work. These are commit-history facts, not evidence of registry publication.
+
+## 0.43.4 — 2026-12-14 — admit verified DSH RC2 APIs
+
+- Extend the peer compatibility range and runtime fixtures for the verified DSH 0.3.0-rc.2 APIs; this does not claim compatibility with stable DSH 0.3.0.
+
 ## 0.43.3 — 2026-12-14 — asynchronous /compact and threshold defaults
 
 ### Changed
@@ -16,7 +38,7 @@
 
 ## 0.43.2 — 2026-12-13 — context thresholds, Redis vector backend, and DSH RC1 compatibility
 
-Adds capacity-tiered compaction thresholds, an opt-in Redis vector-store/read-cache prototype with SQLite and cache-off defaults, and compatibility support scoped to DSH 0.3.0-rc.1. Migration remains explicit; no data or configuration is migrated automatically. RC1 support is not a claim of compatibility with stable DSH 0.3.0.
+Adds capacity-tiered compaction thresholds, an opt-in Redis vector-store/read-cache prototype with SQLite and cache-off defaults, and compatibility support scoped to DSH 0.3.0-rc.1. Migration remains explicit; no data or configuration is migrated automatically. RC1 support is not a claim of compatibility with stable DSH 0.3.0. Commit `99c958d` is reachable from branch `release/lcm-redis-threshold-rc1`; branch membership is Git history, not evidence of a published package.
 
 ### Added
 
@@ -28,6 +50,10 @@ Adds capacity-tiered compaction thresholds, an opt-in Redis vector-store/read-ca
 
 - Combined suite: 937 passed, 2 skipped (939 total).
 - DSH 0.3.0-rc.1 runtime fixtures: 2 passed.
+
+## 0.43.1 — 2026-12-13 — replay-safe compaction and refusal receipts
+
+- Keep prepared background compaction live across inbox wakes (`cb8e26c`, 2026-12-11); harden journal replay before append and add metadata-only refusal receipts for stale or non-shrinking work (`e30f58f`, 2026-12-13). Both commits carry package version `0.43.1`; the dates are Git commit dates, not separate publication claims.
 
 ## 0.43.0 — 2026-12-11 — atomic batch commits for automatic threshold compaction
 
@@ -66,6 +92,10 @@ The LCM panel now places live engine values and usage status up front, distingui
 - Honour both `{ value }` and `{ stop }` policy results when a compaction pass has no range.
 - Keep App usage and wall-clock statistics aligned to each session’s recent 30-checkpoint window; session detail remains full-history.
 - Report wall-clock durations in seconds, with millisecond-scale commits displayed in milliseconds.
+
+## 0.40.0 — 2026-12-07 — parallel leaf preparation and paired summarization settings
+
+- The README documents the automatic sweep's up-to-four concurrent leaf preparations followed by oldest-first commits; manual `/compact`, overflow recovery, nightly and idle-force passes remain serial. It also explains that `summarizationProvider` and `summarizationModel` form one follow-session/dedicated-model choice. The commit records a one-seed stub measurement of 15,046 ms serial vs 5,028 ms four-wide (2.99×); it is not an npm publication claim.
 
 ## 0.39.0 — 2026-11-17 — the structure view says which boxes are still in the window
 
@@ -147,6 +177,110 @@ folds the corpus one session per macrotask right after the routes register. Meas
 **45 ms**. Combined with the persisted cache this is the last cold sweep a machine
 pays unless the corpus grows.
 
+
+## 0.37.1 — 2026-11-14 — exponential backoff for vector retries
+
+- Retry transient vector requests up to three times with exponential backoff.
+
+## 0.37.0 — 2026-11-14 — failure-matched vector retries and manual refresh
+
+- Match retries to the vector request failure and add a manual refresh action to the panel.
+
+## 0.36.0 — 2026-11-14 — bounded vector batches and concurrency
+
+- Use batches up to the endpoint limit of 256 with concurrency 4; keep truncation handling unchanged.
+
+## 0.35.0 — 2026-11-14 — vector request ceiling is per request
+
+- Apply the vector timeout/token ceiling per request rather than per text, fixing the incorrect scaling behavior.
+
+## 0.34.1 — 2026-11-14 — honor the resolved vector switch
+
+- Read the resolved `vectorEnabled` setting in the insight view instead of the raw configuration key.
+
+## 0.34.0 — 2026-11-14 — scale vector timeout with batch size
+
+- Treat `vectorTimeoutMs` as a per-text allowance and scale the total request ceiling with batch size.
+
+## 0.33.0 — 2026-11-14 — per-session embedding coverage
+
+- Report corpus, embedded and pending vector counts per session in the insight panel.
+
+## 0.32.0 — 2026-11-14 — render context as a node-link graph
+
+- Replace the indented context list with a node-link graph.
+
+## 0.31.0 — 2026-11-14 — align the graph with DSH context styling
+
+- Adopt host typography/tokens, a unified easing curve and staggered graph drawing.
+
+## 0.30.0 — 2026-11-14 — pair the sidebar entry with its panel
+
+- Register the sidebar entry and panel as a pair, supplying all three required sidebar keys.
+
+## 0.29.0 — 2026-11-14 — move the report to a View tab
+
+- Place the report in a View tab beside the timeline and context views, rather than a sidebar panel.
+
+## 0.28.0 — 2026-11-14 — keep the panel as the sole surface
+
+- Remove the duplicate client surface and restore the panel component as the single insight surface.
+
+## 0.27.1 — 2026-11-14 — identify checkpoints by replacement sequence
+
+- Key a checkpoint by its replacement message sequence, not the summary message sequence.
+
+## 0.27.0 — 2026-11-14 — open on the summary and show context as a tree
+
+- Make the summary the panel's initial view and represent context as a tree.
+
+## 0.26.0 — 2026-11-14 — float the statistics window
+
+- Make the statistics window float and resolve its own session context.
+
+## 0.25.1 — 2026-11-14 — register the client bundle under the package name
+
+- Correct the client bundle registration name to match the package.
+
+## 0.25.0 — 2026-11-14 — move the insight panel into dsh-lcm
+
+- Add the insight panel to this package and place its compact readout in the Session header.
+
+## 0.24.0 — 2026-11-14 — close audit gaps and add a rollup reader
+
+- Close gaps found by an independent audit, wire idle leaf-preparation promotion, and add a reader for timeline rollups.
+
+## 0.23.1 — 2026-11-14 — fix a shipped default rejected by its schema
+
+- Correct configuration defaults and validation so the shipped default passes its own schema and the engine loads.
+
+## 0.23.0 — 2026-11-14 — validate rollup chronology and replace stale entries
+
+- Reject rollup bodies that are not chronological and replace an existing rollup instead of appending duplicates.
+
+## 0.22.1 — 2026-11-14 — size the sweep target from its budget
+
+- Derive the sweep target from the available budget while retaining the 24,000-token leaf span.
+
+## 0.22.0 — 2026-11-14 — make the sweep budget fit its target
+
+- Correct threshold-sweep budget configuration so the budget can hold the target it is asked to reach.
+
+## 0.21.2 — 2026-11-14 — retry truncated summaries with a larger ceiling
+
+- Increase the request ceiling on a truncated response, matching the existing escalation for empty responses.
+
+## 0.21.1 — 2026-11-14 — read the real Session shape in background passes
+
+- Fix rollup and assertion passes that referenced a property absent from real `Session` instances.
+
+## 0.21.0 — 2026-11-13 — stop a sweep when it reaches its target
+
+- Stop threshold sweeps on the configured target as well as on the time limit.
+
+## 0.20.1 — 2026-11-13 — make rollup and assertion passes produce files
+
+- Fix the background rollup and assertion passes so they write their expected output.
 
 ## 0.20.0 — 2026-11-13 — a fixed 2 000-token leaf target, like the reference
 
@@ -1290,6 +1424,10 @@ drift, and the judge is more lenient on long answers.
   and still throws on the first attempt.
 - Empty text (no text block at all) is still retried on the same prompt+route.
 - The shrink guarantee is untouched: it is the only hard gate on the transaction.
+
+## 0.4.1 — 2026-11-07 — correct package version metadata
+
+- Set the package version to `0.4.1`; commit `952c8a2` changes only `package.json`. The optional semantic vector-recall feature (embedding-backed vector/hybrid ranking, cosine similarity, disk cache, disabled by default, and lexical fallback when the endpoint is unavailable) arrived in the preceding commit `48b3bbb`, whose subject says `0.4.0` even though its manifest still says `0.3.0`. Git history contains no `0.4.0` package-version snapshot, and does not establish an npm publication.
 
 ## 0.3.0 — 2026-11-07
 
