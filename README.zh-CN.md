@@ -120,6 +120,8 @@
     vectorTimeoutMs: 30000
     vectorCacheDir: ".lcm-vectors"
 ```
+
+向量缓存相对路径统一基于当前 `DSH_HOME`（未设置则 `~/.dsh`），不依赖启动目录。省略 `vectorCacheDir` 或设为 `.lcm-vectors` 即为跨平台默认。显式绝对路径仍有效；从 Linux 移植的旧值须同时检查工具/命令 row 覆盖及 `$DSH_HOME/lcm-live.json` 的 `vector.vectorCacheDir`，改为 `.lcm-vectors` 或本机已有缓存绝对目录。不会自动搬移、删除缓存或更换嵌入模型。
 ### 可选的语义检索
 
 `lcm_search` 是跑在持久日志上的正则——为“agent 记得某个字符串”而做，不是为自然语言问题。在 LongMemEval_S 上，把问题原文直接喂进去，**500 个问题里有 499 个零命中**；那是查询形态不匹配，不是匹配器的 bug。两条出路，都是开关式的：

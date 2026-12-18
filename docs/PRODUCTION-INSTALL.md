@@ -242,3 +242,20 @@ Two things to know about that patch:
 Detection, without reading code: run `/compact` in such a session and read the
 checkpoint header. `手动 /compact: 将 N 个节点 …` means lcm holds the slot; a headerless
 body starting with prose means the stock engine is back.
+
+## Moving a profile between Linux and macOS: vector cache paths
+
+The shipped tool and embed-command rows use `vectorCacheDir: .lcm-vectors`.
+Relative values resolve against the current machine's `DSH_HOME`, or `~/.dsh`
+when unset, not the process cwd. Defaults are resolved at configuration time.
+An explicitly configured absolute path is still authoritative; updating the
+package does not silently rewrite profile overrides or move/delete cached data.
+
+If a Mac reports `mkdir /home/agent/.dsh/.lcm-vectors`, check the installed
+composition/profile overrides for both `tool-lcm-expand` and `command-lcm-embed`
+(`config.vectorCacheDir`) and `$DSH_HOME/lcm-live.json`
+(`vector.vectorCacheDir`). Replace the old Linux value with `.lcm-vectors`,
+remove that override to use the default, or specify the Mac's existing cache
+directory as an absolute path. Keep model/dimension unchanged. Pointing at an
+empty directory does not migrate existing vectors; arrange any data transfer
+separately rather than automatically regenerating embeddings.

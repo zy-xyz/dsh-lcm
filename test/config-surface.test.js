@@ -200,7 +200,7 @@ test("every peer range accepts the installed prerelease", { skip: skipSemver }, 
   assert.deepEqual(unsatisfied, []);
 });
 
-test("every dsh peer range admits legacy versions and exact supported RC1/RC2 targets", { skip: skipSemver }, () => {
+test("every dsh peer range admits legacy versions and exact supported RC1/RC2/RC3 targets", { skip: skipSemver }, () => {
   // Two properties, and the second one is the trap the marketplace guide names:
   //
   //   1. the range must not become a prerelease-only pin — 0.2.5 is the shape of
@@ -218,11 +218,11 @@ test("every dsh peer range admits legacy versions and exact supported RC1/RC2 ta
   assert.ok(dshPeers.length > 0, "this test is meaningless with no dsh peers");
   const broken = [];
   for (const [name, range] of dshPeers) {
-    for (const probe of ["0.2.5", "0.2.3-rc.1", "0.2.4-rc.1", "0.3.0-rc.1", "0.3.0-rc.2"]) {
+    for (const probe of ["0.2.5", "0.2.3-rc.1", "0.2.4-rc.1", "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3"]) {
       if (!semver.satisfies(probe, range)) broken.push(`${name} ${range} rejects ${probe}`);
     }
     // And it must still refuse what it cannot support.
-    for (const probe of ["0.1.7-rc.2", "0.3.0-rc.3", "0.3.0"]) {
+    for (const probe of ["0.1.7-rc.2", "0.3.0-rc.4", "0.3.0"]) {
       if (semver.satisfies(probe, range)) broken.push(`${name} ${range} wrongly accepts ${probe}`);
     }
   }
@@ -315,7 +315,8 @@ const KEY_SAMPLES = {
   vectorEnabled: { config: { vectorEnabled: true }, bad: { vectorEnabled: 1 } },
   vectorStoreBackend: { config: { vectorStoreBackend: "redis" }, bad: { vectorStoreBackend: "memcached" } },
   vectorReadCache: { config: { vectorReadCache: "redis" }, bad: { vectorReadCache: "memcached" } },
-  vectorRedisUrlEnv: { config: { vectorRedisUrlEnv: "TEST_REDIS_URL" }, bad: { vectorRedisUrlEnv: 4 } },
+  vectorRedisNamespace: { config: { vectorRedisNamespace: "dsh-lcm:acceptance:fixture:dsh-lcm:vector:v1:" }, bad: { vectorRedisNamespace: false } },
+  vectorRedisCredential: { config: { vectorRedisCredential: "TEST_REDIS_URL" }, bad: { vectorRedisCredential: 4 } },
   vectorRedisMaxEntries: { config: { vectorRedisMaxEntries: 512 }, bad: { vectorRedisMaxEntries: 0 } },
   vectorRedisMaxBytes: { config: { vectorRedisMaxBytes: 1024*1024 }, bad: { vectorRedisMaxBytes: 0 } },
   vectorRedisTtlMs: { config: { vectorRedisTtlMs: 30000 }, bad: { vectorRedisTtlMs: 0 } },

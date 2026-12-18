@@ -174,6 +174,8 @@ Migration: a former top-level thresholdRatio is rejected. Move a general value i
     vectorCacheDir: ".lcm-vectors"
 ```
 
+Vector cache paths are resolved against the current `DSH_HOME` (or `~/.dsh` when unset), never the process working directory. Omit `vectorCacheDir` or use `.lcm-vectors` for a portable default. Explicit absolute paths remain authoritative; an imported Linux path must be corrected in both tool/command row overrides and `$DSH_HOME/lcm-live.json` (`vector.vectorCacheDir`). No data is moved or deleted automatically.
+
 ### Optional semantic search
 
 `lcm_search` is a regex over the durable log — built for "the agent remembers a

@@ -7,6 +7,38 @@ function openReadOnly(file) { return new DatabaseSync(file, { readOnly: true });
 function sha(bytes) { return createHash("sha256").update(bytes).digest("hex"); }
 function sourceProfile(db, identityHash) { return db.prepare("SELECT * FROM lcm_embedding_profile WHERE identity_hash = ?").get(identityHash); }
 
+function sqliteSnapshot(sqlitePath, identityHash) {
+  const file = fs.realpathSync(sqlitePath), beforeStat = fs.statSync(file), db = openReadOnly(file);
+  try {
+    db.exec("BEGIN");
+    assertSchemaSignature(db, { source: true });
+    const schemaVersion = db.prepare("SELECT value FROM lcm_embedding_state WHERE key = 'schema_version'").get();
+    if (!schemaVersion || String(schemaVersion.value) !== "1") throw migrationError("UNSUPPORTED_SOURCE_SCHEMA", "SQLite schema version");
+    const profile = sourceProfile(db, identityHash);
+    if (!profile) throw new Error("SQLite source profile not found");
+    const profiles = db.prepare("SELECT * FROM lcm_embedding_profile WHERE identity_hash = ?").all(identityHash);
+    if (profiles.length !== 1) throw new Error("SQLite source profile is ambiguous");
+    const vectors = db.prepare("SELECT embedded_id, vec FROM lcm_embedding_vectors WHERE identity_hash = ? ORDER BY embedded_id COLLATE BINARY").all(identityHash);
+    const metadata = db.prepare("SELECT * FROM lcm_embedding_meta WHERE identity_hash = ? ORDER BY embedded_id COLLATE BINARY").all(identityHash);
+    const metaById = new Map(metadata.map(row => [String(row.embedded_id), row]));
+    if (metaById.size !== metadata.length || metadata.length !== vectors.length) throw new Error("SQLite metadata/vector ID set mismatch");
+    const records = vectors.map(row => {
+      const id = String(row.embedded_id), bytes = Buffer.from(row.vec), meta = metaById.get(id);
+      if (!meta || !Number.isSafeInteger(Number(profile.dim)) || bytes.length !== Number(profile.dim) * 4) throw new Error("SQLite source schema/vector width mismatch: " + id);
+      for (let i = 0; i < bytes.length; i += 4) if (!Number.isFinite(bytes.readFloatLE(i))) throw new Error("SQLite source contains non-finite vector: " + id);
+      return { id, bytes: bytes.length, sha256: sha(bytes), metadata: Object.fromEntries(["embedded_id","embedded_kind","identity_hash","embedded_at","source_token_count","archived","cache_epoch"].map(key => [key, meta[key]])) };
+    });
+    const stats = db.prepare("SELECT COUNT(*) AS entries, COALESCE(SUM(LENGTH(vec)),0) AS bytes FROM lcm_embedding_vectors WHERE identity_hash = ?").get(identityHash);
+    const profileData = Object.fromEntries(["identity_hash","provider","model_name","revision","dim","dtype","byteorder","task","registered_at","active","archived_at","data_version","cache_generation"].map(key => [key, profile[key] ?? null]));
+    const afterProfile = sourceProfile(db, identityHash), afterStats = db.prepare("SELECT COUNT(*) AS entries, COALESCE(SUM(LENGTH(vec)),0) AS bytes FROM lcm_embedding_vectors WHERE identity_hash = ?").get(identityHash), afterStat = fs.statSync(file);
+    const sourceVersion = Number(profile.data_version);
+    if (!Number.isSafeInteger(sourceVersion) || sourceVersion < 0 || Number(stats.entries) !== records.length || Number(stats.bytes) !== records.reduce((n, row) => n + row.bytes, 0) || Number(afterStats.entries) !== Number(stats.entries) || Number(afterStats.bytes) !== Number(stats.bytes) || !equal(profileData, Object.fromEntries(["identity_hash","provider","model_name","revision","dim","dtype","byteorder","task","registered_at","active","archived_at","data_version","cache_generation"].map(key => [key, afterProfile?.[key] ?? null]))) || beforeStat.dev !== afterStat.dev || beforeStat.ino !== afterStat.ino || beforeStat.size !== afterStat.size || beforeStat.mtimeMs !== afterStat.mtimeMs) throw new Error("SQLite source changed during snapshot");
+    db.exec("COMMIT");
+    const snapshotSha256 = sha(Buffer.from(JSON.stringify([profileData, records]), "utf8"));
+    return { profile: profileData, records, entries: records.length, rawVectorBytes: Number(stats.bytes), sourceVersion, snapshotSha256, sourceFingerprint: [beforeStat.dev, beforeStat.ino, beforeStat.size, beforeStat.mtimeMs] };
+  } finally { db.close(); }
+}
+
 export function previewSqliteToRedisMigration({ sqlitePath, identityHash, targetAvailableBytes, redisMemoryBudgetBytes, hostAvailableThresholdBytes, serverPolicyEvidence, overheadRatio = 0.2 }) {
   if (!Number.isSafeInteger(targetAvailableBytes) || targetAvailableBytes < 0) throw new Error("targetAvailableBytes is required for migration preflight");
   if (!Number.isSafeInteger(redisMemoryBudgetBytes) || redisMemoryBudgetBytes <= 0) throw new Error("redisMemoryBudgetBytes must come from verified Redis INFO/CONFIG evidence");
@@ -15,64 +47,89 @@ export function previewSqliteToRedisMigration({ sqlitePath, identityHash, target
   if (redisMemoryBudgetBytes > serverPolicyEvidence.configuredMaxMemoryBytes) throw new Error("redisMemoryBudgetBytes exceeds evidenced Redis maxmemory");
   const db = openReadOnly(sqlitePath);
   try {
-    const profile = sourceProfile(db, identityHash);
-    if (!profile) throw new Error("SQLite source profile not found");
-    const row = db.prepare("SELECT COUNT(*) AS entries, COALESCE(SUM(LENGTH(vec)),0) AS bytes FROM lcm_embedding_vectors WHERE identity_hash = ?").get(identityHash);
-    const entries = Number(row.entries), bytes = Number(row.bytes), requiredBytes = Math.ceil(bytes * (1 + overheadRatio) + entries * 512);
-    return { identityHash, profile: { identity_hash: profile.identity_hash, provider: profile.provider, model_name: profile.model_name, revision: profile.revision, dim: profile.dim, dtype: profile.dtype, byteorder: profile.byteorder, task: profile.task }, entries, rawVectorBytes: bytes, estimatedRequiredBytes: requiredBytes, targetAvailableBytes, redisMemoryBudgetBytes, hostAvailableThresholdBytes, capacityOk: targetAvailableBytes >= requiredBytes && redisMemoryBudgetBytes >= requiredBytes && hostAvailableThresholdBytes >= requiredBytes, recommendation: targetAvailableBytes < requiredBytes ? "refuse-insufficient-host-available" : redisMemoryBudgetBytes < requiredBytes ? "refuse-redis-memory-budget" : hostAvailableThresholdBytes < requiredBytes ? "refuse-host-availability-threshold" : "capacity-ok" };
+    const snapshot = sqliteSnapshot(sqlitePath, identityHash), entries = snapshot.entries, bytes = snapshot.rawVectorBytes, requiredBytes = Math.ceil(bytes * (1 + overheadRatio) + entries * 512);
+    return { ...snapshot, identityHash, estimatedRequiredBytes: requiredBytes, overheadRatio, targetAvailableBytes, redisMemoryBudgetBytes, hostAvailableThresholdBytes, serverPolicyEvidence: { maxmemoryPolicy: serverPolicyEvidence.maxmemoryPolicy, persistenceVerified: serverPolicyEvidence.persistenceVerified, configuredMaxMemoryBytes: serverPolicyEvidence.configuredMaxMemoryBytes }, capacityOk: targetAvailableBytes >= requiredBytes && redisMemoryBudgetBytes >= requiredBytes && hostAvailableThresholdBytes >= requiredBytes, recommendation: targetAvailableBytes < requiredBytes ? "refuse-insufficient-host-available" : redisMemoryBudgetBytes < requiredBytes ? "refuse-redis-memory-budget" : hostAvailableThresholdBytes < requiredBytes ? "refuse-host-availability-threshold" : "capacity-ok" };
   } finally { db.close(); }
 }
 
-export async function migrateSqliteVectorsToRedis({ sqlitePath, identityHash, targetStore, cursor = null, batchSize = 128, targetAvailableBytes, redisMemoryBudgetBytes, hostAvailableThresholdBytes, serverPolicyEvidence, overheadRatio = 0.2, onProgress = () => {} }) {
+const forwardPlanKey = id => "migration:sqlite-to-redis:" + id + ":plan";
+const forwardCursorKey = id => "migration:sqlite-to-redis:" + id + ":cursor";
+const forwardPlanId = plan => sha(Buffer.from(JSON.stringify([plan.version, plan.direction, plan.identityHash, plan.sourcePath, plan.sourceFingerprint, plan.sourceVersion, plan.snapshotSha256, plan.targetKey, plan.estimatedRequiredBytes, plan.overheadRatio, plan.targetAvailableBytes, plan.redisMemoryBudgetBytes, plan.hostAvailableThresholdBytes, plan.serverPolicyEvidence]), "utf8"));
+/** Freeze one offline SQLite snapshot for import into an empty Redis namespace.
+ * This journal supports retry/resume of this snapshot only; it is not dual-write
+ * or continuous bidirectional synchronization. Quiesce writers before planning.
+ */
+export function planSqliteToRedisMigration({ sqlitePath, targetKey, ...capacity }) {
+  const preview = previewSqliteToRedisMigration({ sqlitePath, identityHash: capacity.identityHash, ...capacity });
+  if (!targetKey || typeof targetKey !== "string") throw new TypeError("targetKey is required to bind an isolated Redis target");
+  const plan = { version: 1, direction: "sqlite-to-redis", identityHash: capacity.identityHash, sourcePath: fs.realpathSync(sqlitePath), sourceFingerprint: preview.sourceFingerprint, sourceVersion: preview.sourceVersion, profile: preview.profile, records: preview.records, entries: preview.entries, rawVectorBytes: preview.rawVectorBytes, snapshotSha256: preview.snapshotSha256, targetKey, estimatedRequiredBytes: preview.estimatedRequiredBytes, overheadRatio: preview.overheadRatio, targetAvailableBytes: preview.targetAvailableBytes, redisMemoryBudgetBytes: preview.redisMemoryBudgetBytes, hostAvailableThresholdBytes: preview.hostAvailableThresholdBytes, serverPolicyEvidence: preview.serverPolicyEvidence };
+  return { ...plan, planId: forwardPlanId(plan), capacityOk: preview.capacityOk, recommendation: preview.recommendation };
+}
+function validateForwardPlan(plan) {
+  if (!plan || plan.version !== 1 || plan.direction !== "sqlite-to-redis" || plan.planId !== forwardPlanId(plan) || plan.identityHash !== plan.profile?.identity_hash || plan.snapshotSha256 !== snapshotDigest(plan.profile, plan.records) || plan.records.length !== plan.entries || plan.records.reduce((n, row) => n + row.bytes, 0) !== plan.rawVectorBytes || !plan.targetKey || !Number.isFinite(plan.overheadRatio) || plan.overheadRatio < 0 || plan.estimatedRequiredBytes !== Math.ceil(plan.rawVectorBytes * (1 + plan.overheadRatio) + plan.entries * 512) || plan.serverPolicyEvidence?.maxmemoryPolicy !== "noeviction" || plan.serverPolicyEvidence?.persistenceVerified !== true || plan.redisMemoryBudgetBytes > plan.serverPolicyEvidence.configuredMaxMemoryBytes || plan.capacityOk !== (plan.targetAvailableBytes >= plan.estimatedRequiredBytes && plan.redisMemoryBudgetBytes >= plan.estimatedRequiredBytes && plan.hostAvailableThresholdBytes >= plan.estimatedRequiredBytes)) throw migrationError("MIGRATION_PLAN_MISMATCH");
+}
+export async function migrateSqliteVectorsToRedis({ sqlitePath, identityHash, targetStore, plan, cursor = null, batchSize = 128, targetAvailableBytes, redisMemoryBudgetBytes, hostAvailableThresholdBytes, serverPolicyEvidence, overheadRatio = 0.2, onProgress = () => {} }) {
   if (!Number.isSafeInteger(batchSize) || batchSize < 1) throw new Error("batchSize must be positive");
-  const preview = previewSqliteToRedisMigration({ sqlitePath, identityHash, targetAvailableBytes, redisMemoryBudgetBytes, hostAvailableThresholdBytes, serverPolicyEvidence, overheadRatio });
-  if (!preview.capacityOk) throw new Error("Redis migration refused: estimated " + preview.estimatedRequiredBytes + " bytes required; target available " + preview.targetAvailableBytes + ", configured Redis budget " + preview.redisMemoryBudgetBytes + ", host availability threshold " + preview.hostAvailableThresholdBytes);
   if (!targetStore || targetStore.identity !== identityHash || typeof targetStore.importVectorRecord !== "function") throw new Error("target store identity/import contract mismatch");
-  const db = openReadOnly(sqlitePath);
-  let last = cursor ?? await targetStore.getState("migration:" + identityHash + ":cursor") ?? "", copied = 0;
+  const preview = plan ? plan : planSqliteToRedisMigration({ sqlitePath, identityHash, targetKey: targetStore.migrationTargetKey, targetAvailableBytes, redisMemoryBudgetBytes, hostAvailableThresholdBytes, serverPolicyEvidence, overheadRatio });
+  validateForwardPlan(preview);
+  if (preview.identityHash !== identityHash || preview.targetKey !== targetStore.migrationTargetKey) throw migrationError("MIGRATION_PLAN_MISMATCH");
+  if (!preview.capacityOk) throw migrationError("CAPACITY_INSUFFICIENT", "Redis migration refused by capacity preflight; estimated " + preview.estimatedRequiredBytes + " bytes required");
+  if (!Number.isSafeInteger(targetAvailableBytes ?? preview.targetAvailableBytes) || (targetAvailableBytes ?? preview.targetAvailableBytes) < preview.estimatedRequiredBytes) throw migrationError("CAPACITY_INSUFFICIENT");
+  const fresh = sqliteSnapshot(sqlitePath, identityHash);
+  if (fresh.snapshotSha256 !== preview.snapshotSha256 || fresh.sourceVersion !== preview.sourceVersion || !equal(fresh.sourceFingerprint, preview.sourceFingerprint)) throw migrationError("SOURCE_CHANGED");
+  for (const method of ["claimMigration", "importMigrationRecord", "completeMigration", "getState", "setState"]) if (typeof targetStore[method] !== "function") throw new TypeError("targetStore lacks atomic snapshot migration API: " + method);
+  const pKey = forwardPlanKey(preview.planId), cKey = forwardCursorKey(preview.planId), stored = await targetStore.getState(pKey);
+  if (stored && stored !== JSON.stringify(preview)) throw migrationError("MIGRATION_PLAN_MISMATCH", "target already owns another plan");
+  await targetStore.claimMigration(preview.planId, preview.profile);
+  await targetStore.setState(pKey, JSON.stringify(preview));
+  const storedCursor = await targetStore.getState(cKey) ?? "";
+  if (cursor !== null && cursor !== storedCursor) throw migrationError("MIGRATION_PLAN_MISMATCH", "caller cursor differs from durable journal");
+  if (storedCursor && !preview.records.some(record => record.id === storedCursor)) throw migrationError("TARGET_CHANGED", "invalid durable cursor");
+  const db = openReadOnly(sqlitePath); let last = storedCursor, copied = 0;
   try {
-    const profile = sourceProfile(db, identityHash);
-    if (!profile) throw new Error("SQLite source profile disappeared");
-    await targetStore.registerProfile(profile);
-    const page = db.prepare("SELECT embedded_id, vec FROM lcm_embedding_vectors WHERE identity_hash = ? AND embedded_id > ? ORDER BY embedded_id LIMIT ?");
-    const meta = db.prepare("SELECT embedded_kind, embedded_at, source_token_count, archived FROM lcm_embedding_meta WHERE identity_hash = ? AND embedded_id = ?");
+    const profile = sourceProfile(db, identityHash); if (!profile) throw migrationError("SOURCE_CHANGED");
+    const page = db.prepare("SELECT embedded_id, vec FROM lcm_embedding_vectors WHERE identity_hash = ? AND embedded_id > ? ORDER BY embedded_id COLLATE BINARY LIMIT ?");
     while (true) {
-      const rows = page.all(identityHash, last, batchSize);
-      if (!rows.length) break;
+      const rows = page.all(identityHash, last, batchSize); if (!rows.length) break;
       for (const row of rows) {
-        const id = String(row.embedded_id), bytes = Buffer.from(row.vec), metadata = meta.get(identityHash, id) ?? {};
-        await targetStore.importVectorRecord(id, bytes, metadata);
-        const verify = await targetStore.readBytesById(id);
-        if (!verify || sha(bytes) !== sha(verify)) throw new Error("vector checksum mismatch at " + id);
-        last = id; copied++;
-        await targetStore.setState("migration:" + identityHash + ":cursor", last);
-        await onProgress({ copied, cursor: last });
+        const id = String(row.embedded_id), bytes = Buffer.from(row.vec), expected = preview.records.find(record => record.id === id);
+        const meta = db.prepare("SELECT * FROM lcm_embedding_meta WHERE identity_hash = ? AND embedded_id = ?").get(identityHash, id);
+        if (!expected || sha(bytes) !== expected.sha256 || !meta) throw migrationError("SOURCE_CHANGED", id);
+        await targetStore.importMigrationRecord(preview.planId, id, bytes, meta);
+        const verify = await targetStore.readBytesById(id), verifyMeta = await targetStore.readMeta(id);
+        if (!verify || sha(verify) !== expected.sha256 || !equal(normalizeMeta(verifyMeta, id, identityHash), expected.metadata)) throw migrationError("TARGET_CHANGED", id);
+        last = id; copied++; await targetStore.setState(cKey, last); await onProgress({ copied, cursor: last });
       }
     }
-    const verification = await verifySqliteRedisMigration({ sqlitePath, identityHash, targetStore, batchSize });
-    return { ...preview, copied, cursor: last, complete: verification.ok, verification };
+    const verification = await verifySqliteRedisMigration({ sqlitePath, identityHash, targetStore, plan: preview });
+    if (!verification.ok) throw migrationError("VERIFY_FAILED", verification.reason ?? "full target mismatch");
+    await targetStore.setState(cKey, last);
+    if (!await targetStore.completeMigration(preview.planId)) throw migrationError("TARGET_CHANGED", "Redis migration ownership marker changed");
+    return { ...preview, copied, cursor: last, complete: true, verification };
   } finally { db.close(); }
 }
+export async function resumeSqliteToRedisMigration(options) { return migrateSqliteVectorsToRedis(options); }
 
-export async function verifySqliteRedisMigration({ sqlitePath, identityHash, targetStore, batchSize = 128 }) {
-  const db = openReadOnly(sqlitePath), aggregate = createHash("sha256");
-  let entries = 0, bytesTotal = 0, after = "";
+export async function verifySqliteRedisMigration({ sqlitePath, identityHash, targetStore, plan }) {
   try {
-    const profile = sourceProfile(db, identityHash), targetProfile = await targetStore.profile();
-    if (!profile || String(targetProfile.identity_hash) !== identityHash) return { ok: false, reason: "profile identity mismatch", entries: 0, bytes: 0 };
-    const rows = db.prepare("SELECT embedded_id, vec FROM lcm_embedding_vectors WHERE identity_hash = ? AND embedded_id > ? ORDER BY embedded_id LIMIT ?");
-    while (true) {
-      const page = rows.all(identityHash, after, batchSize);
-      if (!page.length) break;
-      for (const row of page) {
-        const id = String(row.embedded_id), src = Buffer.from(row.vec), dst = await targetStore.readBytesById(id);
-        if (!dst || !src.equals(Buffer.from(dst))) return { ok: false, reason: "row mismatch " + id, entries, bytes: bytesTotal };
-        aggregate.update(id).update(src); entries++; bytesTotal += src.length; after = id;
-      }
+    const source = sqliteSnapshot(sqlitePath, identityHash), targetProfile = await targetStore.profile();
+    const profileFields = ["identity_hash","provider","model_name","revision","dim","dtype","byteorder","task","registered_at","active","archived_at","data_version","cache_generation"];
+    if (!targetProfile || profileFields.some(key => String(targetProfile[key] ?? "") !== String(source.profile[key] ?? ""))) return { ok: false, reason: "profile mismatch", entries: 0, bytes: 0 };
+    if (plan && (validateForwardPlan(plan), source.snapshotSha256 !== plan.snapshotSha256 || source.sourceVersion !== plan.sourceVersion)) return { ok: false, reason: "SOURCE_CHANGED", entries: source.entries, bytes: source.rawVectorBytes };
+    const ids = [...await targetStore.allEmbeddedIds()].sort(), metaIds = [...await targetStore.allMetaIds()].sort(), expectedIds = source.records.map(row => row.id);
+    if (!equal(ids, expectedIds) || !equal(metaIds, expectedIds)) return { ok: false, reason: "target ID/metadata set mismatch", entries: source.entries, bytes: source.rawVectorBytes };
+    for (const record of source.records) {
+      const expected = record, src = sourceRecordFromSqlite(sqlitePath, identityHash, record.id), dst = await targetStore.readBytesById(record.id), metadata = await targetStore.readMeta(record.id);
+      if (!dst || sha(dst) !== expected.sha256 || !src.equals(Buffer.from(dst)) || !equal(normalizeMeta(metadata, record.id, identityHash), record.metadata)) return { ok: false, reason: "record mismatch " + record.id, entries: source.entries, bytes: source.rawVectorBytes };
     }
-    const targetStats = await targetStore.storeStats(), digest = aggregate.digest("hex");
-    return { ok: targetStats.entries === entries && targetStats.bytes === bytesTotal, entries, bytes: bytesTotal, sha256: digest, targetEntries: targetStats.entries, targetBytes: targetStats.bytes };
-  } finally { db.close(); }
+    const targetStats = await targetStore.storeStats();
+    return { ok: targetStats.entries === source.entries && targetStats.bytes === source.rawVectorBytes, entries: source.entries, bytes: source.rawVectorBytes, sha256: source.snapshotSha256, targetEntries: targetStats.entries, targetBytes: targetStats.bytes };
+  } catch (error) { return { ok: false, reason: error.message }; }
+}
+function sourceRecordFromSqlite(sqlitePath, identityHash, id) {
+  const db = openReadOnly(sqlitePath);
+  try { const row = db.prepare("SELECT vec FROM lcm_embedding_vectors WHERE identity_hash = ? AND embedded_id = ?").get(identityHash, id); if (!row) throw migrationError("SOURCE_CHANGED", id); return Buffer.from(row.vec); } finally { db.close(); }
 }
 
 const SCHEMA = [
@@ -118,10 +175,11 @@ function normalizeMeta(value, id, identity) {
 }
 function sourceContract(source) {
   if (!identityOf(source)) throw migrationError("SOURCE_IDENTITY_MISSING");
-  for (const method of ["storeStats", "profile", "allEmbeddedIds", "readBytesById", "readMeta"]) if (typeof source[method] !== "function") throw new TypeError("sourceStore must expose " + method);
+  for (const method of ["storeStats", "profile", "allEmbeddedIds", "allMetaIds", "readBytesById", "readMeta"]) if (typeof source[method] !== "function") throw new TypeError("sourceStore must expose " + method);
 }
 async function sourceHeader(source) {
   const profile = normalizeProfile(await source.profile(), identityOf(source)), stats = await source.storeStats();
+  if (typeof source.storeVersion === "function" && Number(await source.storeVersion()) !== profile.data_version) throw migrationError("SOURCE_CHANGED", "profile version differs from store version");
   return { profile, entries: integer(stats.entries, "stats.entries"), bytes: integer(stats.bytes, "stats.bytes") };
 }
 async function sourceRecord(source, id, profile) {
@@ -133,12 +191,13 @@ async function sourceRecord(source, id, profile) {
 const snapshotDigest = (profile, records) => sha(Buffer.from(JSON.stringify([profile, records]), "utf8"));
 async function snapshotSource(source) {
   sourceContract(source);
-  const before = await sourceHeader(source), ids = [...await source.allEmbeddedIds()].sort();
+  const before = await sourceHeader(source), ids = [...await source.allEmbeddedIds()].sort(), metaIds = [...await source.allMetaIds()].sort();
+  if (!equal(ids, metaIds)) throw migrationError("UNSUPPORTED_SOURCE_SCHEMA", "metadata-only or vector-only rows cannot be silently omitted");
   if (ids.some(id => typeof id !== "string" || !id) || new Set(ids).size !== ids.length || ids.length !== before.entries) throw migrationError("SOURCE_CHANGED", "source IDs/stats disagree");
   const records = []; let bytes = 0;
   for (const id of ids) { const item = await sourceRecord(source, id, before.profile); records.push(item.record); bytes += item.bytes.length; }
-  const after = await sourceHeader(source), afterIds = [...await source.allEmbeddedIds()].sort();
-  if (!equal(before, after) || !equal(ids, afterIds) || bytes !== before.bytes) throw migrationError("SOURCE_CHANGED", "source changed while planning/verifying");
+  const after = await sourceHeader(source), afterIds = [...await source.allEmbeddedIds()].sort(), afterMetaIds = [...await source.allMetaIds()].sort();
+  if (!equal(before, after) || !equal(ids, afterIds) || !equal(ids, afterMetaIds) || bytes !== before.bytes) throw migrationError("SOURCE_CHANGED", "source changed while planning/verifying");
   return { profile: before.profile, records, entries: ids.length, rawVectorBytes: bytes, sourceVersion: before.profile.data_version, snapshotSha256: snapshotDigest(before.profile, records) };
 }
 async function assertSourceHeader(source, plan) {
@@ -146,12 +205,12 @@ async function assertSourceHeader(source, plan) {
   if (!equal(header.profile, plan.profile) || header.entries !== plan.entries || header.bytes !== plan.rawVectorBytes) throw migrationError("SOURCE_CHANGED", "refuse mixed versions; quiesce writers and plan a NEW SQLite target");
 }
 function fingerprint(file) { const stat = fs.lstatSync(file); return [stat.dev, stat.ino]; }
-function assertPathIdentity(file, expected) {
+function assertPathIdentity(file, expected, expectedDirectory) {
   let stat;
   try { stat = fs.lstatSync(file); } catch (error) {
     throw migrationError("TARGET_CHANGED", "target disappeared during migration: " + error.message);
   }
-  if (!stat.isFile() || stat.isSymbolicLink() || !equal([stat.dev, stat.ino], expected)) {
+  if (!stat.isFile() || stat.isSymbolicLink() || !equal([stat.dev, stat.ino], expected) || (expectedDirectory && !equal(assertPrivateTargetDirectory(file), expectedDirectory))) {
     throw migrationError("TARGET_CHANGED", "target path identity changed during migration");
   }
 }
@@ -166,15 +225,29 @@ function inspectTarget(file) {
     return { exists: true, empty: objects.length === 0, objects, fingerprint: fingerprint(file), identity: fingerprint(file) };
   } catch (error) { throw migrationError("TARGET_NOT_EMPTY", error.message); } finally { db.close(); }
 }
+function assertPrivateTargetDirectory(file) {
+  // node:sqlite accepts a pathname, not an already-open descriptor. We bind the
+  // directory and file in a caller-owned 0700 directory to exclude other-user
+  // path replacement. Same-UID hostile mutation is outside this API's threat
+  // model; shared/untrusted directories are rejected rather than claiming an
+  // impossible path-level atomic-open guarantee.
+  const dir = path.dirname(path.resolve(file)), stat = fs.statSync(dir);
+  if (!stat.isDirectory() || (stat.mode & 0o777) !== 0o700 || (typeof process.getuid === "function" && stat.uid !== process.getuid())) throw migrationError("UNSAFE_TARGET_DIRECTORY", "target must be in a caller-owned private 0700 directory; pathname ABA protection does not cover hostile/shared directories");
+  return [stat.dev, stat.ino];
+}
 function freeBytes(file) { const stat = fs.statfsSync(path.dirname(file), { bigint: true }); const available = stat.bavail * stat.bsize; return Number(available > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : available); }
 function checkCapacity(file, required, available) {
   if (!Number.isSafeInteger(available) || available < 0) throw new TypeError("targetAvailableBytes must be a non-negative safe integer");
   const actual = freeBytes(file);
   if (available < required || actual < required) throw migrationError("CAPACITY_INSUFFICIENT", "required " + required + ", budget " + available + ", filesystem available " + actual);
 }
-function planId(plan) { return sha(Buffer.from(JSON.stringify([plan.version, plan.direction, plan.identityHash, plan.targetPath, plan.snapshotSha256, plan.estimatedRequiredBytes, plan.targetAvailableBytes, plan.allowExistingEmptyTarget, plan.initialTargetFingerprint]), "utf8")); }
+function planId(plan) { return sha(Buffer.from(JSON.stringify([plan.version, plan.direction, plan.identityHash, plan.targetPath, plan.snapshotSha256, plan.estimatedRequiredBytes, plan.targetAvailableBytes, plan.allowExistingEmptyTarget, plan.initialTargetFingerprint, plan.targetDirectoryFingerprint]), "utf8")); }
 function validatePlan(plan) {
-  if (!plan || plan.version !== 1 || plan.direction !== "redis-to-sqlite" || !Array.isArray(plan.records) || plan.targetPath !== path.resolve(plan.targetPath) || plan.planId !== planId(plan) || plan.snapshotSha256 !== snapshotDigest(plan.profile, plan.records) || plan.records.length !== plan.entries || plan.records.reduce((n, row) => n + row.bytes, 0) !== plan.rawVectorBytes) throw migrationError("MIGRATION_PLAN_MISMATCH");
+  if (!plan || plan.version !== 1 || plan.direction !== "redis-to-sqlite" || !Array.isArray(plan.records) || plan.targetPath !== path.resolve(plan.targetPath) || plan.planId !== planId(plan) || plan.snapshotSha256 !== snapshotDigest(plan.profile, plan.records) || plan.records.length !== plan.entries || plan.records.reduce((n, row) => n + row.bytes, 0) !== plan.rawVectorBytes || !equal(plan.records.map(row => row.id), [...new Set(plan.records.map(row => row.id))].sort()) || !Number.isSafeInteger(plan.profile?.dim) || plan.profile.dim < 1 || plan.profile.dtype !== "float32" || plan.profile.byteorder !== "little") throw migrationError("MIGRATION_PLAN_MISMATCH");
+  for (const record of plan.records) {
+    if (!record || typeof record.id !== "string" || !record.id || record.bytes !== plan.profile.dim * 4 || !/^[0-9a-f]{64}$/u.test(record.sha256)) throw migrationError("MIGRATION_PLAN_MISMATCH", "record schema");
+    normalizeMeta(record.metadata, record.id, plan.identityHash);
+  }
 }
 
 /** Read-only snapshot plan. This is an offline rollback/export, NOT two-way sync.
@@ -184,14 +257,14 @@ function validatePlan(plan) {
 export async function planRedisToSqliteMigration({ sourceStore, targetPath, targetAvailableBytes, overheadRatio = 0.2, allowExistingEmptyTarget = false }) {
   if (typeof targetPath !== "string" || !targetPath) throw new TypeError("targetPath is required");
   if (!Number.isFinite(overheadRatio) || overheadRatio < 0) throw new TypeError("overheadRatio must be non-negative");
-  const file = path.join(fs.realpathSync(path.dirname(path.resolve(targetPath))), path.basename(targetPath)), target = inspectTarget(file);
+  const file = path.join(fs.realpathSync(path.dirname(path.resolve(targetPath))), path.basename(targetPath)), targetDirectoryFingerprint = assertPrivateTargetDirectory(file), target = inspectTarget(file);
   if (target.exists && !target.empty) throw migrationError("TARGET_NOT_EMPTY", "never overwrite an initialized/production SQLite store");
   if (target.exists && !allowExistingEmptyTarget) throw migrationError("TARGET_EXISTS", "explicit allowExistingEmptyTarget is required");
   const snapshot = await snapshotSource(sourceStore);
   const metadataBytes = Buffer.byteLength(JSON.stringify(snapshot.profile)) + Buffer.byteLength(JSON.stringify(snapshot.records));
   const required = Math.ceil(65536 + (snapshot.rawVectorBytes + metadataBytes) * (2 + overheadRatio) + snapshot.entries * 1024);
   checkCapacity(file, required, targetAvailableBytes);
-  const plan = { version: 1, direction: "redis-to-sqlite", identityHash: identityOf(sourceStore), targetPath: file, ...snapshot, estimatedRequiredBytes: required, targetAvailableBytes, allowExistingEmptyTarget: allowExistingEmptyTarget === true, initialTargetFingerprint: target.fingerprint ?? null };
+  const plan = { version: 1, direction: "redis-to-sqlite", identityHash: identityOf(sourceStore), targetPath: file, ...snapshot, estimatedRequiredBytes: required, targetAvailableBytes, allowExistingEmptyTarget: allowExistingEmptyTarget === true, initialTargetFingerprint: target.fingerprint ?? null, targetDirectoryFingerprint };
   return { ...plan, planId: planId(plan) };
 }
 function getMarker(db, plan) {
@@ -250,7 +323,7 @@ const INDEX_SIGNATURE = {
   lcm_embedding_vectors: [{name: "sqlite_autoindex", unique: 1, origin: "pk", partial: 0, xinfo: [["embedded_id", 0, 0, 1], ["identity_hash", 1, 0, 1], [null, -1, 0, 0]]}],
   lcm_embedding_state: [{name: "sqlite_autoindex", unique: 1, origin: "pk", partial: 0, xinfo: [["key", 0, 0, 1], [null, -1, 0, 0]]}]
 };
-function assertSchemaSignature(db) {
+function assertSchemaSignature(db, { source = false } = {}) {
   for (const [table, expectedColumns] of Object.entries(TABLE_SIGNATURE)) {
     const columns = db.prepare("PRAGMA table_info(" + table + ")").all().map(row => [String(row.name), String(row.type), Number(row.notnull), row.dflt_value === null ? null : String(row.dflt_value), Number(row.pk)]);
     if (!equal(columns, expectedColumns)) throw migrationError("TARGET_CHANGED", "schema table_info " + table);
@@ -269,12 +342,15 @@ function assertSchemaSignature(db) {
         // partial=1 alone cannot distinguish WHERE archived=0 from archived=1.
         const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ? AND tbl_name = ?").get(actual.name, table)?.sql;
         const requiredSql = SCHEMA.split(";").map(statement => statement.trim()).find(statement => statement.startsWith("CREATE INDEX " + expected.name + " "));
-        if (!requiredSql || sql !== requiredSql) throw migrationError("TARGET_CHANGED", "schema index_sql " + table + "." + actual.name);
+        if (source) {
+          if (expected.name === "idx_lcm_embedding_meta_identity_embedded_at" && !/\bWHERE\s+archived\s*=\s*0\b/iu.test(sql ?? "")) throw migrationError("UNSUPPORTED_SOURCE_SCHEMA", "metadata index predicate");
+        } else if (!requiredSql || sql !== requiredSql) throw migrationError("TARGET_CHANGED", "schema index_sql " + table + "." + actual.name);
       }
     }
   }
 }
 function openTarget(plan) {
+  if (!equal(assertPrivateTargetDirectory(plan.targetPath), plan.targetDirectoryFingerprint)) throw migrationError("TARGET_CHANGED", "private target directory identity changed");
   const current = inspectTarget(plan.targetPath);
   let fresh = !current.exists;
   let targetIdentity = current.identity ?? null;
@@ -293,23 +369,23 @@ function openTarget(plan) {
     try { fd = fs.openSync(plan.targetPath, "wx", 0o600); targetIdentity = fingerprintFromFd(fd); }
     catch (error) { throw migrationError("TARGET_CHANGED", "target appeared during atomic create: " + error.message); }
     finally { if (fd !== undefined) fs.closeSync(fd); }
-    assertPathIdentity(plan.targetPath, targetIdentity);
+    assertPathIdentity(plan.targetPath, targetIdentity, plan.targetDirectoryFingerprint);
   }
   const db = new DatabaseSync(plan.targetPath);
   try {
     // node:sqlite opens by pathname, not by our wx/fstat descriptor. These
-    // checks detect replacement in a trusted migration directory; a narrow
-    // pathname ABA race remains. This is not kernel-level FD atomicity.
-    assertPathIdentity(plan.targetPath, targetIdentity);
+    // Node sqlite opens by pathname; the private 0700 caller-owned directory
+    // is the trust boundary that excludes hostile pathname replacement.
+    assertPathIdentity(plan.targetPath, targetIdentity, plan.targetDirectoryFingerprint);
     db.exec("BEGIN IMMEDIATE");
     let marker;
     if (fresh) {
       if (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master").get().n !== 0) throw migrationError("TARGET_CHANGED", "not empty at initialization");
       db.exec(SCHEMA); putProfile(db, plan.profile);
-      marker = { planId: plan.planId, targetIdentity, cursor: "", copied: 0, complete: false }; putMarker(db, plan, marker);
+      marker = { planId: plan.planId, targetIdentity, targetDirectoryIdentity: plan.targetDirectoryFingerprint, cursor: "", copied: 0, complete: false }; putMarker(db, plan, marker);
     } else { marker = getMarker(db, plan); assertTarget(db, plan, marker); }
     db.exec("COMMIT");
-    assertPathIdentity(plan.targetPath, targetIdentity);
+    assertPathIdentity(plan.targetPath, targetIdentity, plan.targetDirectoryFingerprint);
     return { db, marker, targetIdentity };
   } catch (error) { try { db.exec("ROLLBACK"); } catch {} db.close(); throw error; }
 }
@@ -330,7 +406,7 @@ export async function applyRedisToSqliteMigration({ sourceStore, plan, batchSize
   try {
     for (let start = marker.copied; start < plan.records.length; start += batchSize) {
       checkCapacity(plan.targetPath, plan.estimatedRequiredBytes, targetAvailableBytes);
-      assertPathIdentity(plan.targetPath, targetIdentity);
+      assertPathIdentity(plan.targetPath, targetIdentity, plan.targetDirectoryFingerprint);
       await assertSourceHeader(sourceStore, plan);
       for (const expected of plan.records.slice(start, start + batchSize)) {
         const actual = await sourceRecord(sourceStore, expected.id, plan.profile);
@@ -338,24 +414,24 @@ export async function applyRedisToSqliteMigration({ sourceStore, plan, batchSize
         const next = { ...marker, copied: marker.copied + 1, cursor: expected.id, complete: false };
         db.exec("BEGIN IMMEDIATE");
         try {
-          assertPathIdentity(plan.targetPath, targetIdentity);
+          assertPathIdentity(plan.targetPath, targetIdentity, plan.targetDirectoryFingerprint);
           if (!equal(getMarker(db, plan), marker)) throw migrationError("TARGET_CHANGED", "migration cursor");
           db.prepare("INSERT INTO lcm_embedding_vectors(embedded_id, identity_hash, vec) VALUES (?, ?, ?)").run(expected.id, plan.identityHash, actual.bytes);
           db.prepare("INSERT INTO lcm_embedding_meta(" + META_FIELDS.join(",") + ") VALUES (" + META_FIELDS.map(() => "?").join(",") + ")").run(...META_FIELDS.map(key => expected.metadata[key]));
           const written = db.prepare("SELECT vec FROM lcm_embedding_vectors WHERE embedded_id = ? AND identity_hash = ?").get(expected.id, plan.identityHash);
           if (sha(written.vec) !== expected.sha256) throw migrationError("VECTOR_CHECKSUM_MISMATCH", expected.id);
-          putMarker(db, plan, next); db.exec("COMMIT"); assertPathIdentity(plan.targetPath, targetIdentity); marker = next;
+          putMarker(db, plan, next); db.exec("COMMIT"); assertPathIdentity(plan.targetPath, targetIdentity, plan.targetDirectoryFingerprint); marker = next;
         } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
         copied++; await onProgress({ copied, totalCopied: marker.copied, cursor: marker.cursor });
       }
-      assertPathIdentity(plan.targetPath, targetIdentity);
+      assertPathIdentity(plan.targetPath, targetIdentity, plan.targetDirectoryFingerprint);
       await assertSourceHeader(sourceStore, plan);
     }
     const finalSource = await snapshotSource(sourceStore);
     if (finalSource.snapshotSha256 !== plan.snapshotSha256) throw migrationError("SOURCE_CHANGED", "final snapshot");
-    assertPathIdentity(plan.targetPath, targetIdentity); db.exec("BEGIN IMMEDIATE");
+    assertPathIdentity(plan.targetPath, targetIdentity, plan.targetDirectoryFingerprint); db.exec("BEGIN IMMEDIATE");
     try { assertTarget(db, plan, marker); marker = { ...marker, complete: true }; putMarker(db, plan, marker); db.exec("COMMIT"); } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
-    assertPathIdentity(plan.targetPath, targetIdentity);
+    assertPathIdentity(plan.targetPath, targetIdentity, plan.targetDirectoryFingerprint);
     return { identityHash: plan.identityHash, targetPath: plan.targetPath, planId: plan.planId, copied, cursor: marker.cursor, complete: true, verification: { ok: true, entries: plan.entries, bytes: plan.rawVectorBytes, sha256: plan.snapshotSha256, targetEntries: plan.entries, targetBytes: plan.rawVectorBytes } };
   } finally { db.close(); }
 }
@@ -376,18 +452,20 @@ export async function verifyRedisSqliteMigration({ sourceStore, targetPath, iden
     const file = plan?.targetPath ?? path.resolve(targetPath);
     if (plan) { validatePlan(plan); if (plan.identityHash !== identityHash || snapshot.snapshotSha256 !== plan.snapshotSha256) throw migrationError("SOURCE_CHANGED"); }
     const inspected = inspectTarget(file); db = openReadOnly(file);
-    assertPathIdentity(file, inspected.identity);
+    const dirIdentity = assertPrivateTargetDirectory(file);
+    if (plan && !equal(dirIdentity, plan.targetDirectoryFingerprint)) throw migrationError("TARGET_CHANGED", "private target directory identity changed");
+    assertPathIdentity(file, inspected.identity, dirIdentity);
     const check = plan ?? { ...snapshot, identityHash };
     const raw = db.prepare("SELECT value FROM lcm_embedding_state WHERE key = ?").get(reverseStateKey(identityHash));
     if (!raw) throw migrationError("TARGET_NOT_EMPTY", "migration marker missing");
     const marker = JSON.parse(raw.value);
-    if (!marker.targetIdentity || !equal(marker.targetIdentity, inspected.identity)) throw migrationError("TARGET_CHANGED", "target inode differs from migration marker");
+    if (!marker.targetIdentity || !equal(marker.targetIdentity, inspected.identity) || !equal(marker.targetDirectoryIdentity, dirIdentity)) throw migrationError("TARGET_CHANGED", "target inode/directory differs from migration marker");
     if (plan) getMarker(db, plan);
     if (!marker.complete || marker.copied !== snapshot.entries || marker.cursor !== (snapshot.records.at(-1)?.id ?? "")) throw migrationError("MIGRATION_INCOMPLETE");
     assertTarget(db, check, marker);
     const after = await snapshotSource(sourceStore);
     if (after.snapshotSha256 !== snapshot.snapshotSha256) throw migrationError("SOURCE_CHANGED", "during verification");
-    assertPathIdentity(file, inspected.identity);
+    assertPathIdentity(file, inspected.identity, dirIdentity);
     return { ok: true, entries: snapshot.entries, bytes: snapshot.rawVectorBytes, sha256: snapshot.snapshotSha256, targetEntries: snapshot.entries, targetBytes: snapshot.rawVectorBytes };
   } catch (error) { return { ok: false, reason: error.message }; } finally { db?.close(); }
 }

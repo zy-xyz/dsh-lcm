@@ -9,16 +9,20 @@ import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+export async function runLegacyProfileCli({ argv = process.argv.slice(2), spawnWorker = spawnSync } = {}) {
+if (argv[0] !== '--run-profile' || !([1, 3].includes(argv.length)) || (argv.length === 3 && argv[1] !== '--worker')) {
+  return { status: 2, message: 'REFUSED: legacy RC1 profile runner requires explicit --run-profile authorization; importing or default invocation never boots a profile.' };
+}
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const rcRoot = path.resolve(process.env.DSH_RC1_NODE_MODULES || '/home/agent/workspaces/dsh-rc1-probe/node_modules');
 // The supervisor owns temporary files even if DSH's bounded shutdown forcibly
 // exits the worker on timeout/disposal failure. Missing post-shutdown markers
 // fail the test: an early process.exit(0) cannot masquerade as successful cleanup.
-if (process.argv[2] !== '--worker') {
+if (argv[1] !== '--worker') {
   const ownedTemp = mkdtempSync(path.join(tmpdir(), 'dsh-lcm-integration-'));
   let status = 1;
   try {
-    const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--worker', ownedTemp], {
+    const child = spawnWorker(process.execPath, [fileURLToPath(import.meta.url), '--run-profile', '--worker', ownedTemp], {
       cwd: ownedTemp, timeout: 60000, killSignal: 'SIGKILL', encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
       env: { PATH: process.env.PATH || '/usr/bin:/bin', DSH_RC1_NODE_MODULES: rcRoot },
     });
@@ -36,11 +40,11 @@ if (process.argv[2] !== '--worker') {
     assert.equal(existsSync(ownedTemp), false, 'supervisor independently verifies removal');
     console.log('PASS supervisor cleanup: worker exited; temporary tree removed');
   }
-  process.exit(status);
+  return { status };
 }
 const dshManifest = JSON.parse(readFileSync(path.join(rcRoot, '@deepseek-ai/dsh/package.json'), 'utf8'));
 if (dshManifest.version !== '0.3.0-rc.1') throw new Error(`Expected DSH 0.3.0-rc.1, found ${dshManifest.version}`);
-const temp = process.argv[3];
+const temp = argv[2];
 assert.ok(path.isAbsolute(temp) && path.basename(temp).startsWith('dsh-lcm-integration-'), 'supervisor supplies its exact temporary tree');
 const tempModules = path.join(temp, 'node_modules');
 const plugin = path.join(temp, 'plugin');
@@ -285,4 +289,10 @@ try {
   assert.equal(existsSync(temp), false, 'temporary DSH_HOME and dependencies removed');
   if (resultCode === 0) console.log('PASS cleanup: temporary home/profile/source snapshot/dependencies removed; source checkout untouched');
 }
-process.exitCode = resultCode;
+return { status: resultCode };
+}
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const result = await runLegacyProfileCli();
+  if (result.message) console.error(result.message);
+  process.exitCode = result.status;
+}

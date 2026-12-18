@@ -23,7 +23,7 @@
  *
  * @module dsh-lcm/vector-store
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -141,7 +141,9 @@ export function openVectorStore(cfg) {
     VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, 1)
     ON CONFLICT(identity_hash) DO UPDATE SET active = 1, archived_at = NULL
   `).run(identity, "", cfg.model, cfg.dim, DTYPE, BYTEORDER, TASK, new Date().toISOString());
-  return { db, file, identity, dim: cfg.dim };
+  db.prepare("INSERT OR IGNORE INTO lcm_embedding_state(key, value) VALUES ('cache_incarnation', ?)").run(randomUUID());
+  const incarnation = db.prepare("SELECT value FROM lcm_embedding_state WHERE key = 'cache_incarnation'").get().value;
+  return { db, file, identity, incarnation, dim: cfg.dim };
 }
 
 /**
@@ -156,11 +158,11 @@ export function readVector(store, text) {
   ).get(embeddedIdOf(text), store.identity);
   if (row === undefined || row.vec === null) return null;
   const bytes = row.vec;
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength % 4 !== 0) return null;
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== store.dim * 4) return null;
   const out = new Float32Array(bytes.byteLength / 4);
   const view = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   for (let index = 0; index < out.length; index += 1) out[index] = view.readFloatLE(index * 4);
-  return out;
+  return out.some(value => !Number.isFinite(value)) ? null : out;
 }
 
 /**
@@ -171,6 +173,7 @@ export function readVector(store, text) {
  * @param tokenCount - optional estimate, stored in meta.
  */
 export function writeVector(store, text, vector, tokenCount) {
+  if (!(vector instanceof Float32Array) || vector.length !== store.dim || vector.some(x => !Number.isFinite(x))) throw new Error("vector store requires finite configured-width Float32Array");
   const embeddedId = embeddedIdOf(text);
   const bytes = Buffer.alloc(vector.length * 4);
   for (let index = 0; index < vector.length; index += 1) bytes.writeFloatLE(vector[index], index * 4);
@@ -195,7 +198,9 @@ export function writeVector(store, text, vector, tokenCount) {
 /** Cache token: per-row epoch plus profile generation, both cheap indexed probes. */
 export function vectorEpoch(store, embeddedId) {
   const row = store.db.prepare("SELECT p.cache_generation AS generation, COALESCE(m.cache_epoch, 0) AS epoch FROM lcm_embedding_profile p LEFT JOIN lcm_embedding_meta m ON m.identity_hash = p.identity_hash AND m.embedded_id = ? WHERE p.identity_hash = ?").get(String(embeddedId), store.identity);
-  return row === undefined ? "-1:0" : String(row.generation) + ":" + String(row.epoch);
+  const stat = fs.statSync(store.file, { bigint: true });
+  const incarnation = [store.incarnation, stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs].join(":");
+  return row === undefined ? incarnation + ":-1:0" : incarnation + ":" + String(row.generation) + ":" + String(row.epoch);
 }
 
 /**

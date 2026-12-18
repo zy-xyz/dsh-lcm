@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const toolsManifest = JSON.parse(readFileSync(new URL("../node_modules/@deepseek-ai/dsh-tools/package.json", import.meta.url), "utf8"));
-const SUPPORTED_RCS = ["0.3.0-rc.1", "0.3.0-rc.2"];
+const SUPPORTED_RCS = ["0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3"];
 const isSupportedRc = SUPPORTED_RCS.includes(toolsManifest.version);
 const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const RC_PEERS = [
@@ -21,7 +21,7 @@ test("each supported RC peer retains the old range and admits both verified RC t
   for (const peer of RC_PEERS) {
     const installed = JSON.parse(readFileSync(new URL(`../node_modules/${peer}/package.json`, import.meta.url), "utf8"));
     assert.equal(installed.version, toolsManifest.version, `${peer} matches the installed RC fixture`);
-    assert.equal(manifest.peerDependencies[peer], `${PRE_RC_RANGE} || 0.3.0-rc.1 || 0.3.0-rc.2`, `${peer} supported peer tuple`);
+    assert.equal(manifest.peerDependencies[peer], `${PRE_RC_RANGE} || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3`, `${peer} supported peer tuple`);
   }
 });
 

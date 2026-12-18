@@ -20,6 +20,7 @@
  * @module dsh-lcm/command
  */
 import z from "@deepseek-ai/schemastery";
+import { credentialRef, resolveCredentialRef } from "@deepseek-ai/dsh-credentials";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { compactionForAgent } from "./compaction-owner.js";
 import { estimateEntryTokens } from "./compiler.js";
@@ -31,7 +32,7 @@ import { VECTOR_TEXT_LIMIT, embedTextsTolerant, groupIntoRequests, resolveVector
 import { hotKeysFor, overlayFor, registerLiveConsumer } from "./live.js";
 
 const name = "command-lcm-search";
-const inject = ["commands"];
+const inject = ["commands", "credentials"];
 const USAGE = "Usage: /lcm-search <keyword|regex>";
 const EMBED_NAME = "lcm-embed";
 const EMBED_USAGE = "Usage: /lcm-embed status | /lcm-embed backfill [--apply] [--limit N] [--window]";
@@ -154,7 +155,8 @@ const Config = z.object({
   vectorEnabled: z.boolean(),
   vectorStoreBackend: z.union([z.const("sqlite"), z.const("redis")]),
   vectorReadCache: z.union([z.const("off"), z.const("redis")]),
-  vectorRedisUrlEnv: z.string().min(1),
+  vectorRedisNamespace: z.string().min(2).max(256),
+  vectorRedisCredential: z.string().min(1),
   vectorRedisMaxEntries: z.number().step(1).min(1),
   vectorRedisMaxBytes: z.number().step(1).min(1),
   vectorRedisTtlMs: z.number().step(1).min(1),
@@ -230,32 +232,60 @@ function defineRecallCommand(resolved, commandName = "lcm-search") {
   };
 }
 
-/** Register the sole LCM-owned /compact command over the engine background API. */
+/** Register the sole LCM-owned /compact command over the engine compaction APIs. */
 function defineCompactCommand() {
   return {
     name: "compact",
-    description: "Prepare older conversation history for background compaction",
+    description: "Compact older conversation history",
     handler: async (invocation) => {
       if (invocation.rawInput.trim().length > 0) return { kind: "error", text: COMPACT_USAGE };
       // Presets isolate Cordis services separately from registration scopes.
       // Read the retained preset provider before the no-preset host fallback.
       const compaction = compactionForAgent(invocation.agent);
-      if (typeof compaction?.requestBackgroundCompaction !== "function") {
-        return { kind: "error", text: "Background compaction is unavailable for this agent." };
+      try {
+        // Agent.status is the host-owned activity signal. An idle agent has no
+        // open turn, so the command can wait for the complete foreground pass and
+        // its durable commits. Never infer idleness from inbox shape: maintenance
+        // and wake races make that an unsafe proxy.
+        if (invocation.agent.status === "idle") {
+          if (typeof compaction?.compactNow !== "function") {
+            return { kind: "error", text: "Foreground compaction is unavailable for this agent." };
+          }
+          const result = await compaction.compactNow(
+            invocation.agent,
+            invocation.signal,
+            invocation.commandId
+          );
+          const sessionId = invocation.agent.session.id;
+          return {
+            kind: "success",
+            text: "Foreground compaction completed for session " + sessionId +
+              (result === null ? " (nothing to compact)." : ".")
+          };
+        }
+        if (typeof compaction?.requestBackgroundCompaction !== "function") {
+          return { kind: "error", text: "Background compaction is unavailable for this agent." };
+        }
+        const request = await compaction.requestBackgroundCompaction(
+          invocation.agent,
+          invocation.signal,
+          invocation.commandId
+        );
+        if (request?.accepted !== true) {
+          return { kind: "error", text: "Background compaction was not accepted." };
+        }
+        const sessionId = request.sessionId ?? invocation.agent.session.id;
+        return {
+          kind: "success",
+          text: "Background compaction preparation accepted for session " + sessionId + "."
+        };
+      } catch (error) {
+        // Accepted means only queued for an active turn, never completed.
+        return {
+          kind: "error",
+          text: error instanceof Error ? error.message : String(error)
+        };
       }
-      const request = await compaction.requestBackgroundCompaction(
-        invocation.agent,
-        invocation.signal,
-        invocation.commandId
-      );
-      if (request?.accepted !== true) {
-        return { kind: "error", text: "Background compaction was not accepted." };
-      }
-      const sessionId = request.sessionId ?? invocation.agent.session.id;
-      return {
-        kind: "success",
-        text: "Background compaction preparation accepted for session " + sessionId + "."
-      };
     }
   };
 }
@@ -266,12 +296,14 @@ function apply(ctx, config) {
   // value a restart starts with.
   const declared = config;
   const resolved = resolveConfig({ ...config, ...overlayFor("vector") });
+  const redisCredentialResolver = async () => (await resolveCredentialRef(ctx, credentialRef(resolved.vectorRedisCredential)))?.value;
+  resolved.redisCredentialResolver = redisCredentialResolver;
   // The embed commands read `resolved.concurrency` etc. at call time, so the SAME
   // record is updated in place — replacing it would strand the closures the
   // commands were registered with.
   const applyConfig = (patch, options = {}) => {
     const next = resolveConfig({ ...declared, ...overlayFor("vector"), ...patch });
-    const commit = () => { Object.assign(resolved, next); };
+    const commit = () => { Object.assign(resolved, next, { redisCredentialResolver }); };
     if (options.dryRun === true) return commit;
     commit();
     return undefined;
