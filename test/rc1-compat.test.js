@@ -1,31 +1,39 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 
-const toolsManifest = JSON.parse(readFileSync(new URL("../node_modules/@deepseek-ai/dsh-tools/package.json", import.meta.url), "utf8"));
-const SUPPORTED_RCS = ["0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3"];
-const isSupportedRc = SUPPORTED_RCS.includes(toolsManifest.version);
+const toolsManifestPath = new URL("../node_modules/@deepseek-ai/dsh-tools/package.json", import.meta.url);
+const toolsManifest = existsSync(toolsManifestPath) ? JSON.parse(readFileSync(toolsManifestPath, "utf8")) : null;
+const isSupportedDsh03 = toolsManifest && /^0\.3\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(toolsManifest.version);
 const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-const RC_PEERS = [
+const DSH_PEERS = [
   "@deepseek-ai/dsh-compaction",
+  "@deepseek-ai/dsh-credentials",
   "@deepseek-ai/dsh-llm",
   "@deepseek-ai/dsh-session",
   "@deepseek-ai/dsh-token-meter",
   "@deepseek-ai/dsh-tools",
   "@deepseek-ai/dsh-util-values"
 ];
-const PRE_RC_RANGE = ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0";
+const PRE_03_RANGE = ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0";
+const DSH_03_RANGE = ">=0.3.0-0 <0.4.0-0";
 
-test("each supported RC peer retains the old range and admits both verified RC targets", () => {
-  assert.ok(isSupportedRc, `unsupported DSH RC fixture: ${toolsManifest.version}`);
-  for (const peer of RC_PEERS) {
-    const installed = JSON.parse(readFileSync(new URL(`../node_modules/${peer}/package.json`, import.meta.url), "utf8"));
-    assert.equal(installed.version, toolsManifest.version, `${peer} matches the installed RC fixture`);
-    assert.equal(manifest.peerDependencies[peer], `${PRE_RC_RANGE} || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3`, `${peer} supported peer tuple`);
+test("DSH peer ranges admit the whole 0.3 line without listing RCs individually", () => {
+  for (const peer of DSH_PEERS) {
+    const expected = peer === "@deepseek-ai/dsh-credentials" ? DSH_03_RANGE : `${PRE_03_RANGE} || ${DSH_03_RANGE}`;
+    assert.equal(manifest.peerDependencies[peer], expected, `${peer} supported range`);
   }
 });
 
-test("RC1/RC2 production APIs load plugin modules and schema", { skip: !isSupportedRc }, async () => {
+test("installed DSH fixture is within the supported 0.3 line", { skip: !toolsManifest }, () => {
+  assert.ok(isSupportedDsh03, `unsupported DSH fixture: ${toolsManifest.version}`);
+  for (const peer of DSH_PEERS) {
+    const installed = JSON.parse(readFileSync(new URL(`../node_modules/${peer}/package.json`, import.meta.url), "utf8"));
+    assert.equal(installed.version, toolsManifest.version, `${peer} matches the installed DSH fixture`);
+  }
+});
+
+test("DSH 0.3 production APIs load plugin modules and schema", { skip: !isSupportedDsh03 }, async () => {
   const [{ default: Engine }, toolModule, dshTools, llm, session, toolsPipeline, compaction, tokenMeter, utilValues] = await Promise.all([
     import("../src/index.js"),
     import("../src/tool.js"),
@@ -65,7 +73,7 @@ test("RC1/RC2 production APIs load plugin modules and schema", { skip: !isSuppor
   assert.equal(officialNative, toolsPipeline.NativeToolRegistry, "official Native preset re-exports the package registry class");
 });
 
-test("RC1/RC2 compat contributions follow the host-selected Native and PTC roots", { skip: !isSupportedRc }, async () => {
+test("DSH 0.3 compat contributions follow host-selected Native and PTC roots", { skip: !isSupportedDsh03 }, async () => {
   const [{ Context }, { ToolsService }, { NativeToolRegistry }, { PtcToolRegistry }, { defineTool }, { registerToolCompat }] = await Promise.all([
     import("@deepseek-ai/cordis"),
     import("@deepseek-ai/dsh-tools"),
