@@ -122,6 +122,16 @@ test("the record shape survives repeated saves", () => {
   off();
 });
 
+test("Redis cache settings survive the live overlay whitelist", () => {
+  fs.rmSync(path.join(home, "lcm-live.json"), { force: true });
+  const tool = consumer("tool", "vector", {});
+  const off = tool.register();
+  live.applyLive({ vectorReadCache: "redis", vectorRedisCredential: "DSH_LCM_REDIS_URL" });
+  assert.deepEqual(live.overlayFor("vector"), { vectorReadCache: "redis", vectorRedisCredential: "DSH_LCM_REDIS_URL" });
+  assert.deepEqual(tool.state, { vectorReadCache: "redis", vectorRedisCredential: "DSH_LCM_REDIS_URL" });
+  off();
+});
+
 
 test("the endpoint speaks GET/POST and refuses anything else", async () => {
   const { insightRoutes } = await import("../src/insight.js");
@@ -261,7 +271,7 @@ test("every field carries a Chinese name and an explanation", async () => {
   // and a label without a sentence about what the value does leaves the reader
   // guessing at 39 compaction knobs.
   const keys = live.describeKeys();
-  assert.equal(keys.length, 65, "the whole surface is exposed");
+  assert.equal(keys.length, 67, "the whole surface is exposed");
   for (const entry of keys) {
     assert.equal(typeof entry.label, "string", entry.key + " has a label");
     assert.notEqual(entry.label, entry.key, entry.key + " must have a human name, not the raw key");

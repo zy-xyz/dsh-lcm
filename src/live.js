@@ -569,6 +569,20 @@ export const HOT_KEYS = Object.freeze([
     label: "密钥环境变量名",
     desc: "填的是环境变量名，不是密钥本身。默认空，表示不发 Authorization 头（无鉴权端点）。",
     risk: "填了一个进程里没有导出的变量名，请求就不带鉴权头，端点会直接拒绝。"
+  },
+  {
+    key: "vectorReadCache",
+    surface: "vector",
+    type: "string",
+    label: "向量 Redis 读缓存",
+    desc: "off 关闭；redis 在 SQLite 向量主存储外启用 Redis 读缓存。"
+  },
+  {
+    key: "vectorRedisCredential",
+    surface: "vector",
+    type: "string",
+    label: "Redis 凭据引用",
+    desc: "DSH credentials store 中 Redis URL 的引用名，不是 URL 或密码本身。"
   }
 ]);
 
@@ -594,7 +608,9 @@ const RESOLVED_NAMES = Object.freeze({
   vectorTimeoutMs: "timeoutMs",
   vectorConcurrency: "concurrency",
   vectorCacheDir: "cacheDir",
-  vectorApiKeyEnv: "apiKeyEnv"
+  vectorApiKeyEnv: "apiKeyEnv",
+  vectorReadCache: "readCache",
+  vectorRedisCredential: "redisCredential"
 });
 
 /**
