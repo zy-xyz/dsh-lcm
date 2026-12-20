@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.43.13 — 2026-12-20 — fold surfaces leniently for coverage
+
+- When the strict harness surface fold refuses a log (a projection plugin is not loaded, or a legacy `dsh-rewind` event carries malformed `sourceEventSeqs`), coverage now replays the same append/replace node operations instead of treating every visible message as a pending embedding candidate.
+
 ## 0.43.12 — 2026-12-20 — keep lexical commands booting with vector rank overlay
 
 - Strip the tool-only `rank` key from the shared live `vector` overlay before resolving a command row, so a persisted `rank: rerank` no longer fails `command-lcm-search` / `command-lcm-embed` activation on boot.

@@ -133,3 +133,23 @@ test("the panel counts only off-surface candidates, the same corpus embedding wr
   assert.equal(host.length, 2, "the two shadowed messages are the embedding corpus");
   assert.deepEqual(panel, hostDigests, "the panel counts exactly the off-surface corpus");
 });
+
+test("coverage still hides visible messages when the strict surface fold refuses a log", async () => {
+  const { coverageCandidates } = await import("../src/insight.js");
+  const { createHash } = await import("node:crypto");
+  const { foldSurface } = await import("@deepseek-ai/dsh-session-store");
+  const msg = (role, text) => ({ role, content: [{ type: "text", text }] });
+  const events = [
+    { type: "user/message", seq: 0, time: T0, surfaceOp: "append", data: { ...msg("user", "alpha note"), id: "u0", source: { kind: "user" } } },
+    { type: "assistant/message", seq: 1, time: T0, surfaceOp: "append", data: { message: { ...msg("assistant", "beta note"), id: "a1", source: { kind: "model", provider: "p", model: "m" } }, turn: 1, step: 1, stream: [] } },
+    { type: "user/message", seq: 2, time: T0, surfaceOp: { op: "replace", startSeq: 0, endSeq: 1 }, sourceEventSeqs: [[0, 1]], data: { ...msg("user", "condensed"), id: "u2", source: { kind: "user" } } }
+  ];
+  assert.throws(() => foldSurface(events), /sourceEventSeqs/);
+  const panel = coverageCandidates(events, {});
+  const expected = [
+    createHash("sha256").update("alpha note", "utf8").digest("hex"),
+    createHash("sha256").update("beta note", "utf8").digest("hex")
+  ];
+  assert.deepEqual(panel.sort(), expected.sort(), "the two shadowed messages are counted, the visible replacement is not");
+});
+

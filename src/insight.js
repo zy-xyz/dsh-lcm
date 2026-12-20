@@ -757,18 +757,38 @@ let idCache = { key: null, version: -1, ids: new Set() };
  *   text-only now).
  * @returns an array of embedded_id digests, or null when the fold refuses.
  */
+/**
+ * Visible seqs for a bare log: the harness replay first. A log carrying a
+ * projection whose plugin is not loaded here, or a legacy event the strict
+ * validator refuses, still has the same append/replace surface ops; replaying
+ * those nodes keeps the candidate set honest instead of treating every visible
+ * message as pending. The node ops match foldSurface on logs that fold cleanly.
+ */
+function foldVisibleSurface(events) {
+  try {
+    return foldSurface(events);
+  } catch {
+    const nodes = [];
+    for (const event of events) {
+      const op = event?.surfaceOp;
+      if (op === "append") nodes.push(event.seq);
+      else if (op !== null && typeof op === "object" && op.op === "replace") {
+        const start = nodes.indexOf(op.startSeq);
+        const end = nodes.indexOf(op.endSeq);
+        if (start >= 0 && end >= start) nodes.splice(start, end - start + 1, event.seq);
+        else nodes.push(event.seq);
+      }
+    }
+    return { nodes };
+  }
+}
+
 export function coverageCandidates(events, vector) {
   // The collector skips events still on the surface: the model already sees them,
   // so ranking them buys nothing and embedding them would be waste. A real Session
   // carries that surface; a bare event array does not, so fold it with the
-  // harness's own replay. A log the fold refuses keeps the surface unknown, which
-  // widens the candidate set instead of silently dropping coverage.
-  let surface = null;
-  try {
-    surface = foldSurface(events);
-  } catch {
-    surface = null;
-  }
+  // harness's own replay.
+  const surface = foldVisibleSurface(events);
   const session = {
     id: "coverage",
     snapshotEvents: () => events,
