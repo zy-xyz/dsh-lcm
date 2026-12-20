@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.43.11 — 2026-12-20 — fix phantom pending coverage and SQLITE_BUSY
+
+- Fix `lcm-insight` coverage candidates to fold the session surface like search and backfill, so visible messages are no longer reported as pending embeddings; version the persisted coverage cache so older phantom digests are discarded.
+- Set a SQLite busy timeout when opening the vector store so concurrent backfill and host writes wait for the lock instead of failing with `SQLITE_BUSY`.
+
 ## 0.43.10 — 2026-12-20 — add optional rerank search
 
 - Add `rank: rerank` to `lcm_search`: lexical and vector candidates are reranked through the existing shim; unavailable reranking falls back to RRF. The default remains unchanged.

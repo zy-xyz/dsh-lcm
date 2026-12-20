@@ -22,6 +22,7 @@ import zlib from "node:zlib";
 import { embeddedIdOf } from "./vector-store.js";
 import { VECTOR_TEXT_LIMIT, resolveVectorConfig, vectorCache, vectorCacheStats } from "./vectors.js";
 import { collectVectorItems } from "./search.js";
+import { foldSurface } from "@deepseek-ai/dsh-session-store";
 import { deriveEventMessage } from "./events.js";
 import { applyLive, describeKeys, describeLive } from "./live.js";
 import { appendLog, readLogs } from "./log-store.js";
@@ -757,11 +758,23 @@ let idCache = { key: null, version: -1, ids: new Set() };
  * @returns an array of embedded_id digests, or null when the fold refuses.
  */
 export function coverageCandidates(events, vector) {
+  // The collector skips events still on the surface: the model already sees them,
+  // so ranking them buys nothing and embedding them would be waste. A real Session
+  // carries that surface; a bare event array does not, so fold it with the
+  // harness's own replay. A log the fold refuses keeps the surface unknown, which
+  // widens the candidate set instead of silently dropping coverage.
+  let surface = null;
+  try {
+    surface = foldSurface(events);
+  } catch {
+    surface = null;
+  }
   const session = {
     id: "coverage",
     snapshotEvents: () => events,
     get seq() { return events.length; },
     eventAt: () => undefined,
+    surface,
     // The harness's rules, not an approximation. `(event) => event?.data?.message ??
     // null` is null for every `user/message`, so `renderEventBody` fell back to a JSON
     // dump and those candidates hashed to text no embedding ever writes: measured,
@@ -974,6 +987,13 @@ const SESSION_SNAPSHOT_MAX = 8;
 /** Bumped when the persisted report shape changes; a mismatch is a cold start. */
 const REPORT_CACHE_VERSION = 1;
 
+/**
+ * Bumped when a cached coverage digest list stops meaning the same candidates.
+ * Version 2 folds the session surface, so visible messages are no longer counted
+ * as pending; old entries carry the phantom pending counts and must be dropped.
+ */
+const COVERAGE_CACHE_VERSION = 2;
+
 /** Whether the on-disk report cache has been consulted in this process. */
 let reportCacheLoaded = false;
 
@@ -1020,7 +1040,9 @@ function loadReportCache() {
   // The digest lists ride along. They depend only on the log, so an entry whose
   // mtime still matches is still valid — and it saves the inflate that made a cold
   // open slow.
-  const coverage = parsed.coverage;
+  // Coverage entries from an older candidate rule are stale even when the log
+  // mtime still matches: recompute them instead of trusting the old digests.
+  const coverage = parsed.coverageVersion === COVERAGE_CACHE_VERSION ? parsed.coverage : null;
   if (coverage !== null && typeof coverage === "object") {
     for (const [file, entry] of Object.entries(coverage)) {
       if (entry === null || typeof entry !== "object") continue;
@@ -1060,7 +1082,7 @@ function saveReportCache() {
   const target = reportCacheFile();
   const tmp = target + ".tmp";
   try {
-    fs.writeFileSync(tmp, JSON.stringify({ version: REPORT_CACHE_VERSION, entries, coverage }));
+    fs.writeFileSync(tmp, JSON.stringify({ version: REPORT_CACHE_VERSION, coverageVersion: COVERAGE_CACHE_VERSION, entries, coverage }));
     fs.renameSync(tmp, target);
   } catch {
     // The cache is an optimisation; failing to persist it must not fail the panel.

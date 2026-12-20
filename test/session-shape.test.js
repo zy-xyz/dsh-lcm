@@ -110,3 +110,26 @@ test("the panel counts the same corpus embedding writes, user messages included"
     assert.ok(panelSet.has(digest), "every text embedding writes is counted by the panel");
   }
 });
+
+test("the panel counts only off-surface candidates, the same corpus embedding writes", async () => {
+  // A real log marks every surface event with `surfaceOp`. The panel built its
+  // session without the folded surface, so `visibleSeqs` treated every visible
+  // message as unread: 59k phantom "pending" rows on the last 30 days.
+  const { coverageCandidates } = await import("../src/insight.js");
+  const { createHash } = await import("node:crypto");
+  const { foldSurface } = await import("@deepseek-ai/dsh-session-store");
+  const msg = (role, text) => ({ role, content: [{ type: "text", text }] });
+  const events = [
+    { type: "user/message", seq: 0, time: T0, surfaceOp: "append", data: { ...msg("user", "alpha note"), id: "u0", source: { kind: "user" } } },
+    { type: "assistant/message", seq: 1, time: T0, surfaceOp: "append", data: { message: { ...msg("assistant", "beta note"), id: "a1", source: { kind: "model", provider: "p", model: "m" } }, turn: 1, step: 1, stream: [] } },
+    { type: "user/message", seq: 2, time: T0, surfaceOp: { op: "replace", startSeq: 0, endSeq: 1 }, sourceEventSeqs: [0, 1], data: { ...msg("user", "condensed"), id: "u2", source: { kind: "user" } } }
+  ];
+  const surface = foldSurface(events);
+  const session = { ...snapshotSession(events), surface };
+  const host = collectVectorItems(session, { events: Number.MAX_SAFE_INTEGER, tokens: Number.MAX_SAFE_INTEGER }).items;
+  const hostDigests = host.map((item) => createHash("sha256").update(String(item.text).slice(0, 4000), "utf8").digest("hex"));
+  const panel = coverageCandidates(events, {});
+
+  assert.equal(host.length, 2, "the two shadowed messages are the embedding corpus");
+  assert.deepEqual(panel, hostDigests, "the panel counts exactly the off-surface corpus");
+});

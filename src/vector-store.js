@@ -130,6 +130,10 @@ export function openVectorStore(cfg) {
   const file = path.join(cfg.cacheDir, `vectors-${cfg.dim}.sqlite`);
   fs.mkdirSync(cfg.cacheDir, { recursive: true });
   const db = new DatabaseSync(file);
+  // A backfill and the running host both open this file. Without a busy timeout
+  // SQLite fails immediately with SQLITE_BUSY when the other side holds the
+  // write lock (observed during the 768 backfill at file 380/734).
+  db.exec("PRAGMA busy_timeout = 5000");
   // WAL so a reader (a search) never blocks the writer (a backfill), which is the
   // exact pairing this store exists for.
   db.exec("PRAGMA journal_mode = WAL");
