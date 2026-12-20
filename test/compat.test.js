@@ -65,6 +65,20 @@ test("legacyNames: false drops the original command name", () => {
   assert.deepEqual(commands.sort(), ["compact", "lcm-search", "lcm-status"]);
 });
 
+test("a saved tool rank in the vector overlay does not break the lexical command row", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const overlay = path.join(process.env.DSH_HOME, "lcm-live.json");
+  fs.writeFileSync(overlay, JSON.stringify({ vector: { rank: "rerank", vectorEnabled: true } }));
+  try {
+    const { ctx, commands } = recorder();
+    command.apply(ctx, {});
+    assert.deepEqual(commands.sort(), ["compact", "lcm-search", "lcm-status", "recall"]);
+  } finally {
+    fs.rmSync(overlay, { force: true });
+  }
+});
+
 test("/lcm-search stays lexical and refuses a vector rank instead of ignoring it", () => {
   // The operator's grep: answered inline at a prompt, so it does not pay the
   // semantic arm's cost (~90 ms per candidate text, src/vectors.js). A vector

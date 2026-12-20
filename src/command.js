@@ -292,19 +292,33 @@ function defineCompactCommand() {
   };
 }
 
+/**
+ * The live vector overlay for this row, without the tool-only `rank` key.
+ *
+ * The overlay is one shared vector surface, so `rank: rerank` saved for the
+ * lcm_search tool row is also in it. Spreading it into this lexical command
+ * row made a fresh boot fail activation with CommandRecallConfig: rank must be
+ * one of seq, score, density.
+ */
+function commandOverlay() {
+  const overlay = { ...overlayFor("vector") };
+  delete overlay.rank;
+  return overlay;
+}
+
 /** Register the command family selected for this Loader row. */
 function apply(ctx, config) {
   // Same overlay-before-resolve rule as the tool row: a panel edit is also the
   // value a restart starts with.
   const declared = config;
-  const resolved = resolveConfig({ ...config, ...overlayFor("vector") });
+  const resolved = resolveConfig({ ...config, ...commandOverlay() });
   const redisCredentialResolver = async () => (await resolveCredentialRef(ctx, credentialRef(resolved.vectorRedisCredential)))?.value;
   resolved.redisCredentialResolver = redisCredentialResolver;
   // The embed commands read `resolved.concurrency` etc. at call time, so the SAME
   // record is updated in place — replacing it would strand the closures the
   // commands were registered with.
   const applyConfig = (patch, options = {}) => {
-    const next = resolveConfig({ ...declared, ...overlayFor("vector"), ...patch });
+    const next = resolveConfig({ ...declared, ...commandOverlay(), ...patch });
     const commit = () => { Object.assign(resolved, next, { redisCredentialResolver }); };
     if (options.dryRun === true) return commit;
     commit();

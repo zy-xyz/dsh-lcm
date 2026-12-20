@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.43.12 — 2026-12-20 — keep lexical commands booting with vector rank overlay
+
+- Strip the tool-only `rank` key from the shared live `vector` overlay before resolving a command row, so a persisted `rank: rerank` no longer fails `command-lcm-search` / `command-lcm-embed` activation on boot.
+
 ## 0.43.11 — 2026-12-20 — fix phantom pending coverage and SQLITE_BUSY
 
 - Fix `lcm-insight` coverage candidates to fold the session surface like search and backfill, so visible messages are no longer reported as pending embeddings; version the persisted coverage cache so older phantom digests are discarded.
