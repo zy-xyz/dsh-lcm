@@ -146,6 +146,8 @@ const Config = z.object({
   vectorRedisTimeoutMs: z.number().step(1).min(1),
 
   vectorBaseUrl: z.string().min(1),
+  vectorRerankBaseUrl: z.string().min(1),
+  vectorRerankTimeoutMs: z.number().step(1).min(1),
   vectorModel: z.string().min(1),
   vectorDim: z.number().step(1).min(1),
   vectorTopK: z.number().step(1).min(1),

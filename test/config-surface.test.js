@@ -322,6 +322,8 @@ const KEY_SAMPLES = {
   vectorRedisTtlMs: { config: { vectorRedisTtlMs: 30000 }, bad: { vectorRedisTtlMs: 0 } },
   vectorRedisTimeoutMs: { config: { vectorRedisTimeoutMs: 20 }, bad: { vectorRedisTimeoutMs: 0 } },
   vectorBaseUrl: { config: { vectorBaseUrl: "http://127.0.0.1:1234/v1" }, bad: { vectorBaseUrl: 12 } },
+  vectorRerankBaseUrl: { config: { vectorRerankBaseUrl: "http://127.0.0.1:18099" }, bad: { vectorRerankBaseUrl: 12 } },
+  vectorRerankTimeoutMs: { config: { vectorRerankTimeoutMs: 5000 }, bad: { vectorRerankTimeoutMs: 0 } },
   vectorModel: { config: { vectorModel: "embed-model" }, bad: { vectorModel: 12 } },
   vectorDim: { config: { vectorDim: 1024 }, bad: { vectorDim: 0 } },
   vectorTopK: { config: { vectorTopK: 4 }, bad: { vectorTopK: 0 } },

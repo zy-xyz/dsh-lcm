@@ -49,7 +49,7 @@ export const RANK_MODES = Object.freeze(["seq", "score", "density"]);
  * rank into that contract would make every caller pay for a feature it never
  * asked for.
  */
-export const HYBRID_RANK_MODES = Object.freeze(["vector", "hybrid"]);
+export const HYBRID_RANK_MODES = Object.freeze(["vector", "hybrid", "rerank"]);
 
 /** The lexical ordering the hybrid routes start from (the measured default). */
 const LEXICAL_BASE_RANK = "density";
@@ -335,9 +335,48 @@ export async function searchSessionHybrid(session, patternSource, config, signal
   }
   const scores = new Map(ranked.map((entry) => [entry.seq, entry.score]));
   const lexicalBySeq = new Map(lexical.collected.map((candidate) => [candidate.seq, candidate]));
-  const order = rankMode === "vector"
+  let order = rankMode === "vector"
     ? ranked.map((entry) => entry.seq)
     : hybridRank(vectorConfig, lexical.collected, ranked, RRF_K).map((entry) => entry.seq);
+  let rerankNotice = "";
+  if (rankMode === "rerank") {
+    const bySeq = new Map();
+    const lexicalRerankCandidates = collectHits(session, pattern, "density").collected.slice(0, config.maxSearchHits);
+    for (const candidate of lexicalRerankCandidates) {
+      bySeq.set(candidate.seq, { candidate, text: candidate.matched.map((line) => line.text).join("\n") });
+    }
+    for (const entry of ranked) {
+      if (!bySeq.has(entry.seq)) {
+        const candidate = bodyHeadCandidate(session, entry.seq);
+        if (candidate !== null) bySeq.set(entry.seq, { candidate, text: candidate.text });
+      }
+    }
+    const union = [...bySeq.entries()];
+    try {
+      const response = await fetch(vectorConfig.rerankBaseUrl + "/", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({ query: pattern.source, documents: union.map(([, value]) => value.text) }),
+        signal: AbortSignal.timeout(vectorConfig.rerankTimeoutMs)
+      });
+      if (!response.ok) throw new Error("HTTP " + response.status + " " + (await response.text()).slice(0, 200));
+      const result = await response.json();
+      if (!Array.isArray(result.results)) throw new Error("response.results must be an array");
+      const seen = new Set();
+      const reranked = [];
+      for (const item of result.results) {
+        if (!Number.isInteger(item.index) || item.index < 0 || item.index >= union.length || seen.has(item.index)) {
+          throw new Error("response contains an invalid or duplicate result index");
+        }
+        seen.add(item.index);
+        reranked.push(union[item.index][0]);
+      }
+      for (let i = 0; i < union.length; i += 1) if (!seen.has(i)) reranked.push(union[i][0]);
+      order = reranked;
+    } catch (error) {
+      rerankNotice = "reranker unavailable; using RRF order (" + String(error?.message ?? error).slice(0, 200) + ")";
+    }
+  }
   const candidates = [];
   for (const seq of order) {
     const suffix = scores.has(seq) ? " (cosine " + scores.get(seq).toFixed(3) + ")" : "";
@@ -392,7 +431,8 @@ export async function searchSessionHybrid(session, patternSource, config, signal
   const shownLexical = hits.filter((hit) => lexicalBySeq.has(hit.seq)).length;
   const omitted = Math.max(0, lexical.totalMatches - shownLexical);
   const lines = [
-    '[hybrid "' + pattern.source + '": ' + lexical.totalMatches + " lexical match(es) + " + ranked.length + " vector candidate(s) from the " + scope + " (" + candidateTokens + " tokens, seq >= " + (items[0]?.seq ?? "-") + "), RRF k=" + RRF_K + "]",
+    '[' + (rankMode === "rerank" ? "rerank" : "hybrid") + ' "' + pattern.source + '": ' + lexical.totalMatches + " lexical match(es) + " + ranked.length + " vector candidate(s) from the " + scope + " (" + candidateTokens + " tokens, seq >= " + (items[0]?.seq ?? "-") + "), " + (rankMode === "rerank" ? "rerank" : "RRF k=" + RRF_K) + "]",
+    ...(rerankNotice ? ["[" + rerankNotice + "]"] : []),
     ...hits.map((hit) => hit.text),
     ...(omitted > 0 ? ["[" + omitted + " more matching event(s) omitted — narrow the pattern or use recall]"] : []),
     ...(truncated ? ["[search budget exhausted; some hits were cut]"] : [])
@@ -409,7 +449,7 @@ export async function searchSessionHybrid(session, patternSource, config, signal
     rank: rankMode,
     tokens,
     text: lines.join("\n\n"),
-    mode: "hybrid"
+    mode: rankMode === "rerank" ? (rerankNotice ? "hybrid" : "rerank") : "hybrid"
   };
 }
 

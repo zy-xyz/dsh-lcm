@@ -46,6 +46,8 @@ export const DEFAULT_VECTOR_ENABLED = false;
  * does not. The layer stays off unless asked, so this changes no existing setup.
  */
 export const DEFAULT_VECTOR_BASE_URL = "http://10.126.126.4:20128/v1";
+export const DEFAULT_RERANK_BASE_URL = "http://172.17.0.1:18099";
+export const DEFAULT_RERANK_TIMEOUT_MS = 10000;
 /** Measured live 2026-11-09: 1536 dimensions, unit-norm output. */
 export const DEFAULT_VECTOR_MODEL = "mistral-proxy/codestral-embed";
 /** Width of one embedding; a mismatch means the model changed, not that we guess. */
@@ -357,6 +359,10 @@ export function resolveVectorConfig(config = {}) {
   if (typeof enabled !== "boolean") throw new Error("LcmVectorConfig: vectorEnabled must be a boolean");
   const baseUrl = config.vectorBaseUrl ?? DEFAULT_VECTOR_BASE_URL;
   assertNonEmptyString("LcmVectorConfig.vectorBaseUrl", baseUrl);
+  const rerankBaseUrl = config.vectorRerankBaseUrl ?? DEFAULT_RERANK_BASE_URL;
+  assertNonEmptyString("LcmVectorConfig.vectorRerankBaseUrl", rerankBaseUrl);
+  const rerankTimeoutMs = config.vectorRerankTimeoutMs ?? DEFAULT_RERANK_TIMEOUT_MS;
+  assertPositiveInteger("LcmVectorConfig.vectorRerankTimeoutMs", rerankTimeoutMs);
   const model = config.vectorModel ?? DEFAULT_VECTOR_MODEL;
   assertNonEmptyString("LcmVectorConfig.vectorModel", model);
   const dim = config.vectorDim ?? DEFAULT_VECTOR_DIM;
@@ -401,6 +407,8 @@ export function resolveVectorConfig(config = {}) {
     storeBackend,
     readCache,
     baseUrl: baseUrl.replace(/\/+$/, ""),
+    rerankBaseUrl: rerankBaseUrl.replace(/\/+$/, ""),
+    rerankTimeoutMs,
     model,
     dim,
     topK,
@@ -1560,6 +1568,8 @@ function isResolvedVectorConfig(value) {
     (value.storeBackend === "sqlite" || value.storeBackend === "redis") &&
     (value.readCache === "off" || value.readCache === "redis") &&
     typeof value.baseUrl === "string" &&
+    typeof value.rerankBaseUrl === "string" &&
+    Number.isInteger(value.rerankTimeoutMs) &&
     typeof value.model === "string" &&
     Number.isInteger(value.dim) &&
     Number.isInteger(value.topK) &&

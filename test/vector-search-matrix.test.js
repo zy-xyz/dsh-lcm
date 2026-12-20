@@ -95,6 +95,19 @@ function cfgOf(server, root, overrides = {}) {
   };
 }
 
+async function rerankServer(status = 200) {
+  const state = { body: null };
+  const server = createServer(async (request, response) => {
+    state.body = await readJson(request);
+    response.writeHead(status, { "content-type": "application/json" });
+    response.end(status === 200
+      ? JSON.stringify({ results: state.body.documents.map((_, index) => ({ index: state.body.documents.length - index - 1, relevance_score: 1 - index / 100 })) })
+      : JSON.stringify({ error: "unavailable" }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { state, baseUrl: "http://127.0.0.1:" + server.address().port, close: () => new Promise((resolve) => server.close(resolve)) };
+}
+
 /** A fresh temp root. */
 function scratch() {
   return mkdtemp(join(tmpdir(), "lcm-vec-route-"));
@@ -161,6 +174,31 @@ test("[route] vector, hybrid and lexical produce three different orders", async 
     assert.ok(hybrid.hits.some((hit) => !vector.hits.some((other) => other.seq === hit.seq)), "and keeps a lexical-only hit the vector top-K dropped");
   } finally {
     await server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("[route] rerank sorts the lexical/vector union; failed requests fall back to RRF", async () => {
+  const root = await scratch();
+  const embeddings = await tableServer(RANK_TABLE);
+  const reranker = await rerankServer();
+  const failingReranker = await rerankServer(503);
+  try {
+    const base = cfgOf(embeddings, root, { vectorTopK: 2, vectorRerankBaseUrl: reranker.baseUrl });
+    const reranked = await searchSessionHybrid(rankSession(), "deploy", { ...base, rank: "rerank" });
+    assert.deepEqual(reranked.hits.map((hit) => hit.seq), [2, 0, 1, 3], "shim ranking applies to the candidate union");
+    assert.equal(reranked.mode, "rerank");
+    assert.equal(reranker.state.body.query, "deploy");
+    assert.equal(reranker.state.body.documents.length, 4, "lexical and vector-only candidates are both included");
+
+    const fallback = await searchSessionHybrid(rankSession(), "deploy", { ...base, vectorRerankBaseUrl: failingReranker.baseUrl, rank: "rerank" });
+    assert.deepEqual(fallback.hits.map((hit) => hit.seq), [0, 3, 2, 1], "shim failure preserves the existing RRF order");
+    assert.equal(fallback.mode, "hybrid");
+    assert.match(fallback.text, /reranker unavailable; using RRF order/u);
+  } finally {
+    await embeddings.close();
+    await reranker.close();
+    await failingReranker.close();
     await rm(root, { recursive: true, force: true });
   }
 });

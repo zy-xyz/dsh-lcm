@@ -737,6 +737,8 @@ export class LcmCompactionEngine extends CompactionEngine {
     vectorRedisTtlMs: maxTokensSchema,
     vectorRedisTimeoutMs: maxTokensSchema,
     vectorBaseUrl: z.string(),
+    vectorRerankBaseUrl: z.string(),
+    vectorRerankTimeoutMs: maxTokensSchema,
     vectorModel: z.string(),
     vectorDim: maxTokensSchema,
     vectorTopK: maxTokensSchema,

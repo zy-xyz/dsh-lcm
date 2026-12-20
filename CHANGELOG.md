@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.43.10 — 2026-12-20 — add optional rerank search
+
+- Add `rank: rerank` to `lcm_search`: lexical and vector candidates are reranked through the existing shim; unavailable reranking falls back to RRF. The default remains unchanged.
+- Add live endpoint and timeout settings for the reranker.
+
 ## 0.43.9 — 2026-12-18 — admit the full DSH 0.3 line
 
 - Widen DSH peer dependency ranges to admit all prereleases and stable releases in the 0.3 line, including future RC updates, while retaining prior 0.2 compatibility where supported.

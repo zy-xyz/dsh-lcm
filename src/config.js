@@ -31,6 +31,8 @@ import { deepFreeze } from "@deepseek-ai/dsh-util-values";
 import { assertRedisNamespace, REDIS_VECTOR_NAMESPACE } from "./redis-vector-store.js";
 import {
   DEFAULT_VECTOR_BASE_URL,
+  DEFAULT_RERANK_BASE_URL,
+  DEFAULT_RERANK_TIMEOUT_MS,
   resolveVectorCacheDir,
   DEFAULT_VECTOR_DIM,
   DEFAULT_VECTOR_ENABLED,
@@ -472,6 +474,8 @@ const LCM_KEYS = [
   "vectorReadCache",
   "vectorRedisNamespace",
   "vectorBaseUrl",
+  "vectorRerankBaseUrl",
+  "vectorRerankTimeoutMs",
   "vectorModel",
   "vectorDim",
   "vectorTopK",
@@ -620,6 +624,8 @@ export function resolveConfig(config = {}) {
     vectorStoreBackend: config.vectorStoreBackend ?? "sqlite",
     vectorReadCache: config.vectorReadCache ?? "off",
     vectorBaseUrl: config.vectorBaseUrl ?? DEFAULT_VECTOR_BASE_URL,
+    vectorRerankBaseUrl: config.vectorRerankBaseUrl ?? DEFAULT_RERANK_BASE_URL,
+    vectorRerankTimeoutMs: config.vectorRerankTimeoutMs ?? DEFAULT_RERANK_TIMEOUT_MS,
     vectorModel: config.vectorModel ?? DEFAULT_VECTOR_MODEL,
     vectorDim: config.vectorDim ?? DEFAULT_VECTOR_DIM,
     vectorTopK: config.vectorTopK ?? DEFAULT_VECTOR_TOPK,
@@ -885,6 +891,8 @@ function validatePolicy(config, name) {
   if (config.vectorRedisTimeoutMs !== undefined) assertPositiveInteger(name + ".vectorRedisTimeoutMs", config.vectorRedisTimeoutMs);
   if ((config.vectorStoreBackend ?? "sqlite") === "redis" && (config.vectorReadCache ?? "off") !== "off") throw new Error(name + ".vectorReadCache must be off for Redis backend");
   if (config.vectorBaseUrl !== undefined) assertNonEmptyString(`${name}.vectorBaseUrl`, config.vectorBaseUrl);
+  if (config.vectorRerankBaseUrl !== undefined) assertNonEmptyString(`${name}.vectorRerankBaseUrl`, config.vectorRerankBaseUrl);
+  if (config.vectorRerankTimeoutMs !== undefined) assertPositiveInteger(`${name}.vectorRerankTimeoutMs`, config.vectorRerankTimeoutMs);
   if (config.vectorModel !== undefined) assertNonEmptyString(`${name}.vectorModel`, config.vectorModel);
   if (config.vectorDim !== undefined) assertPositiveInteger(`${name}.vectorDim`, config.vectorDim);
   if (config.vectorTopK !== undefined) assertPositiveInteger(`${name}.vectorTopK`, config.vectorTopK);

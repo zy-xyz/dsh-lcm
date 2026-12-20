@@ -107,7 +107,7 @@ const LEXICAL_KEYS = ["allowLanAccess", "embedBootQuietSeconds", "embedMaintenan
  * a new vector key fails this suite until the schema learns it, which is the
  * point of the derivation.
  */
-const VECTOR_KEYS = Object.keys(resolveVectorConfig({})).filter((key) => key !== "redisCacheEnabled").map((key) => "vector" + key[0].toUpperCase() + key.slice(1));
+const VECTOR_KEYS = Object.keys(resolveVectorConfig({})).filter((key) => key !== "redisCacheEnabled" && key !== "redisCredentialResolver").map((key) => "vector" + key[0].toUpperCase() + key.slice(1));
 
 /**
  * Values the schema's own rules must reject, derived from the node itself:

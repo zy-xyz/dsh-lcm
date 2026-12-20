@@ -494,8 +494,8 @@ export const HOT_KEYS = Object.freeze([
     surface: "vector",
     type: "string",
     label: "排序方式",
-    desc: "每次空闲维护最多补多少条嵌入。默认 64，大约一到两个批次，不是把整个语料一次灌完——这样空闲时不会把网关占满，回填仍然交给 /lcm-embed backfill。",
-    risk: "只影响 lcm_search 这个工具。斜杠命令 /lcm-search 刻意保持纯词法，不接受向量排序——它是人的 grep，要求即时回答。"
+    desc: "支持 density（默认）、vector、hybrid（RRF）和 rerank（候选精排）。rerank 只影响 lcm_search，失败自动回退 RRF。",
+    risk: "rerank 会把候选文本经 shim 发送给 Cloudflare；默认不启用。只影响 lcm_search，斜杠命令 /lcm-search 保持纯词法。"
   },
   {
     key: "maxRecallTokens",
@@ -537,6 +537,8 @@ export const HOT_KEYS = Object.freeze([
     desc: "任意 OpenAI 兼容的 /v1 地址。默认指向本机网关。",
     risk: "换端点后，已缓存的向量是旧端点产的、按模型名分目录存的；模型名相同而端点不同会把两个向量空间混在一起。"
   },
+  { key: "vectorRerankBaseUrl", surface: "vector", type: "string", label: "Rerank 端点", desc: "rank=rerank 使用的 Cloudflare rerank shim 地址。" },
+  { key: "vectorRerankTimeoutMs", surface: "vector", type: "integer", min: 1, label: "Rerank 超时（毫秒）", desc: "超时则回退到 RRF 排序。" },
   {
     key: "vectorModel",
     surface: "vector",
@@ -624,6 +626,8 @@ const BY_KEY = new Map(HOT_KEYS.map((entry) => [entry.key, entry]));
 const RESOLVED_NAMES = Object.freeze({
   vectorEnabled: "enabled",
   vectorBaseUrl: "baseUrl",
+  vectorRerankBaseUrl: "rerankBaseUrl",
+  vectorRerankTimeoutMs: "rerankTimeoutMs",
   vectorModel: "model",
   vectorDim: "dim",
   vectorTopK: "topK",
