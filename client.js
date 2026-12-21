@@ -52,6 +52,8 @@ window.__ModuleLoader__.load({
         tokShort: 'tok',
         rawLeaf: 'raw leaf',
         rollupNode: 'rollup',
+        handoff: 'stage handoff',
+        windowBoundary: 'window boundary',
         absorbedRaw: 'raw messages absorbed',
         sourceSpan: 'source',
         keptEst: 'kept (est.)',
@@ -235,6 +237,8 @@ window.__ModuleLoader__.load({
         tokShort: 'tok',
         rawLeaf: '原始叶',
         rollupNode: '凝聚',
+        handoff: '阶段硬切',
+        windowBoundary: '窗口边界',
         absorbedRaw: '直接吸收原始消息',
         sourceSpan: '源',
         keptEst: '保留（估算）',
@@ -694,6 +698,7 @@ window.__ModuleLoader__.load({
       .lcmi-gnode.is-absorbed .lcmi-gnode-box { opacity: .45; }
       .lcmi-gnode.is-absorbed .lcmi-gnode-seq,
       .lcmi-gnode.is-absorbed .lcmi-gnode-meta { opacity: .55; }
+      .lcmi-gnode.is-handoff .lcmi-gnode-box { stroke: var(--dsw-alias-brand-primary); stroke-width: 2; stroke-dasharray: 4 2; }
       .lcmi-gnode.is-absorbed .lcmi-gnode-track,
       .lcmi-gnode.is-absorbed .lcmi-gnode-fill { opacity: .3; }
       /* ── a DAG with nothing to link: cards, not a one-column drawing ───── */
@@ -921,6 +926,7 @@ window.__ModuleLoader__.load({
         background: var(--dsw-alias-bg-layer-1); overflow: hidden;
       }
       .lcmi-gcard[data-selected='true'] { border-color: var(--dsw-alias-brand-primary); }
+      .lcmi-gcard.is-handoff, .lcmi-gflat-card.is-handoff { border-color: var(--dsw-alias-brand-primary); box-shadow: inset 3px 0 0 var(--dsw-alias-brand-primary); }
       .lcmi-gcard-head {
         appearance: none; width: 100%; font: inherit; cursor: pointer; text-align: left;
         display: flex; align-items: center; gap: 8px; padding: 6px 9px; min-height: 34px;
@@ -1741,6 +1747,10 @@ window.__ModuleLoader__.load({
       return (node.children?.length ?? 0) === 0 ? 'rawLeaf' : 'rollupNode';
     }
 
+    function isHandoffNode(node) {
+      return node?.handoff === true || node?.form === 'handoff';
+    }
+
     /**
      * The engine's compression level, spelled out.
      * @param node - a laid-out node.
@@ -1769,7 +1779,7 @@ window.__ModuleLoader__.load({
     function nodeFacts(node, t) {
       // The KIND is not in this list: every caller already renders it as a tag beside
       // the seq, and printing it twice in one card reads as two different facts.
-      return [
+      const facts = [
         { key: 'layer', text: layerText(node, t) },
         { key: 'raw', text: t('absorbedRaw') + ' ' + (node.rawMessages ?? 0) },
         // Both figures are TOKENS and the second is an ESTIMATE: printing "48k → 1.2k"
@@ -1778,11 +1788,20 @@ window.__ModuleLoader__.load({
         // than following it — "保留 2.3k 保留（估算）" said kept twice.
         {
           key: 'size',
-          text: t('sourceSpan') + ' ' + tok(node.span) + ' ' + t('colTokens')
-            + ' → ' + t('keptEst') + ' ' + tok(node.kept) + ' ' + t('colTokens')
+          text: t('sourceSpan') + ' ' + tok(node.handoffMeta?.sourceTokens ?? node.span) + ' ' + t('colTokens')
+            + ' → ' + t('keptEst') + ' ' + tok(node.handoffMeta?.summaryTokens ?? node.kept) + ' ' + t('colTokens')
         },
         { key: 'children', text: String(node.children?.length ?? 0) + ' ' + t('children') }
       ];
+      if (isHandoffNode(node)) {
+        const meta = node.handoffMeta ?? {};
+        const span = meta.startSeq != null && meta.endSeq != null
+          ? 'seq ' + meta.startSeq + '–' + meta.endSeq : null;
+        facts.unshift({ key: 'handoff-boundary', text: t('windowBoundary') });
+        facts.splice(1, 0, { key: 'handoff-status', text: t('handoff') + ' · ' + (meta.status ?? 'committed') });
+        if (span) facts.splice(2, 0, { key: 'handoff-span', text: span });
+      }
+      return facts;
     }
 
     /** How many node cards one mobile page holds: enough to compare, few enough to page. */
@@ -1835,7 +1854,7 @@ window.__ModuleLoader__.load({
       const state = node.inWindow ? ' is-in-window' : ' is-absorbed';
       return h('g', {
         transform: 'translate(' + x + ',' + y + ')',
-        className: 'lcmi-gnode' + (selected ? ' is-selected' : '') + state,
+         className: 'lcmi-gnode' + (selected ? ' is-selected' : '') + state + (isHandoffNode(node) ? ' is-handoff' : ''),
         role: 'button',
         tabIndex: 0,
         'aria-label': 'seq ' + node.seq + ', ' + layerText(node, t) + ', ' + t(nodeKindKey(node)) + ', '
@@ -1873,11 +1892,11 @@ window.__ModuleLoader__.load({
         // a raw leaf or a rollup. Row 1 used to say "d0" here, which was the layout
         // column and read as a compression level of zero.
         h('text', { className: 'lcmi-gnode-meta', x: 7, y: 27 },
-          layerText(node, t) + ' · ' + t(nodeKindKey(node))),
+          (isHandoffNode(node) ? t('handoff') + ' · ' + t('windowBoundary') : layerText(node, t) + ' · ' + t(nodeKindKey(node)))),
         // Row 3 labels BOTH numbers: source (engine-recorded, in tokens) and kept (an
         // estimate, hence the ≈). "48k → 1.2k" alone read as bytes or as current usage.
         h('text', { className: 'lcmi-gnode-meta', x: 7, y: 41 },
-          t('sourceSpan') + ' ' + tok(node.span) + ' ' + t('tokShort')
+           (isHandoffNode(node) ? t('windowBoundary') + ' · ' : t('sourceSpan') + ' ') + tok(node.span) + ' ' + t('tokShort')
             + ' → ≈' + tok(node.kept) + ' ' + t('tokShort')),
         h('rect', { className: 'lcmi-gnode-track', x: 7, y: 46, width: NODE.w - 14, height: 3, rx: 1.5 }),
         h('rect', {
@@ -1915,7 +1934,7 @@ window.__ModuleLoader__.load({
       const ratio = node.kept === 0 ? 1 : Math.min(1, node.kept / Math.max(1, node.span));
       return h('button', {
         type: 'button',
-        className: 'lcmi-gflat-card' + (selected ? ' is-selected' : ''),
+        className: 'lcmi-gflat-card' + (selected ? ' is-selected' : '') + (isHandoffNode(node) ? ' is-handoff' : ''),
         'aria-pressed': selected ? 'true' : 'false',
         'aria-label': 'seq ' + node.seq + ', ' + layerText(node, t) + ', ' + t(nodeKindKey(node)) + ', '
           + t(node.inWindow ? 'inWindow' : 'absorbed') + ', '
@@ -1924,6 +1943,7 @@ window.__ModuleLoader__.load({
       },
         h('span', { className: 'lcmi-gflat-head' },
           h('span', { className: 'lcmi-gcard-seq' }, 'seq ' + node.seq),
+          isHandoffNode(node) ? h('span', { className: 'lcmi-gtag', 'data-kind': 'handoff' }, t('handoff')) : null,
           // The KIND is structural, so it leads: a raw leaf and a rollup are different
           // events even when their token numbers look alike.
           h('span', { className: 'lcmi-gtag', 'data-kind': nodeKindKey(node) }, t(nodeKindKey(node))),
@@ -2026,6 +2046,7 @@ window.__ModuleLoader__.load({
               onClick: () => onPick(root.seq)
             },
               h('span', { className: 'lcmi-gcard-seq' }, 'seq ' + root.seq),
+              isHandoffNode(root) ? h('span', { className: 'lcmi-gtag', 'data-kind': 'handoff' }, t('handoff')) : null,
               h('b', null, String(root.descendants))
             );
           })
@@ -2050,7 +2071,7 @@ window.__ModuleLoader__.load({
      */
     function GraphSubtreeNode({ node, selected, expanded, onSelect, t }) {
       const detailId = 'lcmi-subtree-detail-' + node.seq;
-      return h('div', { className: 'lcmi-gcard' + (selected ? ' is-selected' : ''), 'data-selected': selected ? 'true' : 'false' },
+       return h('div', { className: 'lcmi-gcard' + (selected ? ' is-selected' : '') + (isHandoffNode(node) ? ' is-handoff' : ''), 'data-selected': selected ? 'true' : 'false' },
         h('button', {
           type: 'button',
           className: 'lcmi-gcard-head',
@@ -2061,6 +2082,7 @@ window.__ModuleLoader__.load({
           onClick: () => onSelect(node.seq)
         },
           h('span', { className: 'lcmi-gcard-seq' }, 'seq ' + node.seq),
+          isHandoffNode(node) ? h('span', { className: 'lcmi-gtag', 'data-kind': 'handoff' }, t('handoff')) : null,
           h('span', { className: 'lcmi-gtag', 'data-kind': nodeKindKey(node) }, t(nodeKindKey(node))),
           h('span', { className: 'lcmi-gtag', 'data-state': node.inWindow ? 'window' : 'absorbed' },
             t(node.inWindow ? 'inWindow' : 'absorbed')),

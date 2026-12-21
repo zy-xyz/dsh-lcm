@@ -166,6 +166,19 @@ test("handoff folds the whole prefix off-surface and commits a structured checkp
   assert.equal(w.checkpoints(), 1, "exactly one handoff checkpoint");
 
   const checkpoint = w.session.log.find((event) => event.type === "user/message" && event.data?.source?.kind === "compact-checkpoint");
+  assert.deepEqual(checkpoint?.data?.source, {
+    kind: "compact-checkpoint",
+    compactionId: checkpoint.data.source.compactionId,
+    form: "handoff",
+    handoffId: checkpoint.data.source.compactionId,
+    startSeq: checkpoint.data.source.startSeq,
+    endSeq: checkpoint.data.source.endSeq,
+    sourceTokens: checkpoint.data.source.sourceTokens,
+    summaryTokens: checkpoint.data.source.summaryTokens
+  });
+  assert.equal(checkpoint.data.source.startSeq, w.startSeq ?? checkpoint.data.source.startSeq);
+  assert.ok(checkpoint.data.source.endSeq >= checkpoint.data.source.startSeq);
+  assert.ok(checkpoint.data.source.sourceTokens > checkpoint.data.source.summaryTokens);
   const body = JSON.stringify(checkpoint?.data ?? {});
   assert.ok(body.includes("lcm stage handoff"), "the row is labelled as a handoff");
   for (const heading of ["## 进展", "## 关键决策", "## 约束", "## 剩余工作", "## 关键引用"]) {

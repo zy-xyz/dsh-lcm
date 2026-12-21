@@ -1839,6 +1839,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         elidedRows: 0
       },
       capped: false,
+      handoff: options?.handoff === true,
       // `??` rather than a ternary on `usedDeterministic`: the identity is a
       // property of the body that was actually kept, not of the branch taken.
       provider: result.provider ?? identity?.provider,
@@ -2710,6 +2711,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       try {
         result = await this.compactRegion(job.start, job.end, agent, signal, job.compiled, {
           owner,
+          handoff: job.kind === "handoff",
           // The body was written before this transaction; only ITS span must be
           // unchanged, exactly like the background commit and the parallel batch.
           stability: "selected-span",

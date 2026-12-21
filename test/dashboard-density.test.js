@@ -652,6 +652,22 @@ test("every row a node prints fits the box it is drawn in, in both languages", (
   assert.ok(textWidth("压缩第", 9) > textWidth("abc", 9));
 });
 
+test("handoff is explicit on desktop and mobile checkpoint cards", () => {
+  const graph = graphHarness();
+  const node = {
+    seq: 901, span: 48000, kept: 1200, rawMessages: 0, depth: 1, inWindow: true, children: [],
+    form: 'handoff', handoff: true, handoffMeta: { startSeq: 200, endSeq: 500, sourceTokens: 48000, summaryTokens: 1200, status: 'committed' }
+  };
+  const desktop = expand(graph.GraphNode({ node, x: 0, y: 0, selected: false, onSelect: () => {}, t: (k) => k }));
+  const mobile = expand(graph.GraphSubtreeNode({ node, selected: false, expanded: false, onSelect: () => {}, t: (k) => k }));
+  assert.ok(desktop.props.className.includes('is-handoff'));
+  assert.ok(all(desktop, (el) => el.type === 'text').some((el) => String(el.children[0]).includes('handoff')));
+  assert.ok(mobile.props.className.includes('is-handoff'));
+  assert.ok(all(mobile, (el) => el.props?.['data-kind'] === 'handoff').length > 0);
+  assert.match(JSON.stringify(mobile), /windowBoundary/);
+  assert.match(JSON.stringify(mobile), /seq 200–500/);
+});
+
 test("a node whose compression level was not reported says unavailable, not zero", () => {
   const graph = graphHarness();
   const noDepth = { seq: 5, span: 100, kept: 10, rawMessages: 1, inWindow: true, row: 0, children: [] };

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.43.15 — 2026-12-21 — show handoff windows on both layouts
+
+- Mark committed stage handoff checkpoints with structured source metadata so the insight tree can distinguish them from ordinary leaf summaries without parsing summary text.
+- Show the handoff/window boundary, seq range, token estimates and committed state in desktop DAG and mobile subtree views.
+- Extend the pressure notice with neutral factors for choosing proactive compaction or a stage handoff while keeping measured status fields factual.
+
 ## 0.43.14 — 2026-12-21 — add proactive handoff and budget status
 
 - Add `lcm_compact` handoff action for a structured stage summary prepared in the background and committed at the next safe boundary, while preserving the append-only session log.

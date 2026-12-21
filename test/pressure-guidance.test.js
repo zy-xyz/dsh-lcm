@@ -44,6 +44,13 @@ test("task guidance folds consumed raw detail but preserves conclusions", () => 
   assert.match(text, /decline to compact if content remains active/u);
 });
 
+test("notice gives neutral factors without choosing compaction or handoff", () => {
+  const text = idle();
+  assert.match(text, /Factors that favor proactive compaction/u);
+  assert.match(text, /Factors that favor a stage handoff/u);
+  assert.doesNotMatch(text, /不要仅根据压力百分比决定硬切|最终决策由当前会话主模型作出|current session main model decides|current recommendation/u);
+});
+
 test("offer candidates are seq spans, not semantic descriptions", () => {
   const text = idle();
   assert.match(text, /Offer gives seq spans, not semantic topics/u);

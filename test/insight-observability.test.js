@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { observabilityOf, percentileOf, foldObservability, analyzeSession } from "../src/insight.js";
+import { observabilityOf, percentileOf, foldObservability, analyzeSession, checkpointTree } from "../src/insight.js";
 
 const T0 = 1_764_000_000_000;
 
@@ -31,6 +31,19 @@ function triple(seq, compactionId, offsets, usage, opts = {}) {
 const FULL = { inputTokens: 100, cacheReadTokens: 50, cacheWriteTokens: 25, outputTokens: 10 };
 
 // ── usage: 空缺/部分/齐全 ──────────────────────────────────────────────────
+
+test("checkpointTree reads structured handoff metadata from paired replacement message", () => {
+  const events = [
+    { type: "compaction/summary", seq: 1, data: { compactionId: "h1", shadowedSeqs: [0], shadowedTokenCount: 48000, summary: [{ type: "text", text: "arbitrary body" }] } },
+    { type: "user/message", seq: 2, data: { source: { kind: "compact-checkpoint", compactionId: "h1", form: "handoff", handoffId: "h1", startSeq: 0, endSeq: 1, sourceTokens: 48000, summaryTokens: 1200 } } },
+    { type: "compaction/summary", seq: 4, data: { compactionId: "c2", shadowedSeqs: [], shadowedTokenCount: 1000, summary: [{ type: "text", text: "[lcm stage handoff but source says normal]" }] }, },
+    { type: "user/message", seq: 5, data: { source: { kind: "compact-checkpoint", compactionId: "c2", form: "leaf-summary" } } }
+  ];
+  const { roots } = checkpointTree(events);
+  assert.equal(roots[0].handoff, true);
+  assert.deepEqual(roots[0].handoffMeta, { handoffId: "h1", startSeq: 0, endSeq: 1, sourceTokens: 48000, summaryTokens: 1200, status: "committed" });
+  assert.equal(roots[1].handoff, false, "summary text must not classify a normal checkpoint as handoff");
+});
 
 test("empty usage everywhere: all provider fields stay null, coverage 0", () => {
   const events = [

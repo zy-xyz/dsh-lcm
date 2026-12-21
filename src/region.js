@@ -839,7 +839,7 @@ export async function compileRegionLeaf(dependencies, session, start, end, agent
  * @param progress - optional presentation line (never model context).
  * @returns the framed message, its price, and the pieces it was built from.
  */
-export function buildCheckpointMessage(dependencies, prepared, compiled, compactionId, sourceCommandId, progress) {
+export function buildCheckpointMessage(dependencies, prepared, compiled, compactionId, sourceCommandId, progress, handoff = compiled?.handoff === true) {
   // The UI-facing summary IS the compiled body: the checkpoint row expands to
   // exactly the entries the model sees. The body is joined with separators
   // and wrapped in an adaptive Markdown fence, so the UI renders the whole
@@ -860,7 +860,17 @@ export function buildCheckpointMessage(dependencies, prepared, compiled, compact
     : `尾部原文保留: ${retainedNodes.length} 节点 / ~${retainedTokenCount} tokens（未被压缩,仍在对话中）`;
   const checkpointMessage = createUserMessage({
     content: frameCheckpoint(compiled.entries, headerLine, introLine, footerLine),
-    source: compactCheckpointSource(compactionId, sourceCommandId)
+    source: {
+      ...compactCheckpointSource(compactionId, sourceCommandId),
+      form: handoff ? "handoff" : "leaf-summary",
+      ...(handoff ? {
+        handoffId: compactionId,
+        startSeq: prepared.start,
+        endSeq: prepared.end,
+        sourceTokens: prepared.shadowedTokenCount,
+        summaryTokens: compiled.stats.tokens
+      } : {})
+    }
   });
   const framedTokenCount = dependencies.meter.estimateMessage(checkpointMessage);
   // Presentation-only: elapsed/progress metadata is not model context and must
@@ -903,8 +913,8 @@ export function buildCheckpointMessage(dependencies, prepared, compiled, compact
  * @param sourceCommandId - initiating manual command, when present.
  * @returns the framed checkpoint plus provenance.
  */
-function frameCompiled(dependencies, prepared, compiled, compactionId, sourceCommandId, progress) {
-  const framed = buildCheckpointMessage(dependencies, prepared, compiled, compactionId, sourceCommandId, progress);
+function frameCompiled(dependencies, prepared, compiled, compactionId, sourceCommandId, progress, handoff) {
+  const framed = buildCheckpointMessage(dependencies, prepared, compiled, compactionId, sourceCommandId, progress, handoff);
   // The shrink guarantee is stated in ROUTE prices, exactly as
   // `dsh-compaction-basic` states it (its `shadowedRouteTokenCount`): the
   // question is whether the replacement request is cheaper than the request it

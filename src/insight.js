@@ -266,9 +266,12 @@ export function spanHistogram(rows) {
 export function checkpointTree(events) {
   const depths = checkpointDepths(events);
   const surface = surfaceCheckpoints(events);
+  const bySeq = new Map(events.map((event) => [event.seq, event]));
   const bySurfaceSeq = new Map();
   for (const [messageSeq, summary] of surface) {
     const body = (summary.data?.summary ?? []).map((block) => block?.text ?? "").join("");
+    const source = bySeq.get(messageSeq)?.data?.source ?? {};
+    const handoff = source.form === "handoff" || source.handoff === true;
     bySurfaceSeq.set(messageSeq, {
       seq: messageSeq,
       summarySeq: summary.seq,
@@ -278,6 +281,16 @@ export function checkpointTree(events) {
       nodes: (summary.data?.shadowedSeqs ?? []).length,
       rawMessages: 0,
       fallback: body.includes(FALLBACK_MARKER),
+      form: handoff ? "handoff" : "checkpoint",
+      handoff,
+      handoffMeta: handoff ? {
+        handoffId: source.handoffId ?? null,
+        startSeq: source.startSeq ?? null,
+        endSeq: source.endSeq ?? null,
+        sourceTokens: source.sourceTokens ?? null,
+        summaryTokens: source.summaryTokens ?? null,
+        status: "committed"
+      } : null,
       depth: depths.get(messageSeq) ?? 1,
       children: []
     });

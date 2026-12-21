@@ -120,6 +120,8 @@ export function noticeText(measured, threshold, route, schedule = { scheduled: f
     lines.push("When the threshold is crossed, automatic compaction will fold older history into checkpoints on its own; nothing is running yet.");
   }
   lines.push("This is an efficiency reminder, not an overflow warning; the advisory itself is not evidence of overflow. Compress by need, not percentage. Prefer consumed raw outputs or ended work: raw detail may go, but conclusions must survive. Do not avoid necessary tools or interrupt the current step. Preserve the user's goal, hard constraints, open objectives and critical/verbatim anchors; decline to compact if content remains active.");
+  lines.push("Factors that favor proactive compaction: the task is unfinished but its reasoning chain must remain continuous; long files, logs or intermediate material dominate; the direction remains correct; or near-term work depends on recent context.");
+  lines.push("Factors that favor a stage handoff: a milestone just completed; context is polluted by repeated failures, irrelevant material or wrong paths; repeated compaction has made early constraints unstable; the next stage mainly needs fixed paths, interfaces, progress and todos; or a long phase is about to begin in a clean window.");
   if (!schedule || schedule.scheduled !== true) {
     lines.push(
       'First call the real tools.lcm_compact with action="offer" to see legal candidates. Offer gives seq spans, not semantic topics: inspect surrounding history to identify consumed, ended, reconstructable content. A fold re-pays the prefix once; weigh later-step savings, especially near task end.',
