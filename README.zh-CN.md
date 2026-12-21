@@ -47,6 +47,21 @@
 | 同深度合并 | 无 | 无 | **fanin 4，形成对数增长的 DAG** |
 | 降级梯级 | 失败即失败 | 只做确定性 | **模型 → 确定性正文 → 确定性截断** |
 
+### 阶段交接与压力提示
+
+在有意选择的阶段边界，会话主模型可调用 `lcm_compact` 的
+`action: "handoff"`，在后台准备结构化阶段摘要；只有到达下一个安全边界才
+会提交，原始会话日志仍只追加、不删除。它是模型主动选择的动作，不会因为上下文
+接近阈值而自动触发；摘要模型只负责写出要求的摘要，不负责决定是否交接。
+
+压力提示报告实测剩余 token、阈值、已提交 checkpoint 数、checkpoint generation
+以及调度/自动压缩状态；同时列出可能更适合主动压缩或阶段交接的中性因素，
+不代替会话主模型作选择。
+
+已提交的 handoff checkpoint 带有区别于普通叶摘要的结构化 source 元数据。LCM
+洞察页会在桌面 DAG 和手机 subtree 中标出真实窗口边界，并显示 seq 范围和
+token 估值；普通 checkpoint 不会被标成硬切。
+
 ## 配置
 
 触发阈值按 adapter 提供的 contextWindow 选择 contextThresholdRatios；整个对象或个别档位缺失时按下列默认值补齐；不再有全局 thresholdRatio fallback，modelPolicies 的精确 provider/model 项可覆盖。完整带注释文件：[config.example.yaml](config.example.yaml)。

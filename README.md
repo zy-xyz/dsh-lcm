@@ -92,6 +92,25 @@ Everything except the summary step is the harness's own transaction, inherited
 verbatim: lock assertions, `compaction/start|summary|end` bracketing, surface
 stability checks, the shrink guarantee, and the failure vocabulary.
 
+### Stage handoff and pressure guidance
+
+At a deliberate phase boundary, the session model can call `lcm_compact` with
+`action: "handoff"` to prepare a structured stage summary in the background.
+It is committed only at the next safe boundary; the original session log remains
+append-only. This is an explicit model action, not an automatic consequence of
+approaching the context threshold, and the summarizer only writes the requested
+summary—it does not choose whether to hand off.
+
+The pressure notice reports measured remaining tokens, threshold, committed
+checkpoint count, checkpoint generation, and scheduling/automatic-compaction
+state. It also lists neutral factors that may favor proactive compaction or a
+stage handoff without making that choice for the session model.
+
+Committed handoff checkpoints carry structured source metadata distinct from
+ordinary leaf summaries. The LCM insight view marks their window boundary in both
+the desktop DAG and mobile subtree, with the seq range and token estimates;
+ordinary checkpoints are not labelled as handoffs.
+
 ## Configuration
 
 Thresholds are selected from contextThresholdRatios using adapter-provided contextWindow. An omitted table or tier is filled from the defaults shown below. There is no global thresholdRatio fallback; modelPolicies may override it for an exact provider/model route.
