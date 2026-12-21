@@ -125,6 +125,7 @@ function ledgerJob(job) {
     id: job.id,
     requestId: job.requestId,
     candidateId: job.candidateId,
+    kind: job.kind,
     start: job.start,
     end: job.end,
     seqs: Array.isArray(job.seqs) ? [...job.seqs] : [],
@@ -578,6 +579,104 @@ export class ProactiveCompaction {
   }
 
   /**
+   * Plan and start ONE stage handoff: a hard cut over the whole compactable
+   * prefix (every surface node before the retained tail), written with the
+   * handoff instruction and committed at the next safe boundary once ready.
+   *
+   * Unlike apply the model does not pick a candidate: a stage boundary is about
+   * ALL completed work, so the engine takes the largest balanced span that keeps
+   * the retained tail verbatim (maxSpanTokens 0 = whole prefix, fanin 0 = no
+   * condensation). The span can never straddle a tool-call/result pair, and the
+   * commit still happens only at the next safe boundary — never in this call.
+   *
+   * @param request - session, agent, spec, request id, optional budget/emphasis/signal.
+   * @returns the preparing payload, or a nothing_to_handoff payload.
+   */
+  handoff({ session, agent, spec, requestId, targetTokens, emphasis, signal, routeKey, stamp }) {
+    this.ensureLoaded(session.id);
+    if (typeof requestId !== "string" || requestId.length === 0) {
+      throw new ProactiveError("REQUEST_ID_REQUIRED", "handoff needs a request_id you generate once; reuse it when retrying so one intent cannot start two jobs.");
+    }
+    const jobs = this.jobs.get(session.id) ?? new Map();
+    this.jobs.set(session.id, jobs);
+    // Idempotent on the REQUEST: a retried handoff returns the job it already made.
+    for (const job of jobs.values()) {
+      if (job.requestId === requestId) return this.jobPayload(job, "already_started");
+    }
+    // A hard cut overlaps every leaf span, so it needs the surface to itself.
+    const active = this.activeJobs(session.id);
+    if (active.length > 0) {
+      throw new ProactiveError(
+        "JOB_CAPACITY",
+        "A stage handoff folds the whole compactable prefix, so it cannot share the surface with an active job and " + active.length + " is active (" +
+          active.map((job) => job.id + ":" + job.state).join(", ") + "). Commit, cancel or wait for it before calling handoff."
+      );
+    }
+    const measurement = this.meter.measure(session, session.requestHeader());
+    const ranges = selectCompactableRanges(
+      session,
+      measurement,
+      spec.retainTokens,
+      this.config.summaryFloorTokens,
+      0,
+      0,
+      1
+    );
+    if (ranges.length === 0) {
+      return {
+        state: "nothing_to_handoff",
+        guidance: "There is no completed history to hand off yet. Keep working and call handoff again after the next stage."
+      };
+    }
+    const range = ranges[0];
+    let selection;
+    try {
+      selection = validateSurfaceRegion(session, range.start, range.end);
+    } catch (error) {
+      throw new ProactiveError("SPAN_UNSTABLE", "The handoff span could not be validated: " + (error instanceof Error ? error.message : String(error)));
+    }
+    const prepared = prepareCompaction({ meter: this.meter }, session, selection);
+    const budget = this.budgetFor(prepared.shadowedTokenCount);
+    const chosen = this.validateBudget(targetTokens, budget);
+    const cleanedEmphasis = validateEmphasis(emphasis);
+    const job = {
+      id: randomUUID(),
+      requestId,
+      candidateId: undefined,
+      kind: "handoff",
+      start: range.start,
+      end: range.end,
+      seqs: [...selection.shadowedSeqs],
+      digest: spanDigest(session, selection.shadowedSeqs),
+      spanTokens: prepared.shadowedTokenCount,
+      routeTokens: prepared.shadowedRouteTokenCount,
+      budget: chosen,
+      // Same rule as apply: caller prose lives in memory for this job only;
+      // the ledger persists the fingerprint, never the text.
+      emphasis: cleanedEmphasis,
+      emphasisPrint: emphasisPrint(cleanedEmphasis),
+      state: "preparing",
+      attempt: 0,
+      routeKey,
+      stamp,
+      createdAt: this.clock(),
+      startedAt: this.clock(),
+      endedAt: null,
+      kept: null,
+      framed: null,
+      promise: null,
+      net: null,
+      targetMet: null,
+      error: null
+    };
+    jobs.set(job.id, job);
+    this.save(session.id);
+    // Fire and forget: the promise is the job's own state, never the tool's wait.
+    this.runPrepare({ session, agent, job, signal }).catch(() => undefined);
+    return this.jobPayload(job, "preparing");
+  }
+
+  /**
    * Validate a requested summary budget against the engine's own window.
    * @param requested - the model's `target_summary_tokens`, or undefined.
    * @param window - this engine's `{ min, max, default }`.
@@ -664,7 +763,8 @@ export class ProactiveCompaction {
         targetTokens: job.budget,
         trigger: "model-requested",
         // Per REQUEST, exactly like the identity: this body was written to this emphasis.
-        emphasis: job.emphasis
+        emphasis: job.emphasis,
+        handoff: job.kind === "handoff"
       });
       // Price the REPLACEMENT that would land, not the body: framing adds the
       // preamble, the recall guide, the header and the retention footer, and the
@@ -702,6 +802,13 @@ export class ProactiveCompaction {
       this.log(session, "compaction/proactive", "info", "model-requested summary ready: " + describeSpan(prepared) + ", framed " + framed + "/" + prepared.shadowedTokenCount + " tokens", {
         mode: "proactive", phase: "ready", start: job.start, end: job.end, framed, span: prepared.shadowedTokenCount
       });
+      if (job.kind === "handoff") {
+        // One model call starts the handoff: preparation is asynchronous and the
+        // commit is scheduled as soon as the body is ready. The boundary consumer,
+        // its identity check and its stability check are unchanged — this is the
+        // same transition the model's commit action performs.
+        this.commit(session, job.id, { routeKey: job.routeKey, stamp: job.stamp });
+      }
     } catch (error) {
       if (!current() && job.state === "cancelled") return;
       const aborted = controller.signal.aborted === true || error?.name === "AbortError" || error?.code === "ABORT_ERR";
@@ -1064,6 +1171,10 @@ export class ProactiveCompaction {
    * @returns a plain payload for the tool output schema.
    */
   jobPayload(job, state) {
+    const guidance =
+      (job.kind === "handoff" ? HANDOFF_STATE_GUIDANCE[state] : undefined) ??
+      STATE_GUIDANCE[state] ??
+      "Nothing to do for this state.";
     const base = {
       state,
       job_id: job.id,
@@ -1072,8 +1183,9 @@ export class ProactiveCompaction {
       span: { start: job.start, end: job.end, nodes: job.seqs.length },
       span_tokens: job.spanTokens,
       target_summary_tokens: job.budget,
-      guidance: STATE_GUIDANCE[state] ?? "Nothing to do for this state."
+      guidance
     };
+    if (job.kind !== undefined) base.kind = job.kind;
     if (job.kept !== null && job.kept !== undefined) base.summary_tokens = job.kept;
     if (job.framed !== null && job.framed !== undefined) base.framed_tokens = job.framed;
     if (typeof job.promise === "number") base.estimated_reclaim = job.promise;
@@ -1086,6 +1198,14 @@ export class ProactiveCompaction {
     return base;
   }
 }
+
+/** Handoff jobs reuse the same states but answer with handoff-specific next steps. */
+const HANDOFF_STATE_GUIDANCE = {
+  preparing: "The stage handoff summary is being written in the background; when it is ready it is queued automatically for the next safe boundary. Do NOT poll in a loop: continue your work and call status once on a later step.",
+  ready: "The handoff summary is ready and is being queued for the next safe boundary.",
+  commit_scheduled: "The handoff checkpoint is queued for the next safe boundary (before your next step, or when the session goes idle). Do not call commit again; the original log stays append-only and lcm_expand restores anything the summary drops.",
+  committed: "The span is now a stage handoff checkpoint on the surface. The original log is retained; anchors carry (seq N) pointers and lcm_expand restores the originals."
+};
 
 /** One line of next-step advice per state, so the model never has to guess. */
 const STATE_GUIDANCE = {

@@ -20,6 +20,20 @@ test("near-threshold copy is an efficiency notice, not overflow evidence", () =>
   assert.match(text, /~95%/u);
 });
 
+test("status line reports the measured budget and real checkpoint facts", () => {
+  const text = noticeText(950, 1000, "p/m", { scheduled: false, auto: true, compressionCount: 3, checkpointGeneration: 2 });
+  assert.match(text, /Engine status: remaining_tokens=50; threshold_tokens=1000; compression_count=3; checkpoint_generation=2; scheduled=false; auto=true\./u);
+  assert.match(noticeText(950, 1000, "p/m", { scheduled: true, auto: true, compressionCount: 0, checkpointGeneration: 0 }), /scheduled=true; auto=true/u);
+  assert.match(noticeText(950, 1000, "p/m", { scheduled: false, auto: false, compressionCount: 0, checkpointGeneration: 0 }), /scheduled=false; auto=false/u);
+  assert.match(noticeText(1200, 1000, "p/m", { scheduled: false, auto: true, compressionCount: 1, checkpointGeneration: 1 }), /remaining_tokens=0;/u);
+});
+
+test("unmeasured status facts are never fabricated", () => {
+  const text = noticeText(950, 1000, "p/m", { scheduled: false, auto: true });
+  assert.match(text, /compression_count=unknown; checkpoint_generation=unknown/u);
+  assert.doesNotMatch(text, /window_id/u);
+});
+
 test("task guidance folds consumed raw detail but preserves conclusions", () => {
   const text = idle();
   assert.match(text, /consumed raw outputs or ended work/u);
@@ -121,7 +135,7 @@ test("the durable source label and frequency promise remain", () => {
 });
 
 test("tool description stays bounded and all public actions remain registered", () => {
-  assert.equal(COMPACT_ACTIONS.join(","), "offer,apply,status,commit,cancel");
+  assert.equal(COMPACT_ACTIONS.join(","), "offer,apply,status,commit,cancel,handoff");
   assert.ok(COMPACT_DESCRIPTION.length <= 3000);
   const tool = defineCompactTool({ lcmCompact: () => ({}) });
   assert.equal(tool.name, "lcm_compact");

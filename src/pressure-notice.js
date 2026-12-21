@@ -91,17 +91,26 @@ export function newNoticeState() {
  * @param measured - current measured total tokens.
  * @param threshold - the route's compaction threshold.
  * @param route - request route as provider/model.
- * @param schedule - the engine's real arrangement:
+ * @param schedule - the engine's real arrangement and status:
  *   { scheduled: true, floorTokens } when a background job or an owed floor
  *   exists for this session; { scheduled: false } when nothing is in flight
- *   and the sweep will only run on the next threshold crossing.
+ *   and the sweep will only run on the next threshold crossing. Optional
+ *   compressionCount (committed checkpoint summaries in the session log) and
+ *   checkpointGeneration (session.surface.replaceGeneration) are printed only
+ *   when the caller measured them; absent facts show as "unknown".
  * @returns the reminder text.
  */
 export function noticeText(measured, threshold, route, schedule = { scheduled: false }) {
   const pct = Math.round((measured / threshold) * 100);
+  const remaining = Math.max(0, threshold - measured);
+  const compressionCount = Number.isInteger(schedule?.compressionCount) ? schedule.compressionCount : "unknown";
+  const checkpointGeneration = Number.isInteger(schedule?.checkpointGeneration) ? schedule.checkpointGeneration : "unknown";
+  const scheduled = schedule?.scheduled === true;
+  const auto = schedule?.auto !== false;
   const lines = [
     "[dsh-lcm engine advisory - automatic status message, not user speech]",
     "Context pressure: ~" + pct + "% of this session's compaction threshold (~" + measured + " of ~" + threshold + " tokens, route " + route + ").",
+    "Engine status: remaining_tokens=" + remaining + "; threshold_tokens=" + threshold + "; compression_count=" + compressionCount + "; checkpoint_generation=" + checkpointGeneration + "; scheduled=" + scheduled + "; auto=" + auto + ".",
   ];
   if (schedule && schedule.scheduled === true) {
     lines.push("Compaction is already in progress or scheduled for this session; do not apply again or request a duplicate fold. Automatic engine work need not have a proactive job_id: do not guess one. Only query tools.lcm_compact status with a known job_id returned by a prior proactive apply.");

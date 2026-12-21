@@ -54,6 +54,23 @@ export const SUMMARY_SKELETON = [
 ];
 
 /**
+ * Section skeleton a STAGE HANDOFF checkpoint must follow.
+ *
+ * Same anchor-first rule as SUMMARY_SKELETON: a truncation from the tail costs
+ * the narrative, never the recovery pointers. The five narrative sections are
+ * the handoff contract — what is done, what was decided, what still binds the
+ * work, what remains, and which references the next model needs first.
+ */
+export const HANDOFF_SKELETON = [
+  "## 逐字锚点",
+  "## 进展",
+  "## 关键决策",
+  "## 约束",
+  "## 剩余工作",
+  "## 关键引用"
+];
+
+/**
  * Verbatim-anchor instruction: the anti-loss clause.
  *
  * The anchor section is an explicit ENUMERATION, not a prose instruction to
@@ -161,6 +178,51 @@ export function buildInstruction(budgetTokens, shadowedTokens, priorDepth, empha
     // EMPHASIS goes here: after every rule the engine enforces, before the format
     // contract. A caller's preference must not read as one more rule, and the model's
     // last instruction is still the engine's own ("plain Markdown, no fence").
+    ...emphasisBlock === undefined ? [] : ["", emphasisBlock],
+    "",
+    "Format the result as plain Markdown. Do not wrap it in a code fence."
+  ].join("\n");
+}
+
+/**
+ * Build the STAGE HANDOFF instruction for one hard cut.
+ *
+ * Same engine rules as buildInstruction (anchor enumeration first, span
+ * language, no tool calls, no invented facts), but the narrative contract is a
+ * handoff: the next model continues the task from this checkpoint alone at a
+ * phase boundary. The original log stays append-only, so the summary may
+ * compress hard while the `(seq N)` anchors keep every recovery path.
+ * @param budgetTokens - target length for the produced summary.
+ * @param shadowedTokens - tokens being replaced (for the compression target).
+ * @param priorDepth - depth of the highest absorbed checkpoint (0 = none).
+ * @param emphasis - validated per-request emphasis, if any.
+ * @returns the handoff instruction.
+ */
+export function buildHandoffInstruction(budgetTokens, shadowedTokens, priorDepth, emphasis) {
+  const ratio = shadowedTokens > 0 ? (shadowedTokens / Math.max(1, budgetTokens)).toFixed(1) : "?";
+  const emphasisBlock = renderEmphasis(emphasis);
+  return [
+    "You are writing a STAGE HANDOFF checkpoint: one phase of this work ends here and the next model continues from this checkpoint alone. Preserve everything the next phase needs so it can resume without repeating finished work.",
+    "",
+    `The span you are given is ${shadowedTokens} tokens. Aim for roughly ${budgetTokens} tokens (about ${ratio}:1) — that is a target, not a hard limit, so do not cut a section short to hit it.`,
+    "The full original text is preserved in the append-only log and remains retrievable by the agent, so you may compress hard — but anything the next phase will need *verbatim* must survive here.",
+    "",
+    "Write exactly these sections, in this order:",
+    ...HANDOFF_SKELETON.map((h) => `  ${h}`),
+    "",
+    ANCHOR_RULE,
+    "",
+    "顺序是硬性的：先写「逐字锚点」整张清单，再写后面五个叙述性小节。每一节都必须有内容：「进展」写已完成什么、现在停在哪里；「关键决策」写已经定下并带理由的选择；「约束」写仍然生效的边界与用户偏好；「剩余工作」写还没完成的事项与下一步；「关键引用」写下一阶段最需要的文件、命令、ID、数值。如果预算紧张，先砍叙述，不要砍清单。",
+    "",
+    "Rules:",
+    "- Output only the checkpoint text. Do not call any tool, and do not take any other action.",
+    "- Write the checkpoint in the same language as the span you are condensing. Keep every quoted value, name and unit exactly as it appears in the span, in its original language.",
+    "- Do not address the user. Do not say what you are doing. Output the sections only.",
+    "- Do not invent facts. If something is uncertain, write it as uncertain.",
+    "- Do not restate tool output that was pure noise (progress bars, repeated listings); keep its conclusion.",
+    priorDepth > 0
+      ? `- This span already absorbed a depth-${priorDepth} checkpoint. Fold its content into your sections; do not add a section for it.`
+      : "- This span contains no prior checkpoint.",
     ...emphasisBlock === undefined ? [] : ["", emphasisBlock],
     "",
     "Format the result as plain Markdown. Do not wrap it in a code fence."

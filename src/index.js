@@ -37,14 +37,14 @@ import { PreparedBodyStore, preparedRoot } from "./prepared-store.js";
 import { manualBudget } from "./manual-budget.js";
 import { appendAssertions, buildAssertionInstruction, markMined, parseAssertions, readMined, unminedCheckpoints } from "./assertion.js";
 import { appendRollup, buildRollupInstruction, buildRollupRecord, isChronology, pendingRollups, planDayRollups, readRollups } from "./rollup.js";
-import { SurfaceChangedError, buildCheckpointMessage, assertNoActiveCompaction, commitBatchSurface, compactSurfaceRegion, compileRegionLeaf, prepareCompaction, selectCompactableRange, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
+import { SurfaceChangedError, buildCheckpointMessage, assertNoActiveCompaction, commitBatchSurface, compactSurfaceRegion, compileRegionLeaf, inspectCompactionEntryState, prepareCompaction, selectCompactableRange, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
 import { ProactiveCompaction, ProactiveError, proactiveRoot } from "./proactive.js";
 import { EmphasisError } from "./emphasis.js";
 import { defineCompactTool, renderJob, renderOffer } from "./proactive-tool.js";
 import { consume as consumeNotice, hydrateFromDurableRows, newNoticeState, noticeText, shouldNotice } from "./pressure-notice.js";
-import { SUMMARY_SKELETON, isEngineNoticeMessage, summarizeLeaf } from "./summarize.js";
+import { HANDOFF_SKELETON, SUMMARY_SKELETON, buildHandoffInstruction, isEngineNoticeMessage, maxAbsorbedDepth, summarizeLeaf } from "./summarize.js";
 import { HOT_KEYS, hotKeysFor, overlayFor, registerLiveConsumer } from "./live.js";
-import { sessionFiles } from "./insight.js";
+import { isCheckpoint, sessionFiles } from "./insight.js";
 import { nightlyDelayMs, nightlyOptions, selectIdleSessions } from "./nightly.js";
 
 export { TargetPressureConfigError, resolveCompactSpec, resolveConfig, resolveTargetPolicy };
@@ -524,8 +524,8 @@ function summaryBodyOf(result) {
  * @param limitTokens - hard upper bound: the shadowed span's own token count.
  * @returns the instruction block appended after the normal instruction.
  */
-function hardShrinkConstraint(writtenTokens, limitTokens) {
-  const [anchorHeading, ...stateHeadings] = SUMMARY_SKELETON;
+function hardShrinkConstraint(writtenTokens, limitTokens, skeleton = SUMMARY_SKELETON) {
+  const [anchorHeading, ...stateHeadings] = skeleton;
   const anchorSection = anchorHeading.replace(/^#+\s*/u, "");
   return [
     `HARD CONSTRAINT — the previous attempt was rejected: it produced a summary LONGER than the span it replaced (${writtenTokens} estimated tokens against ${limitTokens}).`,
@@ -886,6 +886,10 @@ export class LcmCompactionEngine extends CompactionEngine {
       log: (session, event, level, message, details) => this.logCompaction(session, event, level, message, details)
     });
     this.armNightlySweep();
+    // The idle consumer of a model-requested commit is registered unconditionally and
+    // yields to the automatic listener whenever `auto` is on, so a hot toggle never has
+    // to re-wire it and the automatic registration keeps the last word.
+    this._proactiveIdleDisposer = this._registerProactiveIdleBoundary();
     this._syncAuto();
     this._manualBoundaryDisposer = this._registerManualBackgroundBoundary();
     this._registerProactiveTool();
@@ -908,6 +912,8 @@ export class LcmCompactionEngine extends CompactionEngine {
           this._cancelBackgroundJobs("compaction engine disposed", { close: true });
           this._manualBoundaryDisposer?.();
           this._manualBoundaryDisposer = null;
+          this._proactiveIdleDisposer?.();
+          this._proactiveIdleDisposer = null;
           // A model-requested preparation is a detached model call as well, and its
           // body only lives in memory: report it as interrupted rather than letting a
           // reload erase the fact that it ever existed (the t3 blind spot).
@@ -1248,6 +1254,18 @@ export class LcmCompactionEngine extends CompactionEngine {
       // Always probe a prior durability failure, even after its manual request was
       // terminally cleared; recovery enables a fresh request, never replays old work.
       if (await this._flushGate(agent)) return next();
+      // A MODEL-REQUESTED checkpoint is consumed here as well: while `auto` is off the
+      // automatic pre-step is not registered at all, and `lcm_compact commit` only queues
+      // the body. This is the same safe boundary the automatic path uses — between steps,
+      // where the tool-call/result pair of the requesting call is closed.
+      if (signal?.aborted !== true && this.proactive?.hasScheduled(sessionId) === true) {
+        try {
+          const requested = await this._commitProactive(agent, signal, "current-turn");
+          if (requested !== null) return next();
+        } catch (error) {
+          engineDebug(this.config, `model-requested commit at the pre-step boundary failed: ${describeError(error)}`);
+        }
+      }
       if (!this.manualBackgroundRequests.has(sessionId)) return next();
       try {
         await this._commitBackgroundAtBoundary(agent, signal);
@@ -1260,6 +1278,35 @@ export class LcmCompactionEngine extends CompactionEngine {
         });
       }
       return next();
+    });
+    return typeof dispose === "function" ? dispose : () => {};
+  }
+
+  /**
+   * Register the idle consumer of a model-requested commit.
+   *
+   * With `auto` on, the automatic idle listener already runs this through
+   * `_backgroundCompact`. With `auto` off there was no consumer at all: a body the
+   * model scheduled stayed `commit_scheduled` forever, because the turn that asked for
+   * it is the last turn. Idle is the second safe boundary — no turn is open, so the
+   * commit takes the `owner: null` shape the background path proves — and this listener
+   * yields to the automatic one while `auto` is on so the two never both run.
+   * @returns a disposer.
+   */
+  _registerProactiveIdleBoundary() {
+    const dispose = this.ctx.on("agent/status", ({ agent, status }) => {
+      if (status !== "idle" || this.config.auto === true) return;
+      const session = agent?.session;
+      if (session === undefined || session === null) return;
+      if (!this.ownsAgent(agent)) return;
+      if (this.proactive?.hasScheduled(session.id) !== true) return;
+      // A manual request is the operator's own work and is already driving its job.
+      if (this.manualBackgroundRequests?.has(session.id) === true) return;
+      // The host reports `maintenance` as idle too. A body committed with `owner: null`
+      // while a turn is still open is refused as busy and would be settled `failed`,
+      // burning the prepared span; leave it queued for the next real boundary instead.
+      if (inspectCompactionEntryState(sessionEvents(session)).openTurn !== null) return;
+      this._runScheduledCommit(agent);
     });
     return typeof dispose === "function" ? dispose : () => {};
   }
@@ -1398,7 +1445,12 @@ export class LcmCompactionEngine extends CompactionEngine {
           || (this.proactive?.hasActive(agent.session.id) === true);
         // auto=false changes WHAT the copy may claim: no automatic sweep exists
         // to point at, so the text must not say one will start at the threshold.
-        const schedule = { scheduled, auto: this.config.auto === true };
+        // Real status facts: cumulative committed checkpoint summaries in the
+        // durable log, and the host surface's replacement generation (the real
+        // checkpoint generation, not a fabricated window id).
+        const compressionCount = agent.session.log.filter(isCheckpoint).length;
+        const checkpointGeneration = agent.session.surface.replaceGeneration;
+        const schedule = { scheduled, auto: this.config.auto === true, compressionCount, checkpointGeneration };
         const notice = createUserMessage({
           content: [{ type: "text", text: noticeText(measured, spec.thresholdTokens, route, schedule) }],
           // V4 producer kind: a retired plugin wrapper ("plugin") is rejected at
@@ -1406,7 +1458,7 @@ export class LcmCompactionEngine extends CompactionEngine {
           source: { kind: "plugin:compaction-lcm", form: "pressure-notice" }
         });
         consumeNotice(this.pressureNotices, key, now);
-        engineDebug(this.config, `pressure notice attached: measured=${measured} threshold=${spec.thresholdTokens} route=${route} scheduled=${String(scheduled)}`);
+        engineDebug(this.config, `pressure notice attached: measured=${measured} threshold=${spec.thresholdTokens} remaining=${Math.max(0, spec.thresholdTokens - measured)} route=${route} scheduled=${String(scheduled)} auto=${String(this.config.auto === true)} compressionCount=${compressionCount} checkpointGeneration=${checkpointGeneration}`);
         return { ...decision, messages: [...decision.messages, notice] };
       } catch (error) {
         // A notice that cannot be priced must never break the step: advisory.
@@ -1607,6 +1659,12 @@ export class LcmCompactionEngine extends CompactionEngine {
     const budget = Number.isSafeInteger(options?.targetTokens) && options.targetTokens > 0
       ? options.targetTokens
       : this.effectiveMaxTokens(prepared.shadowedTokenCount);
+    // A stage handoff uses its own structured instruction (progress / decisions /
+    // constraints / remaining work / key references) while every engine rule —
+    // anchors, retries, the shrink gate and the safe-boundary commit — is unchanged.
+    const handoffInstruction = options?.handoff === true
+      ? buildHandoffInstruction(budget, prepared.shadowedTokenCount, maxAbsorbedDepth(prepared.session, prepared.shadowedSeqs), options?.emphasis)
+      : undefined;
     engineDebug(
       this.config,
       `summarize span=${prepared.shadowedSeqs.length} seqs=${prepared.shadowedSeqs[0]}-${prepared.shadowedSeqs[prepared.shadowedSeqs.length - 1]} shadowedTokens=${prepared.shadowedTokenCount} budget=${budget}`
@@ -1644,12 +1702,12 @@ export class LcmCompactionEngine extends CompactionEngine {
     // take is skipped outright so the invariant does not depend on remembering to pass
     // it: a body written without the instruction cannot answer a request that carries
     // one, and the caller is paying for a summary that was actually asked for.
-    const prepKey = this.config.backgroundLeafPrep === true && options?.emphasis === undefined
+    const prepKey = this.config.backgroundLeafPrep === true && options?.emphasis === undefined && options?.handoff !== true
       ? preparedLeafKey(prepared, resolveSummarizationTarget(this.config, agent), options?.emphasis)
       : undefined;
     const preparedResult = prepKey === undefined ? undefined : this.leafPrep.take(prepKey);
     try {
-      result = preparedResult ?? await summarizeLeaf(this.ctx, this.config, prepared, agent, budget, signal, undefined, undefined, options?.emphasis);
+      result = preparedResult ?? await summarizeLeaf(this.ctx, this.config, prepared, agent, budget, signal, undefined, handoffInstruction, options?.emphasis);
       if (preparedResult !== undefined) engineDebug(this.config, `summarize used a prepared leaf span=${prepared.shadowedSeqs.length} (${this.leafPrep.describe()})`);
       // The cap the call actually SENT. It is no longer always the base ceiling:
       // an empty response escalates it (see `ceilingFor`), and the record has to
@@ -1663,7 +1721,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         // is not, so the pointer requirement only binds where it matters.
         if ((prepared.shadowedTokenCount ?? 0) >= 4096 && !hasAnchorPointer(summaryTextOf(result))) {
           engineDebug(this.config, 'summarize produced no (seq N) pointer; retrying with anchor-only instruction span=' + prepared.shadowedSeqs.length);
-          result = await summarizeLeaf(this.ctx, this.config, prepared, agent, budget, signal, ANCHOR_ONLY_SUFFIX, undefined, options?.emphasis);
+          result = await summarizeLeaf(this.ctx, this.config, prepared, agent, budget, signal, ANCHOR_ONLY_SUFFIX, handoffInstruction, options?.emphasis);
           sentCeiling = result.maxTokens ?? sentCeiling;
           if (!hasAnchorPointer(summaryTextOf(result))) {
             // Keep the prose AND guarantee a route back. Measured on disk, a
@@ -1730,7 +1788,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       // (escalation.py: "Level 2 (Aggressive): LLM bullet-point summary at half
       // the token budget").
       const aggressiveBudget = Math.max(128, Math.floor(budget / 2));
-      result = await summarizeLeaf(this.ctx, this.config, prepared, agent, aggressiveBudget, signal, hardShrinkConstraint(tokens, limit), undefined, options?.emphasis);
+      result = await summarizeLeaf(this.ctx, this.config, prepared, agent, aggressiveBudget, signal, hardShrinkConstraint(tokens, limit, options?.handoff === true ? HANDOFF_SKELETON : SUMMARY_SKELETON), handoffInstruction, options?.emphasis);
       sentCeiling = requestCeilingTokens(aggressiveBudget);
       signal?.throwIfAborted();
       text = summaryBodyOf(result);
@@ -1759,7 +1817,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         // own `(seq N)`, so the common case is one lcm_expand call; a fact the
         // checkpoint never listed is still findable with lcm_search. Saying only
         // "restore with lcm_expand" left the model guessing which seq to name.
-        text: `[lcm leaf summary${usedDeterministic ? " · DETERMINISTIC fallback, not a model summary" : ""} · ${prepared.shadowedSeqs.length} nodes · seqs ${prepared.start}-${prepared.end} · ~${prepared.shadowedTokenCount} → ~${tokens} tokens · anchors below carry (seq N): restore with lcm_expand, or find anything else with lcm_search]\n${text}`,
+        text: `[${options?.handoff === true ? "lcm stage handoff" : "lcm leaf summary"}${usedDeterministic ? " · DETERMINISTIC fallback, not a model summary" : ""} · ${prepared.shadowedSeqs.length} nodes · seqs ${prepared.start}-${prepared.end} · ~${prepared.shadowedTokenCount} → ~${tokens} tokens · anchors below carry (seq N): restore with lcm_expand, or find anything else with lcm_search]\n${text}`,
         kind: "checkpoint"
       }
     ];
@@ -2546,6 +2604,22 @@ export class LcmCompactionEngine extends CompactionEngine {
             signal: exec?.signal,
             ...this.proactiveIdentity(agent)
           }));
+        case "handoff": {
+          const spec = await this._proactiveSpec(agent);
+          if (spec === undefined) {
+            throw new ProactiveError("NO_ROUTE", "This session has no routed request yet, so a stage handoff cannot be priced. Send a normal request first.");
+          }
+          return renderJob(proactive.handoff({
+            session: agent.session,
+            agent,
+            spec,
+            requestId: args?.request_id,
+            targetTokens: Number.isSafeInteger(args?.target_summary_tokens) ? args.target_summary_tokens : undefined,
+            emphasis: args?.emphasis,
+            signal: exec?.signal,
+            ...this.proactiveIdentity(agent)
+          }));
+        }
         case "status":
           return renderJob(proactive.status(agent.session, args?.job_id));
         case "commit":
@@ -2553,7 +2627,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         case "cancel":
           return renderJob(proactive.cancel(agent.session, args?.job_id));
         default:
-          throw new ProactiveError("ACTION_UNKNOWN", "action must be one of offer, apply, status, commit, cancel.");
+          throw new ProactiveError("ACTION_UNKNOWN", "action must be one of offer, apply, status, commit, cancel, handoff.");
       }
     } catch (error) {
       if (error instanceof ProactiveError) throw new HarnessError(error.message, error.code, { cause: error });

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.43.14 — 2026-12-21 — add proactive handoff and budget status
+
+- Add `lcm_compact` handoff action for a structured stage summary prepared in the background and committed at the next safe boundary, while preserving the append-only session log.
+- Include measured remaining tokens, threshold, committed checkpoint count, checkpoint generation and scheduling state in the existing pressure notice.
+- Consume proactive commit requests at manual pre-step and eligible idle boundaries when automatic compaction is disabled.
+
 ## 0.43.13 — 2026-12-20 — fold surfaces leniently for coverage
 
 - When the strict harness surface fold refuses a log (a projection plugin is not loaded, or a legacy `dsh-rewind` event carries malformed `sourceEventSeqs`), coverage now replays the same append/replace node operations instead of treating every visible message as a pending embedding candidate.

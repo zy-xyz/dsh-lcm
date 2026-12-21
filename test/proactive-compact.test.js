@@ -355,7 +355,7 @@ test("renderJob exposes refusal receipt fields in its visible text and payload",
 test("the tool definition exposes the four actions and no seq input", { skip: foldSurface === null }, () => {
   const tool = defineCompactTool({ lcmCompact: async () => ({ text: "x", state: "ok" }) });
   assert.equal(tool.name, "lcm_compact");
-  assert.deepEqual(tool.parameters.properties.action.enum, ["offer", "apply", "status", "commit", "cancel"]);
+  assert.deepEqual(tool.parameters.properties.action.enum, ["offer", "apply", "status", "commit", "cancel", "handoff"]);
   const names = Object.keys(tool.parameters.properties);
   assert.equal(names.some((name) => /seq|start|end|range/iu.test(name)), false, "there is no way to name a raw seq span");
 });
@@ -625,5 +625,5 @@ test("the engine registers lcm_compact on a host that provides tools", { skip: s
   assert.equal(registered.length, 1, "exactly one tool is registered");
   assert.equal(registered[0].name, "lcm_compact");
   assert.equal(typeof registered[0].execute, "function");
-  assert.deepEqual(registered[0].parameters.properties.action.enum, ["offer", "apply", "status", "commit", "cancel"]);
+  assert.deepEqual(registered[0].parameters.properties.action.enum, ["offer", "apply", "status", "commit", "cancel", "handoff"]);
 });

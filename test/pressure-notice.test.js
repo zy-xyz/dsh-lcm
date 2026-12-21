@@ -363,6 +363,37 @@ test("the default (unset) is ON: an advisory rides an in-band decision", { skip 
   assert.equal(countNotices(decision), 1, "the approved default carries the advisory");
 });
 
+test("the notice carries the real remaining budget, compression count and checkpoint generation", { skip }, async () => {
+  const w = world({ turns: 12 });
+  // A committed checkpoint: one durable summary plus one surface replacement.
+  w.session.append("compaction/summary", { summary: [{ type: "text", text: "cs" }], provider: "probe-provider", model: "probe-model" });
+  const nodes = w.session.surface.nodes;
+  const start = nodes[nodes.length - 2];
+  const end = nodes[nodes.length - 1];
+  w.session.append("user/message", H.createUserMessage({ content: [{ type: "text", text: "condensed" }], source: { kind: "user" } }), { surfaceOp: { op: "replace", startSeq: start, endSeq: end }, sourceEventSeqs: [start, end] });
+  const measured = w.engine.ctx.tokenMeter.measure(w.session).totalTokens;
+  const window = 200000;
+  const ratio = measured / (0.95 * window);
+  const { Context, TokenMeter, LcmCompactionEngine } = H;
+  const ctx = new Context();
+  ctx.provide("llm");
+  ctx.set("llm", { imageRequestPricing() { return undefined; }, async resolveModelInfo() { return { context: { contextWindow: window }, defaultMaxTokens: 4096 }; } });
+  ctx.provide("sessions");
+  ctx.set("sessions", { flush: async () => {} });
+  new TokenMeter(ctx, {});
+  const engine = new LcmCompactionEngine(ctx, { auto: true, retainTokens: 1, headroomTokens: 1000, leafSpanTokens: 400, summaryFloorTokens: 64, checkpointCap: 512, contextThresholdRatios: { below128k: ratio, from128kTo256k: ratio, from256kTo512k: ratio, from512k: ratio }, idleCompact: false, thresholdFullSweep: false, pressureNotice: true });
+  const agent = { ctx, session: w.session, options: {}, inbox: { hasPending: false }, runMaintenance: (task) => task(new AbortController().signal) };
+  const decision = await drivePreStep({ engine, session: w.session, agent, ctx });
+  const notice = decision.messages.find((m) => m.source?.form === "pressure-notice");
+  assert.ok(notice, "one pressure notice is attached");
+  const text = notice.content.map((block) => block.text ?? "").join("\n");
+  const threshold = Math.floor(window * ratio);
+  assert.equal(w.session.surface.replaceGeneration, 1, "the real surface generation advanced once");
+  assert.equal(w.session.log.filter((event) => event.type === "compaction/summary").length, 1, "one real committed summary");
+  assert.match(text, new RegExp("Engine status: remaining_tokens=" + Math.max(0, threshold - measured) + "; threshold_tokens=" + threshold + "; compression_count=1; checkpoint_generation=1; scheduled=false; auto=true\\."));
+  assert.doesNotMatch(text, /window_id/u);
+});
+
 test("the notice fires once per approach, not once per step", { skip }, async () => {
   const w = world({ turns: 12 });
   const measured = w.engine.ctx.tokenMeter.measure(w.session).totalTokens;

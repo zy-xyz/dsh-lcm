@@ -31,7 +31,8 @@ export const COMPACT_DESCRIPTION = [
   "3. On a LATER step, call tools.lcm_compact action=\"status\" with the known job_id returned by your proactive apply; never guess an id from automatic engine work. Do NOT poll in a loop. Only if it reports ready, continue.",
   "4. Call tools.lcm_compact action=\"commit\" with that job_id only after ready. This queues the checkpoint for the next safe boundary, not during this call. The log is append-only; lcm_expand can restore original tokens. action=\"cancel\" with job_id abandons an uncommitted preparation.",
   "emphasis (focus/drop/verbatim) is guidance only: it steers what the engine summary highlights; it is not a summary request body. Never write the summary body yourself. Engine safety/anchor rules take precedence.",
-  "If offer returns nothing_to_compact, stop; do not retry it in a loop."
+  "If offer returns nothing_to_compact, stop; do not retry it in a loop.",
+  "Stage handoff / hard cut: at a PHASE BOUNDARY call action=\"handoff\" with request_id (optional target_summary_tokens/emphasis); no candidate_id or commit call needed. The engine folds the completed prefix into ONE structured checkpoint (进展/关键决策/约束/剩余工作/关键引用 + (seq N) anchors) in the background and queues it for the next safe boundary. Log stays append-only; lcm_expand restores.",
 ].join("\n");
 
 /** The output envelope every action returns. */
@@ -48,7 +49,7 @@ export const COMPACT_OUTPUT = {
 };
 
 /** The action parameter values, in lifecycle order. */
-export const COMPACT_ACTIONS = ["offer", "apply", "status", "commit", "cancel"];
+export const COMPACT_ACTIONS = ["offer", "apply", "status", "commit", "cancel", "handoff"];
 
 /**
  * Build the tool definition bound to one engine.
@@ -64,11 +65,11 @@ export function defineCompactTool(engine) {
         type: "string",
         required: true,
         enum: COMPACT_ACTIONS,
-        description: "offer | apply | status | commit | cancel. offer lists candidates, apply starts one background summary, status reads it, commit schedules the checkpoint for the next safe boundary, cancel abandons an uncommitted preparation."
+        description: "offer | apply | status | commit | cancel | handoff. offer lists candidates, apply starts one background summary, status reads it, commit schedules the checkpoint for the next safe boundary, cancel abandons an uncommitted preparation. handoff is the one-call stage boundary: plan the whole-prefix hard cut, summarize in the background, auto-queue for the next safe boundary."
       },
       request_id: {
         type: "string",
-        description: "apply only. Any stable id you generate for this intent (a uuid, or a short word plus a counter). Reusing it on a retry returns the SAME job instead of starting a second one."
+        description: "apply only, and required for handoff. Any stable id you generate for this intent (a uuid, or a short word plus a counter). Reusing it on a retry returns the SAME job instead of starting a second one."
       },
       candidate_id: {
         type: "string",
@@ -76,13 +77,13 @@ export function defineCompactTool(engine) {
       },
       target_summary_tokens: {
         type: "integer",
-        description: "apply only. Desired summary length in tokens. Must lie inside the budget window offer reports for that candidate; a value outside it is refused, never silently clamped. Omitted means the engine default (also reported by offer)."
+        description: "apply and handoff. Desired summary length in tokens. For apply it must lie inside the budget window offer reports for that candidate; for handoff it must lie inside the engine window (min-max published by offer). A value outside it is refused, never silently clamped. Omitted means the engine default."
       },
       emphasis: {
         type: "object",
         additionalProperties: false,
         description:
-          "apply only, optional. What this checkpoint should emphasise. Every item is a short phrase (<=120 chars); the whole object is <=400 chars. A phrase that tries to override an engine rule (drop the verbatim-anchor section, call a tool, change the checkpoint language, invent facts) is REFUSED, not ignored.",
+          "apply and handoff, optional. What this checkpoint should emphasise. Every item is a short phrase (<=120 chars); the whole object is <=400 chars. A phrase that tries to override an engine rule (drop the verbatim-anchor section, call a tool, change the checkpoint language, invent facts) is REFUSED, not ignored.",
         properties: {
           focus: {
             type: "array",
@@ -110,7 +111,7 @@ export function defineCompactTool(engine) {
     execute: (args, exec) => engine.lcmCompact(args, exec),
     presentCall: (args) => ({
       card: "generic",
-      title: args.action === "offer" ? "Offer compaction candidates" : "Model-requested compaction: " + String(args.action),
+      title: args.action === "offer" ? "Offer compaction candidates" : args.action === "handoff" ? "Stage handoff (hard cut)" : "Model-requested compaction: " + String(args.action),
       kind: args.action === "offer" || args.action === "status" ? "read" : "write",
       rawInput: [args.action, args.candidate_id, args.job_id].filter((part) => part !== undefined && part !== null && part !== "").join(" ")
     })
@@ -160,6 +161,7 @@ export function renderOffer(payload) {
 /** One readable line for a job state, plus the fields the model may act on. */
 export function renderJob(payload) {
   const parts = ["lcm_compact: " + payload.state];
+  if (payload.kind !== undefined) parts.push("kind=" + payload.kind);
   if (payload.job_id !== undefined) parts.push("job_id=" + payload.job_id);
   if (payload.span !== undefined) parts.push("seqs " + payload.span.start + "-" + payload.span.end + " (" + payload.span.nodes + " nodes)");
   if (payload.span_tokens !== undefined) parts.push("span ~" + payload.span_tokens + " tokens");
@@ -181,7 +183,7 @@ export function renderJob(payload) {
   const out = { state: payload.state, text };
   // `emphasis` is the FINGERPRINT (`{ present, chars, sha256 }`), never the prose: the
   // tool echoes back what it accepted, and the model already knows what it asked for.
-  for (const key of ["job_id", "request_id", "candidate_id", "span", "span_tokens", "target_summary_tokens", "summary_tokens", "framed_tokens", "estimated_reclaim", "reclaimed_tokens", "target_met", "emphasis", "error", "reason_code", "decision_tag", "job_tag", "session_tag", "pre_estimate_tokens", "post_estimate_tokens", "surface_unchanged", "reusable_prepared"]) {
+  for (const key of ["job_id", "request_id", "candidate_id", "kind", "span", "span_tokens", "target_summary_tokens", "summary_tokens", "framed_tokens", "estimated_reclaim", "reclaimed_tokens", "target_met", "emphasis", "error", "reason_code", "decision_tag", "job_tag", "session_tag", "pre_estimate_tokens", "post_estimate_tokens", "surface_unchanged", "reusable_prepared"]) {
     if (payload[key] !== undefined) out[key] = payload[key];
   }
   return out;
