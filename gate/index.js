@@ -56,7 +56,7 @@
  * @module dsh-lcm/gate
  */
 import z from "@deepseek-ai/schemastery";
-import { presetUsesLcm } from "../src/live.js";
+import { presetUsesLcm } from "../src/preset-selection.js";
 
 /** The stock engine this gate evicts from every preset compaction group. */
 const DSH_COMPACTION_BASIC_PACKAGE = "@deepseek-ai/dsh-compaction-basic";

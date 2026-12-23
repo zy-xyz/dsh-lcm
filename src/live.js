@@ -20,16 +20,11 @@
  * @module dsh-lcm/live
  */
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
 import { appendLog } from "./log-store.js";
-
-/** Where the panel's edits are persisted. */
-function overlayPath() {
-  const home = process.env.DSH_HOME ?? path.join(os.homedir(), ".dsh");
-  return path.join(home, "lcm-live.json");
-}
+import { enabledPresetIds, normalizePresetIds, overlayPath, readOverlayFile } from "./preset-selection.js";
+export { enabledPresetIds, presetUsesLcm } from "./preset-selection.js";
 
 /**
  * 面板可以修改的每一项配置。
@@ -679,19 +674,7 @@ const consumers = new Map();
  * @returns the stored `{ compaction?, vector? }` object, or an empty one.
  */
 export function readOverlay() {
-  let raw;
-  try {
-    raw = fs.readFileSync(overlayPath(), "utf8");
-  } catch {
-    return {};
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return {};
-  }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const parsed = readOverlayFile();
   const out = {};
   for (const surface of ["compaction", "vector", "presets"]) {
     const slice = parsed[surface];
@@ -700,9 +683,10 @@ export function readOverlay() {
     for (const [key, value] of Object.entries(slice)) {
       const entry = BY_KEY.get(key);
       if (entry === undefined || entry.surface !== surface) continue;
-      if (key === "enabledPresetIds" && value !== null &&
-          (!Array.isArray(value) || value.some((id) => typeof id !== "string" || id.trim() === ""))) continue;
-      clean[key] = key === "enabledPresetIds" ? normalizePresetIds(value) : value;
+      if (key === "enabledPresetIds") {
+        const selection = enabledPresetIds(parsed);
+        if (selection !== null || value === null) clean[key] = selection;
+      } else clean[key] = value;
     }
     if (Object.keys(clean).length > 0) out[surface] = clean;
   }
@@ -716,23 +700,6 @@ export function readOverlay() {
  */
 export function overlayFor(surface) {
   return readOverlay()[surface] ?? {};
-}
-
-function normalizePresetIds(value) {
-  if (value === null) return null;
-  if (!Array.isArray(value) || value.some((id) => typeof id !== "string" || id.trim() === "")) {
-    throw new Error("lcm live config: enabledPresetIds must be null or an array of non-empty preset IDs");
-  }
-  return [...new Set(value)];
-}
-
-/** null preserves the historical all-presets behavior; [] opts every preset out. */
-export function enabledPresetIds() {
-  return overlayFor("presets").enabledPresetIds ?? null;
-}
-
-export function presetUsesLcm(id, selection = enabledPresetIds()) {
-  return selection === null || (typeof id === "string" && selection.includes(id));
 }
 
 /**

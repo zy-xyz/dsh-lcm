@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.43.18 — 2026-12-23 — desktop upgrade compatibility
+
+- Load preset selection independently so an older cached live configuration module cannot prevent the compaction gate from starting during an update.
+- Preserve existing preset choices and the live configuration API.
+
 ## 0.43.17 — 2026-12-23 — resilient compaction boundaries and balanced checkpoints
 
 - Fix manual `/compact` background jobs so ready batches publish only at an idle-safe boundary with durable failure handling.

@@ -299,6 +299,23 @@ test("middleware is a no-op when ctx.on is absent, and the gate still provides",
   apply({});
 });
 
+test("a reloaded gate works with the pre-selection live module still cached", async (t) => {
+  const { registerHooks } = await import("node:module");
+  if (!registerHooks) return t.skip("requires synchronous module hooks");
+  const live = new URL("../src/live.js", import.meta.url).href;
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      const resolved = next(specifier, context);
+      return resolved.url === live ? { url: "data:text/javascript,export const readOverlay = () => ({})", shortCircuit: true } : resolved;
+    }
+  });
+  t.after(() => hook.deregister());
+  const gate = await import("../gate/index.js?upgrade-from-0.43.15");
+  const { ctx, listeners } = fakeCtx();
+  gate.apply(ctx);
+  assert.ok(listeners.some((row) => row.event === "internal/config"));
+});
+
 test("middleware filters by preset ID and repeated loads never double-rewrite", async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "lcm-gate-preset-test-"));
   const previousHome = process.env.DSH_HOME;
