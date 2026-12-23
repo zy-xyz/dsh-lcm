@@ -95,7 +95,7 @@ async function prepareOne(w) {
 function markers(session) {
   return session.log.filter((e) => e.type === "compaction/summary")
     .map((e) => (e.data?.summary ?? []).map((b) => b?.text ?? "").join("\n"))
-    .map((t) => t.split("\n").map((p) => p.trim()).find((p) => p.startsWith("自动压缩进度")))
+    .map((t) => t.split("\n").map((p) => p.trim()).find((p) => /^(?:自动|手动|主动)压缩进度/u.test(p)))
     .filter(Boolean);
 }
 
@@ -207,6 +207,7 @@ test("T56-4 the proactive multi-job marker renders ledger done/estimate, not 1/�
   await w.engine._commitProactive(w.agent, undefined, "current-turn");
   const marker = markers(w.session).at(-1);
   assert.notEqual(marker, null, "the proactive checkpoint carries the marker");
+  assert.match(marker, /^主动压缩进度/u);
   const n = numbers(marker);
   assert.equal(n.done, 1, "one ledger job committed");
   assert.equal(n.estimate, 1, "one ledger job existed");

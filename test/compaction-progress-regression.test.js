@@ -86,6 +86,10 @@ function world({ turns = 12, id, extraConfig = {} } = {}) {
 /** One prepared body queued on the job, with the transport already settled. */
 async function prepareOne(w) {
   await w.engine.compactIfNeeded(w.agent, "pressure", undefined);
+  return awaitPreparedBatch(w);
+}
+
+async function awaitPreparedBatch(w) {
   for (let spin = 0; spin < 600 && w.engine.backgroundJobs.get(w.session.id)?.atomicBatch === undefined; spin += 1) {
     if (!w.engine.backgroundJobs.has(w.session.id)) break;
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -102,7 +106,7 @@ function summaryTexts(session) {
 }
 
 function markerOf(text) {
-  const line = text.split("\n").map((p) => p.trim()).find((p) => p.startsWith("自动压缩进度") || p.startsWith("手动压缩进度"));
+  const line = text.split("\n").map((p) => p.trim()).find((p) => p.startsWith("主动压缩进度") || p.startsWith("自动压缩进度") || p.startsWith("手动压缩进度"));
   return line ?? null;
 }
 
@@ -120,9 +124,25 @@ test("T53-1 a boundary commit's checkpoints carry the 自动压缩进度 marker 
   const texts = summaryTexts(w.session);
   const withMarker = texts.map(markerOf).filter(Boolean);
   assert.ok(withMarker.length >= 1, "the compaction/summary carries the marker: " + JSON.stringify(texts));
+  assert.match(withMarker.at(-1), /^自动压缩进度/u);
   const done = /已压 (\d+)\/约(\d+) 片/u.exec(withMarker.at(-1));
   assert.notEqual(done, null, "the committed-leaf figures are on the line");
   assert.equal(Number(done[1]), leaves, "done counts the committed batch exactly");
+});
+
+test("a manual batch published at idle keeps its manual label", { skip }, async () => {
+  const w = world({ extraConfig: { auto: false } });
+  w.session.append("turn/end", { turn: 12 });
+  const receipt = await w.engine.requestBackgroundCompaction(w.agent, undefined, "manual-progress");
+  assert.equal(receipt.accepted, true);
+  await awaitPreparedBatch(w);
+  await w.engine._commitBackgroundAtBoundary(w.agent, undefined, null);
+  const texts = summaryTexts(w.session);
+  assert.ok(texts.length > 0);
+  for (const text of texts) {
+    assert.ok(text.includes("手动 /compact: 将"));
+    assert.match(markerOf(text), /^手动压缩进度/u);
+  }
 });
 
 test("T53-2 two rounds commit cumulatively and a prepared body never counts as done", { skip }, async () => {
@@ -234,6 +254,8 @@ test("T53-5 the proactive commit path reports its commit through the same marker
   const texts = summaryTexts(w.session);
   const withMarker = texts.map(markerOf).filter(Boolean);
   assert.ok(withMarker.length >= 1, "the proactive fold carries the marker: " + JSON.stringify(texts.map(x => x.slice(0, 60))));
+  assert.match(withMarker.at(-1), /^主动压缩进度/u);
+  assert.match(texts.at(-1), /主动压缩: 将/u);
   const landedSummary = w.session.log.filter((event) => event.type === "compaction/summary").at(-1);
   const replacement = w.session.log.find((event) => event.type === "user/message"
     && event.data?.source?.kind === "compact-checkpoint"
@@ -256,8 +278,9 @@ test("T53-6 the parser reads the extended marker with a prepared clause", { skip
   const end = client.indexOf("}", firstEnd) + 1;
   const factory = new Function("text",
     'const PROGRESS_PREFIX_AUTO = "自动压缩进度";\n' +
+    'const PROGRESS_PREFIX_PROACTIVE = "主动压缩进度";\n' +
     'const PROGRESS_PREFIX = "手动压缩进度";\n' +
-    'const PROGRESS_PREFIXES = [PROGRESS_PREFIX_AUTO, PROGRESS_PREFIX];\n' +
+    'const PROGRESS_PREFIXES = [PROGRESS_PREFIX_AUTO, PROGRESS_PREFIX_PROACTIVE, PROGRESS_PREFIX];\n' +
     client.slice(start, end) + "\nreturn parseCompactionProgress(text);");
   const extended = "自动压缩进度：已压 3/约8 片（另有 2 片已准备）；累计用时 45s；累计回收 ~26000 tokens；剩余原文保留。";
   const parsed = factory(extended);

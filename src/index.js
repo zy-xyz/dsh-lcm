@@ -42,7 +42,7 @@ import { ProactiveCompaction, ProactiveError, proactiveRoot } from "./proactive.
 import { EmphasisError } from "./emphasis.js";
 import { defineCompactTool, renderJob, renderOffer } from "./proactive-tool.js";
 import { consume as consumeNotice, hydrateFromDurableRows, newNoticeState, noticeText, shouldNotice } from "./pressure-notice.js";
-import { HANDOFF_SKELETON, SUMMARY_SKELETON, buildHandoffInstruction, isEngineNoticeMessage, maxAbsorbedDepth, summarizeLeaf } from "./summarize.js";
+import { ANCHOR_ONLY_SUFFIX, splitCheckpoint, HANDOFF_SKELETON, SUMMARY_SKELETON, buildHandoffInstruction, isEngineNoticeMessage, maxAbsorbedDepth, summarizeLeaf } from "./summarize.js";
 import { HOT_KEYS, hotKeysFor, overlayFor, registerLiveConsumer } from "./live.js";
 import { isCheckpoint, sessionFiles } from "./insight.js";
 import { nightlyDelayMs, nightlyOptions, selectIdleSessions } from "./nightly.js";
@@ -354,7 +354,7 @@ function truncateToBudget(text, limit) {
   // still told the reader the tail had been cut deterministically. A warning that
   // fires when nothing happened is worse than no warning — it teaches the reader to
   // ignore it on the run where it is true.
-  if (estimateEntryTokens(text) <= available) return text;
+  if (estimateEntryTokens(text) <= limit) return text;
   const lines = text.split("\n");
   const kept = [];
   let used = 0;
@@ -391,34 +391,7 @@ function headerTokens(prepared, bodyTokens) {
   );
 }
 
-/**
- * The deterministic rung: build a checkpoint body from the span itself, no model.
- *
- * lcm-x's level 3 is "deterministic truncation — no LLM, guaranteed convergence",
- * and its ladder reaches it whenever the model produces nothing usable - an empty
- * answer included. Ours only reached a degraded result on the too-long path and
- * threw on the empty path, so a reasoning-only response failed the compaction.
- *
- * The body keeps the message bodies verbatim in order, cut to the budget at a line
- * boundary. It is a worse summary than the model's and it is honest about that:
- * the header says so, and the pointer line still tells the agent how to read the
- * original. Degraded coverage beats no coverage, which is the whole point of the
- * rung.
- * @param prepared - the priced span snapshot.
- * @param budgetTokens - target size for the body.
- * @returns a checkpoint body that always fits and is never empty.
- */
-const summaryTextOf = (result) => (result?.summary ?? []).map((block) => block?.text ?? "").join("\n");
-// A section that carries no (seq N) is the same dead end as no section at all:
-// the reader can see the words but cannot page back to the event they came from.
-const hasAnchorPointer = (text) => /\(seq \d+\)/.test(String(text ?? ""));
-// Measured failure this suffix answers: the model answered in the host's own
-// prose format ("## Primary Request Intent"), so attributeAnchorPointers matched
-// nothing and the checkpoint carried no (seq N) at all — 1 849 nodes / 533 961
-// tokens became 7 947 chars with zero pointers; 35 nodes / 24 125 tokens became
-// one 403-char sentence. A checkpoint with no pointer is a dead end: lcm_search
-// is the only route back and the reader has no reason to take it.
-const ANCHOR_ONLY_SUFFIX = "你上一次的回答没有「## 逐字锚点」一节，压缩后的正文里没有任何 (seq N) 指针，恢复不了原文。请重写：第一节必须是「## 逐字锚点」，每行一条，逐字抄写 span 里出现过的原样字面串（文件路径、命令、URL、错误串、ID/uuid、函数名、变量名、键名、数值阈值、人名、地名、机构名、产品名、型号、每个数字连同单位），不写成句子、不翻译、不改大小写。锚点太多就合并重复项，不要省略整节。";
+const hasAnchorPointer = (text) => /\(seq \d+\)/u.test(text);
 
 /**
  * The smallest summary target this engine can honour for ONE job.
@@ -433,26 +406,16 @@ const ANCHOR_ONLY_SUFFIX = "你上一次的回答没有「## 逐字锚点」一�
  */
 export const MIN_SUMMARY_TARGET_TOKENS = 64;
 
-function deterministicCheckpoint(prepared, budgetTokens) {
-  const header = [
-    "## 逐字锚点",
-    "[deterministic: span words, cut to fit]"
-  ];
-  let used = estimateEntryTokens(header.join("\n"));
-  const cap = Math.max(MIN_SUMMARY_TARGET_TOKENS, budgetTokens);
+// Keep the index budget independent of the status line and omission notice.
+function deterministicCheckpoint(prepared, budgetTokens, summaryAvailable = false) {
+  const header = summaryAvailable
+    ? ["## 逐字锚点", "[DETERMINISTIC anchor index]"]
+    : ["## 摘要状态", "[无语义摘要；原文保留。]", "## 逐字锚点"];
   const seqs = prepared.shadowedSeqs;
-  // Room kept back for the omission note. The note is the difference between a
-  // degraded checkpoint and a lying one: without it the body claims a span it does
-  // not carry, and the agent reads on believing it has the context.
-  const footerReserve = 56;
-  const bodyCap = Math.max(32, cap - footerReserve);
-  // Fair share per node. Measured bug: one large event (a long assistant message)
-  // consumed the entire budget on its own, so a 28-node span produced anchors from
-  // node 1 only and no marker saying so — 39 of 49 fallbacks on disk dropped more
-  // than half their span silently, and one carried 1 of 28 nodes.
-  const share = Math.max(24, Math.floor(bodyCap / Math.max(1, seqs.length)));
+  const share = Math.max(16, Math.floor(budgetTokens / Math.max(1, seqs.length)));
   const dropped = [];
   const anchors = [];
+  let used = 0;
   for (const seq of seqs) {
     const event = resolveEventAt(prepared.session, seq);
     if (event === undefined) {
@@ -468,23 +431,25 @@ function deterministicCheckpoint(prepared, budgetTokens) {
       continue;
     }
     const rendered = renderEventBody(prepared.session, event);
-    let nodeCost = 0;
+    const body = String(rendered?.body ?? "");
+    // Nested checkpoints otherwise repeat the wrapper and bury the state.
+    const nested = isCheckpointSource(derivedForFilter?.source) || body.includes("<compacted-checkpoint>");
+    const source = nested ? splitCheckpoint(body).prose : body;
+    const line = source.split("\n").map((part) => part.trim()).find((part) => part &&
+      !/^(?:This is an automatically generated checkpoint|RECALL:|<\/?compacted-checkpoint>|自动压缩:|手动 \/compact:|主动压缩:|尾部原文保留:|#{1,6}\s|\[lcm |\[deterministic|\[reasoning\]|\[tool-call )/iu.test(part));
     let wrote = false;
-    for (const line of String(rendered?.body ?? "").split("\n")) {
-      const trimmed = line.trim();
-      if (trimmed.length === 0) continue;
-      const cost = estimateEntryTokens(trimmed) + 1;
-      // A node's FIRST line outranks its fair share. An even split alone can leave
-      // the body empty while the budget could still have held a dozen nodes:
-      // measured, 40 nodes of ~100 tokens each against an 844-token body cap carried
-      // ZERO, because 844/40 floored to a 24-token share and nothing ever fit.
-      const overShare = nodeCost + cost > share;
-      if (used + cost > bodyCap) break;
-      if (overShare && wrote) break;
-      anchors.push(`(seq ${seq}) ${trimmed}`);
-      nodeCost += cost;
-      used += cost;
-      wrote = true;
+    if (line && used < budgetTokens) {
+      const prefix = `(seq ${seq}) `;
+      const room = Math.min(budgetTokens - used, share);
+      let excerpt = line.slice(0, room * 4);
+      while (excerpt && estimateEntryTokens(prefix + excerpt + "\n") > room) {
+        excerpt = excerpt.slice(0, Math.floor(excerpt.length * 0.8));
+      }
+      if (excerpt) {
+        anchors.push(prefix + excerpt);
+        used += estimateEntryTokens(prefix + excerpt + "\n");
+        wrote = true;
+      }
     }
     if (!wrote) dropped.push(seq);
   }
@@ -496,7 +461,7 @@ function deterministicCheckpoint(prepared, budgetTokens) {
     const first = dropped[0];
     const last = dropped[dropped.length - 1];
     const where = dropped.length === 1 ? `seq ${first}` : `seqs ${first}-${last}`;
-    lines.push(`[deterministic: ${dropped.length} of ${seqs.length} nodes are NOT carried below (${where}). Nothing is lost — the log is append-only: restore with lcm_expand, or find it with lcm_search.]`);
+    lines.push(`[truncated: ${dropped.length} of ${seqs.length} nodes NOT carried below (${where}); restore via lcm_expand.]`);
   }
   lines.push(...anchors);
   return lines.join("\n");
@@ -530,7 +495,7 @@ function hardShrinkConstraint(writtenTokens, limitTokens, skeleton = SUMMARY_SKE
   return [
     `HARD CONSTRAINT — the previous attempt was rejected: it produced a summary LONGER than the span it replaced (${writtenTokens} estimated tokens against ${limitTokens}).`,
     `The summary body MUST be shorter than ${limitTokens} tokens. That is a hard upper bound, not a target.`,
-    `Cut narrative prose, restated tool output, and repeated explanation. Do NOT shorten the "${anchorSection}" list to save room — merge duplicate anchors instead, and keep every anchor you listed.`,
+    `Keep the "${anchorSection}" index within its budget. First merge duplicate anchors and remove low-priority ones, then shorten repeated prose.`,
     `Every state section below (${stateHeadings.join(" / ")}) must still carry content: shorten their sentences, never drop or empty a section.`
   ].join("\n");
 }
@@ -1714,29 +1679,20 @@ export class LcmCompactionEngine extends CompactionEngine {
       // name the number in force or an operator judging "could this have been cut
       // off?" reads the wrong one.
       sentCeiling = result.maxTokens ?? requestCeilingTokens(budget);
-        // A checkpoint with no (seq N) is a dead end. Retry once demanding the
-        // anchor section; if the model still writes prose, fall through to the
-        // deterministic index, which carries every node and says so.
-        // A short span is expandable node by node from the header alone; a long one
-        // is not, so the pointer requirement only binds where it matters.
-        if ((prepared.shadowedTokenCount ?? 0) >= 4096 && !hasAnchorPointer(summaryTextOf(result))) {
-          engineDebug(this.config, 'summarize produced no (seq N) pointer; retrying with anchor-only instruction span=' + prepared.shadowedSeqs.length);
-          result = await summarizeLeaf(this.ctx, this.config, prepared, agent, budget, signal, ANCHOR_ONLY_SUFFIX, handoffInstruction, options?.emphasis);
-          sentCeiling = result.maxTokens ?? sentCeiling;
-          if (!hasAnchorPointer(summaryTextOf(result))) {
-            // Keep the prose AND guarantee a route back. Measured on disk, a
-            // model answering in the host format (## Primary Request Intent)
-            // left 1 849 nodes / 533 961 tokens as 7 947 characters with zero
-            // (seq N): the words survived, the ability to page back did not.
-            // The index goes FIRST because the truncation rung below keeps
-            // the head of the body.
-            const indexBudget = Math.max(96, Math.floor(budget / 2));
-            const index = `[DETERMINISTIC anchor index: the model prose below carried no (seq N) pointer]\n${truncateToBudget(deterministicCheckpoint(prepared, indexBudget), indexBudget)}`;
-            const proseBudget = Math.max(0, (limit > 0 ? limit : budget + indexBudget) - headerTokens(prepared, indexBudget) - estimateEntryTokens(index));
-            const prose = truncateToBudget(summaryBodyOf(result), proseBudget);
-            result = { ...result, summary: [{ type: "text", text: prose.length > 0 ? index + "\n\n" + prose : index }] };
-          }
+      // Repair the index independently. A second response must never replace valid prose.
+      const original = splitCheckpoint(summaryBodyOf(result));
+      if (this.config.anchorPointers !== false && prepared.shadowedTokenCount >= 4096 && !hasAnchorPointer(original.anchors)) {
+        let index = "";
+        try {
+          const repair = await summarizeLeaf(this.ctx, this.config, prepared, agent, budget, signal, ANCHOR_ONLY_SUFFIX, handoffInstruction, options?.emphasis);
+          index = splitCheckpoint(summaryBodyOf(repair)).anchors;
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (error?.code !== "SUMMARY_EMPTY" && error?.code !== "MAX_TOKENS") throw error;
         }
+        if (!hasAnchorPointer(index)) index = deterministicCheckpoint(prepared, Math.floor(budget * 0.2), true);
+        result = { ...result, summary: [{ type: "text", text: `${index}\n\n## 摘要正文\n${original.prose}` }] };
+      }
     } catch (error) {
       // Two codes are summariser OUTCOMES rather than transport failures: an empty
       // response and a response cut at the provider's cap. A rate limit, a timeout
@@ -1767,7 +1723,8 @@ export class LcmCompactionEngine extends CompactionEngine {
       // not claim authorship. No ceiling is recorded: no call produced this body.
       identity = resolveSummarizationTarget(this.config, agent);
       const headroom = Math.max(32, limit - headerTokens(prepared, budget));
-      const fallback = truncateToBudget(deterministicCheckpoint(prepared, budget), headroom);
+      const fallbackBudget = Math.min(headroom, Math.floor(budget * 0.2));
+      const fallback = truncateToBudget(deterministicCheckpoint(prepared, fallbackBudget), headroom);
       engineDebug(this.config, `summarize escalated to deterministic body after empty responses tokens=${estimateEntryTokens(fallback)} shadowed=${limit}`);
       result = { summary: [{ type: "text", text: fallback }] };
     }
@@ -1799,11 +1756,11 @@ export class LcmCompactionEngine extends CompactionEngine {
         // guaranteed convergence", and its invariant is to prefer degraded
         // coverage over failure. Our previous behaviour threw SUMMARY_NOT_SHRINKING
         // here, which turned "the model wrote too much" into "the compaction fails"
-        // and repeated on every step. The anchor section is emitted FIRST precisely
-        // so that truncation costs the narrative and keeps the pointers.
+        // and repeated on every step. Keep narrative ahead of the index when cutting.
         // The checkpoint header below is prepended to this body, so the body must
         // leave room for it or the entry lands over the bound again.
-        text = truncateToBudget(text, Math.max(32, limit - headerTokens(prepared, tokens)));
+        const { anchors, prose } = splitCheckpoint(text);
+        text = truncateToBudget(anchors && prose ? `${prose}\n${anchors}` : text, Math.max(32, limit - headerTokens(prepared, tokens)));
         tokens = estimateEntryTokens(text);
         engineDebug(this.config, `summarize escalated to deterministic truncation tokens=${tokens} shadowed=${limit} (degraded coverage, not a failure)`);
       } else {
@@ -2395,7 +2352,7 @@ export class LcmCompactionEngine extends CompactionEngine {
           const framed = framedTokens ?? compiled?.stats?.tokens ?? 0;
           heuristic[index] = Math.max(0, (prepared.shadowedTokenCount ?? 0) - framed);
           const running = heuristic.slice(0, index + 1).reduce((sum, value) => sum + value, 0);
-          return "自动压缩进度：已压 " + (job.commits + index + 1) + "/约" + (job.commits + batch.bodies.length) + " 片；累计回收 ~" + (job.reclaimedHeuristic + running) + " tokens（估算）；剩余原文保留。";
+          return (job.manual ? "手动压缩进度：已压 " : "自动压缩进度：已压 ") + (job.commits + index + 1) + "/约" + (job.commits + batch.bodies.length) + " 片；累计回收 ~" + (job.reclaimedHeuristic + running) + " tokens（估算）；剩余原文保留。";
         }
       }));
       const results = await commitBatchSurface(this.regionDependencies(), session, agent, {
@@ -2403,6 +2360,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       }, {
         owner: owner === "idle-safe" ? null : "current-turn", signal,
         sourceCommandId: job.manual === true ? job.sourceCommandId : undefined,
+        progressMode: job.manual ? "manual" : "auto",
         flush: async () => { await this.ctx.sessions.flush(session); }
       });
       const after = this.ctx.tokenMeter.measure(session).totalTokens;
@@ -2447,15 +2405,13 @@ export class LcmCompactionEngine extends CompactionEngine {
       } else {
         const identityReason = atomicBatchIdentityReason(error);
         if (identityReason !== undefined) {
-          if (job.manual === true && identityReason === "source-plan") {
-            // New conversation events may legitimately change how the planner
-            // groups the old prefix while an active-turn preparation is running.
-            // Keep the manual request alive, discard only this stale plan and
-            // prepare against the current idle surface instead of terminally
-            // failing a command whose summary work itself succeeded.
+          if (identityReason === "source-plan") {
+            // Retention moved. Let the next pass plan again, preserving the command
+            // and validating cached bodies against the new ranges before reuse.
             job.atomicBatch = undefined;
-            this.logCompaction(session, "compaction/background", "warn", "manual batch replanned after source identity changed", {
-              mode: "manual", phase: "replanned", sourceCommandId: job.sourceCommandId, identityReason
+            this.logCompaction(session, "compaction/background", "warn", "discarded stale batch plan before publication", {
+              mode: job.manual === true ? "manual" : "background", phase: "replanned", identityReason, surfaceUnchanged: true,
+              ...(job.manual === true ? { sourceCommandId: job.sourceCommandId } : {})
             });
             return null;
           }
@@ -2686,6 +2642,8 @@ export class LcmCompactionEngine extends CompactionEngine {
     const floor = this.pendingFloors?.get(agent.session.id)?.floorTokens;
     let result = null;
     const identity = this.proactiveIdentity(agent);
+    let committed = 0;
+    let reclaimed = 0;
     for (let index = 0; index < jobs.length; index += 1) {
       const job = jobs[index];
       // IDENTITY AT THE BOUNDARY, before any transaction: the route or the knobs may
@@ -2712,6 +2670,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         result = await this.compactRegion(job.start, job.end, agent, signal, job.compiled, {
           owner,
           handoff: job.kind === "handoff",
+          progressMode: "proactive",
           // The body was written before this transaction; only ITS span must be
           // unchanged, exactly like the background commit and the parallel batch.
           stability: "selected-span",
@@ -2725,8 +2684,8 @@ export class LcmCompactionEngine extends CompactionEngine {
           progress: (prepared, compiled, framedTokens) => {
             const replacement = framedTokens ?? compiled?.stats?.tokens ?? 0;
             job.pendingHeuristic = Math.max(0, (prepared.shadowedTokenCount ?? 0) - replacement);
-            const committedSoFar = jobs.slice(0, index).length;
-            return `自动压缩进度：已压 ${committedSoFar + 1}/约${jobs.length} 片；累计回收 ~${job.pendingHeuristic} tokens（估算）；剩余原文保留。`;
+            const cumulative = reclaimed + job.pendingHeuristic;
+            return `主动压缩进度：已压 ${committed + 1}/约${jobs.length} 片；累计回收 ~${cumulative} tokens（估算）；剩余原文保留。`;
           },
           // ALWAYS flush, whichever owner shape this boundary uses. The idle gate used to
           // be the only caller that flushed, so a body committed at the pre-step boundary
@@ -2737,13 +2696,19 @@ export class LcmCompactionEngine extends CompactionEngine {
         const after = this.ctx.tokenMeter.measure(agent.session).totalTokens;
         const net = Math.max(0, before - after);
         proactive.settleCommit(agent.session.id, job.id, { net, framed: job.framed });
+        committed += 1;
+        reclaimed += job.pendingHeuristic ?? 0;
         engineDebug(this.config, `model-requested commit folded ${net} tokens (seqs ${job.start}-${job.end})`);
       } catch (error) {
         // A model-requested commit that fails must not break the turn: it is an
         // ordinary compaction outcome, reported through the job's state. The later
         // spans are independent, so they still get their chance.
-        proactive.settleCommit(agent.session.id, job.id, { error });
-        engineDebug(this.config, `model-requested commit failed [${classifyCompactionFailure(error).layer}]: ${describeError(error)}`);
+        const settled = proactive.settleCommit(agent.session.id, job.id, { error });
+        if (settled?.state === "stale") {
+          engineDebug(this.config, `model-requested body stale at boundary: ${describeError(error)}`);
+        } else {
+          engineDebug(this.config, `model-requested commit failed [${classifyCompactionFailure(error).layer}]: ${describeError(error)}`);
+        }
         if (error?.code === "persistence" || error?.cause?.code === "persistence") {
           // FAIL-CLOSED: this loop used to CONTINUE to the next body after a durability
           // failure, so two checkpoint folds could pile up in memory with neither on disk.
@@ -3465,6 +3430,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         // `null` also states that constraint. At a step boundary the turn IS open,
         // so the caller passes `"current-turn"` and the same transaction runs there.
         owner,
+        progressMode: job.manual ? "manual" : "auto",
         // The body was generated before this transaction; only THIS span must be
         // unchanged, not the whole surface.
         stability: "selected-span",
@@ -3497,7 +3463,7 @@ export class LcmCompactionEngine extends CompactionEngine {
           // the in-flight leaf is counted exactly once as the numerator, never again
           // as “另有已准备”. A failed commit still never credits commits.
           const preparedOthers = Math.max(0, job.entries.size - (job.entries.has(entry.key) ? 1 : 0));
-          return `自动压缩进度：已压 ${job.commits + 1}/约${job.commits + 1 + preparedOthers} 片（另有 ${preparedOthers} 片已准备）；累计回收 ~${job.reclaimedHeuristic + job.pendingHeuristic} tokens（估算）；剩余原文保留。`;
+          return `${job.manual ? "手动" : "自动"}压缩进度：已压 ${job.commits + 1}/约${job.commits + 1 + preparedOthers} 片（另有 ${preparedOthers} 片已准备）；累计回收 ~${job.reclaimedHeuristic + job.pendingHeuristic} tokens（估算）；剩余原文保留。`;
         },
         // Persist before the job reports progress        },
         // Persist before the job reports progress: a checkpoint that is not durable
@@ -4903,6 +4869,7 @@ export class LcmCompactionEngine extends CompactionEngine {
           const results = await commitBatchSurface(this.regionDependencies(), agent.session, agent, { plan, bodies: framedBodies, identity }, {
             owner: "current-turn",
             signal,
+            progressMode: limits.commitOptions?.progressMode,
             ...flush === undefined ? {} : { flush }
           });
           committedInMemory = true;
@@ -5328,6 +5295,7 @@ export class LcmCompactionEngine extends CompactionEngine {
           // with the command that asked for it, and each commit is flushed.
           const commitOptions = () => ({
             owner: null,
+            progressMode: "manual",
             ...sourceCommandId === undefined ? {} : { sourceCommandId },
             flush: async () => {
               await this.ctx.sessions.flush(agent.session);
@@ -5475,6 +5443,7 @@ export class LcmCompactionEngine extends CompactionEngine {
               owned,
               {
                 owner: null,
+                progressMode: "manual",
                 stability: "selected-span",
                 ...progress === undefined ? {} : { progress: progress(1) },
                 ...sourceCommandId === undefined ? {} : { sourceCommandId },

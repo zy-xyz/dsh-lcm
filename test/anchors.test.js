@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { resolveConfig } from "../src/config.js";
+import { estimateEntryTokens } from "../src/compiler.js";
 import { LcmCompactionEngine } from "../src/index.js";
 import { attributeAnchorPointers, summarizeLeaf } from "../src/summarize.js";
 
@@ -133,6 +134,16 @@ test("the anchor section stops at its 120-line bound, keeping the verified ones"
   assert.equal(lines.at(-1), "- 把结论写进报告", "the sections after the list are untouched");
 });
 
+test("an explicit token budget caps anchors without touching narrative sections", () => {
+  const probes = Array.from({ length: 100 }, (_, index) => "budget_probe_" + String(index).padStart(3, "0"));
+  const session = sessionOf(probes);
+  const summary = ["## 逐字锚点", ...probes.map((probe) => "- " + probe), "", "## 摘要", "- 保留叙述正文"].join("\n");
+  const out = attributeAnchorPointers(summary, session, session.events.map((event) => event.seq), 64);
+  const anchorRows = out.split("\n").filter((line) => line.startsWith("- budget_probe_"));
+  assert.ok(estimateEntryTokens(anchorRows.join("\n")) <= 64, "the attributed anchors fit their separate budget");
+  assert.match(out, /逐字锚点已截断/u, "dropped search strings are disclosed");
+  assert.match(out, /## 摘要\n- 保留叙述正文/u, "narrative after the index is unchanged");
+});
 test("a line holding only a backtick, and a copied section heading, are dropped", () => {
   const session = sessionOf([
     "这里有一个 ` 反引号",

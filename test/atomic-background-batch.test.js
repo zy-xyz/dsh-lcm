@@ -177,8 +177,10 @@ test("explicit manual request prepares below threshold with auto off and only pu
   assert.equal(w.batchAppends(), 0, "pending inbox blocks publication through the real pre-step listener");
   w.agent.inbox.hasPending = false;
   await preStep();
-  assert.equal(w.batchAppends(), 1, "auto=false still installs the manual-only owned pre-step listener");
-  assert.equal(w.batchAppends(), 1, "the ready batch uses one atomic append");
+  assert.equal(w.batchAppends(), 0, "manual batches remain off-surface during an open turn");
+  w.session.append("turn/end", { turn: 12 });
+  await w.engine._commitBackgroundAtBoundary(w.agent, undefined, null);
+  assert.equal(w.batchAppends(), 1, "idle-safe boundary publishes the ready batch in one atomic append");
   assert.equal(w.flushes(), 1, "one flush follows the single append");
   for (const event of w.session.log.filter((entry) => ["compaction/start", "compaction/summary", "compaction/end"].includes(entry.type))) {
     assert.equal(event.data.sourceCommandId, "manual-command-1", event.type + " keeps the command identity");
@@ -195,7 +197,7 @@ test("manual boundary identity refusal is terminal and carries command identity"
   await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-stale-1");
   assert.equal(await w.awaitReady(), true);
   w.session.requestHeader = () => ({ config: { provider: "moved-provider", model: "moved-model" }, tools: [] });
-  await assert.rejects(w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal));
+  await assert.rejects(w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal, null));
   assert.equal(w.engine.backgroundJobs.has(w.session.id), false, "identity failure settles the manual job");
   assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false, "identity failure clears only its request");
   const refusal = rows.find((row) => row?.phase === "batch-commit-refused");
@@ -212,7 +214,8 @@ test("manual batch persistence failure latches, discards batch, and ends command
   await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-disk-1");
   assert.equal(await w.awaitReady(), true);
   const leaves = w.job().atomicBatch.bodies.length;
-  await assert.rejects(w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal));
+  w.session.append("turn/end", { turn: 12 });
+  await assert.rejects(w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal, null));
   assert.equal(w.engine._flushLatched(w.agent), true, "failed flush arms the fail-closed latch");
   assert.equal(w.engine.backgroundJobs.has(w.session.id), false, "uncertain in-memory append is never replayed");
   assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false, "command identity reaches a terminal record");
@@ -231,7 +234,7 @@ test("manual boundary without a proactive spec settles its associated job", asyn
   await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-no-spec-1");
   assert.equal(await w.awaitReady(), true);
   w.engine._proactiveSpec = async () => undefined;
-  assert.equal(await w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal), null);
+  assert.equal(await w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal, null), null);
   assert.equal(w.engine.backgroundJobs.has(w.session.id), false, "manual job is not orphaned when spec is unavailable");
   assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false);
   assert.ok(rows.some((row) => row?.phase === "error" && row?.reasonCode === "SPEC_UNAVAILABLE" && row?.sourceCommandId === "manual-no-spec-1"));
@@ -343,7 +346,8 @@ test("manual pre-step probes recovered flush latch before accepting a new reques
   const w = world({ turns: 12, failFlush: true, extraConfig: { auto: false } });
   await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-latch-old");
   assert.equal(await w.awaitReady(), true);
-  await assert.rejects(w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal));
+  w.session.append("turn/end", { turn: 12 });
+  await assert.rejects(w.engine._commitBackgroundAtBoundary(w.agent, new AbortController().signal, null));
   assert.equal(w.engine.backgroundJobs.has(w.session.id), false);
   assert.equal(w.engine.manualBackgroundRequests.has(w.session.id), false);
   assert.equal(w.batchAppends(), 1, "failed commit appended one complete batch before latch");
@@ -559,6 +563,24 @@ test("a request-route change while the batch is ready throws the paid batch away
   assert.equal(receipt.preEstimateTokens, null);
   assert.equal(receipt.postEstimateTokens, null);
   assert.equal(receipt.reusablePrepared, undefined, "no reuse promise is exposed for boundary-stale bodies");
+});
+
+test("a changed retention plan discards the old batch and allows a fresh automatic pass", async () => {
+  const w = world({ turns: 12 });
+  await w.engine._backgroundCompactPass(w.agent, w.session);
+  const batch = w.job().atomicBatch;
+  const before = [...w.session.surface.nodes];
+  const [first, ...rest] = batch.plan;
+  w.job().atomicBatch = { ...batch, plan: [{ ...first, end: first.end + 1 }, ...rest] };
+  // Keep the number of leaves unchanged; only the source range is stale.
+  assert.equal(await w.engine._commitBackgroundAtBoundary(w.agent, undefined), null);
+  assert.equal(w.batchAppends(), 0);
+  assert.deepEqual([...w.session.surface.nodes], before);
+  assert.ok(w.job().atomicBatch === undefined, "the stale plan was discarded");
+  await w.engine._backgroundCompactPass(w.agent, w.session);
+  assert.ok(w.job().atomicBatch);
+  await w.engine._commitBackgroundAtBoundary(w.agent, undefined);
+  assert.equal(w.batchAppends(), 1);
 });
 
 test("late summarization route, stamp and source identity failures emit terminal refusal receipts", async (t) => {
@@ -932,7 +954,7 @@ test('same-leaf retry freezes header tools and history while tail tool updates r
   const batch = w.job()?.atomicBatch;
   assert.ok(batch, 'tail tool changes do not invalidate old selected span');
   assert.ok(w.state.requests.length > 1, 'first leaf was actually retried');
-  assert.deepEqual(w.state.requests[1].messages, w.state.requests[0].messages, 'same leaf retry keeps selected messages');
+  assert.deepEqual(w.state.requests[1].messages, w.state.requests[0].messages, "transport retries preserve the frozen messages");
   assert.deepEqual(w.state.requests[1].tools, [oldTool], 'same leaf retry uses captured old tools');
   assert.deepEqual(w.state.requests[1].toolHistory, capturedHistory, 'same leaf retry uses captured old history');
   assert.equal(batch.bodies[0].preparedLeafKey, capturedKey, 'carrier update never rekeys selected source');

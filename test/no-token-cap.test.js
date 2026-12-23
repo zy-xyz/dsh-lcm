@@ -25,6 +25,7 @@ import test from "node:test";
 
 import { resolveConfig } from "../src/index.js";
 import { summarizeLeaf } from "../src/summarize.js";
+import { estimateEntryTokens } from "../src/compiler.js";
 
 /** One user event, so the selected span has a model-visible message. */
 function fakeSession() {
@@ -115,22 +116,16 @@ test("the instruction still names the target, worded as a target rather than a c
   assert.doesNotMatch(instruction, /Produce at most/, "the old ceiling wording is gone");
 });
 
-test("a max-tokens finish with no text is retried as an empty response, not escalated", async () => {
+test("a max-tokens finish without text raises the ceiling and keeps the summary target", async () => {
   const stub = stubLlm([reasoningOnlyMaxTokens, () => withText("## 已完成\n- 压缩完成")]);
   const p = prepared();
   const result = await summarizeLeaf({ llm: stub.llm }, resolveConfig({}), p, { session: p.session, options: {} }, 512, undefined);
 
   assert.equal(stub.calls.length, 2, "one empty-response retry");
-  // There is no budget to restate, so the retry is the SAME request: identical
-  // prompt AND identical options. That is the whole point of dropping the
-  // escalation — the second attempt differs from the first only by sampling.
-  assert.deepEqual(
-    stub.calls[1].messages.at(-1).content[0].text,
-    stub.calls[0].messages.at(-1).content[0].text,
-    "the prompt is unchanged between attempts: there is no budget to restate"
-  );
-  assert.equal(typeof stub.calls[1].maxTokens, "number", "the retry carries the same generous ceiling");
-  assert.match(stub.calls[1].messages.at(-1).content[0].text, /Aim for roughly 512 tokens/);
+  assert.deepEqual(stub.calls[1].messages.slice(0, stub.calls[0].messages.length), stub.calls[0].messages, "the original source and instruction are unchanged");
+  assert.match(stub.calls[1].messages.at(-1).content[0].text, /Do not call any tool/u);
+  assert.equal(stub.calls[1].messages.length, stub.calls[0].messages.length + 1);
+  assert.equal(stub.calls[1].maxTokens, 2 * stub.calls[0].maxTokens, "the retry has more room for visible text");
   assert.match(result.summary[0].text, /压缩完成/);
   assert.equal(result.targetTokens, 512);
 });
@@ -142,7 +137,7 @@ test("reasoning-only responses that never produce text fail after the empty retr
     summarizeLeaf({ llm: stub.llm }, resolveConfig({}), p, { session: p.session, options: {} }, 512, undefined),
     /produced no text content/
   );
-  assert.equal(stub.calls.length, 3, "1 attempt + the default emptySummaryRetries of 2 — no budget escalation");
+  assert.equal(stub.calls.length, 3, "1 attempt + the default emptySummaryRetries of 2");
 });
 
 test("a truncated response that carries text retries with a RAISED ceiling", async () => {
@@ -178,10 +173,14 @@ test("an error finish is retried before the failure is reported", async () => {
 });
 
 test("a summary longer than checkpointCap is accepted: the cap is a target, not a post-hoc gate", async () => {
-  // 2000 characters of anchors is far past a 100-token checkpointCap. Under the
-  // old hard cap this response could not exist; now it is simply what the model
-  // wrote, and the shrink guarantee (framed < shadowed) is the only gate.
-  const long = "## 逐字锚点\n" + Array.from({ length: 60 }, (_, i) => "- src/file" + i + ".js").join("\n");
+  // The search index is capped separately; narrative remains model-authored even
+  // when the checkpoint target is smaller than the complete response.
+  const long = [
+    "## 逐字锚点",
+    ...Array.from({ length: 60 }, (_, i) => "- src/file" + i + ".js"),
+    "## 用户事实",
+    "- " + "preserve this user requirement and the verified next step. ".repeat(60) + "NARRATIVE_END"
+  ].join("\n");
   const stub = stubLlm([() => withText(long)]);
   const p = prepared();
   const result = await summarizeLeaf(
@@ -194,7 +193,12 @@ test("a summary longer than checkpointCap is accepted: the cap is a target, not 
   );
 
   assert.equal(stub.calls.length, 1);
-  assert.match(result.summary[0].text, /src\/file59\.js/, "every anchor survives; nothing is trimmed to the cap");
+  const text = result.summary[0].text;
+  const anchors = text.split("\n").filter((line) => line.startsWith("- src/file"));
+  assert.ok(estimateEntryTokens(anchors.join("\n")) <= 24, "the exact-string index obeys its separate 20% budget");
+  assert.match(text, /逐字锚点已截断/u, "the anchor cut is disclosed");
+  assert.match(text, /NARRATIVE_END/u, "the independent semantic body remains intact");
+  assert.ok(estimateEntryTokens(text) > 100, "checkpointCap remains a target, not a hard post-hoc cap");
   assert.equal(result.targetTokens, 100);
   assert.equal(result.finish, "stop");
 });

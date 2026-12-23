@@ -819,6 +819,12 @@ test("the row labels an automatic sweep and a manual pass differently", () => {
   const manual = block.parseCompactionProgress(MARKER);
   const manualShown = texts(renderRow(manual, (key) => (key === "progressLabel" ? "手动压缩" : key))).join(" ");
   assert.match(manualShown, /手动压缩/u, "and the manual marker keeps its own");
+  const active = block.parseCompactionProgress("主动压缩进度：已压 2/约3 片；累计回收 ~18134 tokens（估算）；剩余原文保留。");
+  assert.equal(active.mode, "proactive");
+  assert.deepEqual([active.done, active.estimate, active.reclaimed], [2, 3, 18134]);
+  const shownActive = texts(renderRow(active)).join(" ");
+  assert.match(shownActive, /主动压缩/u);
+  assert.doesNotMatch(shownActive, /自动压缩|手动压缩/u);
 });
 
 test("a partial row renders only what it has", () => {

@@ -28,7 +28,7 @@ async function* withText(text) {
 }
 
 /** A stub LLM that records the options object of every call. */
-function stubLlm(text = "## 逐字锚点\n- src/index.js") {
+function stubLlm(text = "## 逐字锚点\n- src/index.js\n## 已完成\n- parsed source") {
   const calls = [];
   return {
     calls,

@@ -182,7 +182,9 @@ test("buildInstruction states the budget and an enumerated anchor section", () =
   // other four sections absent. Those sections are what a resuming agent reads to
   // know where it is, so the instruction now protects them and asks for
   // de-duplication instead of section removal.
-  assert.match(text, /其余四节\*\*必须都有内容\*\*/);
+  assert.match(text, /其余五节\*\*必须都有内容\*\*/);
+  assert.match(text, /within 960 tokens/);
+  assert.match(text, /remaining budget/);
   assert.match(text, /chronological order/);
   assert.match(text, /never turn a tool result into user intent/);
   assert.match(text, /symptom, cause, fix, and verification/);

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.43.17 — 2026-12-23 — resilient compaction boundaries and balanced checkpoints
+
+- Fix manual `/compact` background jobs so ready batches publish only at an idle-safe boundary with durable failure handling.
+- Replan stale source ranges instead of publishing a batch whose retention identity changed.
+- Separate bounded verbatim anchor indexes from semantic checkpoint prose, preserving recovery pointers without crowding out state.
+- Improve empty-response retries and distinguish automatic, manual, and proactive progress markers.
+
 ## 0.43.16 — 2026-12-23 — Claude preset compaction and stronger checkpoints
 
 - Add a Claude Code preset option to replace its built-in compaction with LCM while leaving the third-party preset package untouched.

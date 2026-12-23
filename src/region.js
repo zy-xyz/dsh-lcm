@@ -434,8 +434,8 @@ export async function compactSurfaceRegion(dependencies, session, start, end, ag
     // line and the retention footer describe the span this transaction actually
     // replaces - never the span the batch planner saw.
     const compiled = options.precompiled === undefined
-      ? await compileCompaction(dependencies, prepared, agent, compactionId, options.sourceCommandId, signal, assertStable, options.progress)
-      : frameCompiled(dependencies, prepared, options.precompiled, compactionId, options.sourceCommandId, options.progress);
+      ? await compileCompaction(dependencies, prepared, agent, compactionId, options.sourceCommandId, signal, assertStable, options.progress, options.progressMode)
+      : frameCompiled(dependencies, prepared, options.precompiled, compactionId, options.sourceCommandId, options.progress, options.progressMode);
     if (options.owner === null) signal?.throwIfAborted();
     assertStable(dependencies, session, compiled);
     stage = "commit";
@@ -486,14 +486,16 @@ export async function compactSurfaceRegion(dependencies, session, start, end, ag
 export async function commitBatchSurface(dependencies, session, agent, batch, options = {}) {
   const bodies = batch?.bodies;
   if (!Array.isArray(bodies) || bodies.length === 0) throw new TypeError("compaction batch requires at least one prepared body");
-  if (options.owner !== "current-turn") throw new Error("compaction batch requires owner current-turn");
+  const idleManual = options.owner === null && options.sourceCommandId !== undefined;
+  if (!idleManual && options.owner !== "current-turn") throw new Error("compaction batch requires owner current-turn");
   options.signal?.throwIfAborted();
   assertNoActiveCompaction(session, "batch compaction");
   const eventsAtEntry = sessionEvents(session);
   assertJournalReplayable(eventsAtEntry, "batch compaction");
   const entryState = inspectCompactionEntryState(eventsAtEntry);
   assertCompactionInactive(entryState.unmatchedCompactionStart, entryState.latestEndSeedSeq, "batch compaction");
-  if (entryState.openTurn === null) throw new Error("compactRegion: no open turn — automatic compaction events must be enclosed in a turn");
+  if (idleManual && entryState.openTurn !== null) throw new ManualCompactionError("busy", "manual compaction: the session already has an open turn");
+  if (!idleManual && entryState.openTurn === null) throw new Error("compactRegion: no open turn — automatic compaction events must be enclosed in a turn");
   const plan = batch.plan ?? bodies.map(({ start, end }) => ({ start, end }));
   if (!Array.isArray(plan) || plan.length !== bodies.length) throw new Error("compaction batch plan/body count mismatch");
   const measurement = dependencies.meter.measure(session);
@@ -521,7 +523,7 @@ export async function commitBatchSurface(dependencies, session, agent, batch, op
     const expectedKey = preparedLeafKey(body.prepared, bodyIdentity.route);
     if (bodyKey !== expectedKey) throw new SurfaceChangedError("compaction: prepared leaf key no longer matches its source span or route");
     const compactionId = CompactionId(randomUUID());
-    entries.push({ prepared: frameCompiled(dependencies, prepared, body.compiled, compactionId, options.sourceCommandId, body.progress), compactionId });
+    entries.push({ prepared: frameCompiled(dependencies, prepared, body.compiled, compactionId, options.sourceCommandId, body.progress, options.progressMode), compactionId });
   }
   options.signal?.throwIfAborted();
   assertNoActiveCompaction(session, "batch compaction commit");
@@ -563,7 +565,7 @@ export async function commitBatchSurface(dependencies, session, agent, batch, op
   const appended = session.append(inputs);
   if (options.flush !== undefined) {
     try { await options.flush(); }
-    catch (error) { throw new ManualCompactionError("persistence", "automatic batch compaction durability checkpoint failed", { cause: error }); }
+    catch (error) { throw new ManualCompactionError("persistence", "batch compaction durability checkpoint failed", { cause: error }); }
   }
   const results = pending.map(({ startIndex, prepared, lifecycle }) => completeCompaction({
     compactionId: lifecycle.compactionId, startSeq: appended[startIndex].seq, summarySeq: appended[startIndex + 1].seq,
@@ -716,9 +718,9 @@ export function prepareCompaction(dependencies, session, selection, snapshotOver
  * @param assertStable - the surface-stability rule this transaction was opened with.
  * @returns the compiled summary, provenance, and framed checkpoint message.
  */
-async function compileCompaction(dependencies, prepared, agent, compactionId, sourceCommandId, signal, assertStable, progress) {
+async function compileCompaction(dependencies, prepared, agent, compactionId, sourceCommandId, signal, assertStable, progress, progressMode) {
   const { compiled, prepared: current } = await compileLeafBody(dependencies, prepared, agent, signal, assertStable);
-  return frameCompiled(dependencies, current, compiled, compactionId, sourceCommandId, progress);
+  return frameCompiled(dependencies, current, compiled, compactionId, sourceCommandId, progress, progressMode);
 }
 
 /**
@@ -839,7 +841,7 @@ export async function compileRegionLeaf(dependencies, session, start, end, agent
  * @param progress - optional presentation line (never model context).
  * @returns the framed message, its price, and the pieces it was built from.
  */
-export function buildCheckpointMessage(dependencies, prepared, compiled, compactionId, sourceCommandId, progress, handoff = compiled?.handoff === true) {
+export function buildCheckpointMessage(dependencies, prepared, compiled, compactionId, sourceCommandId, progress, handoff = compiled?.handoff === true, progressMode) {
   // The UI-facing summary IS the compiled body: the checkpoint row expands to
   // exactly the entries the model sees. The body is joined with separators
   // and wrapped in an adaptive Markdown fence, so the UI renders the whole
@@ -848,7 +850,8 @@ export function buildCheckpointMessage(dependencies, prepared, compiled, compact
   // own tokenizer's estimate of the summary body, so the advertised ratio is
   // estimator-to-estimator. `dsh-compaction-basic` logs the same heuristic
   // number. The route price above is a contract comparison, not a readable size.
-  const verb = sourceCommandId === undefined ? "自动压缩" : "手动 /compact";
+  const verb = progressMode === "proactive" || handoff ? "主动压缩"
+    : progressMode === "manual" || sourceCommandId !== undefined ? "手动 /compact" : "自动压缩";
   const ratio = (prepared.shadowedTokenCount / Math.max(1, compiled.stats.tokens)).toFixed(1);
   const introLine = `${verb}: 将 ${prepared.shadowedSeqs.length} 个节点 / ~${prepared.shadowedTokenCount} tokens 摘要为 ~${compiled.stats.tokens} tokens（${ratio}:1）`;
   const headerLine = `## LCM checkpoint: ${prepared.shadowedSeqs.length} nodes (seqs ${prepared.start}-${prepared.end}, ~${prepared.shadowedTokenCount} → ~${compiled.stats.tokens} tokens, ${ratio}:1)`;
@@ -913,8 +916,8 @@ export function buildCheckpointMessage(dependencies, prepared, compiled, compact
  * @param sourceCommandId - initiating manual command, when present.
  * @returns the framed checkpoint plus provenance.
  */
-function frameCompiled(dependencies, prepared, compiled, compactionId, sourceCommandId, progress, handoff) {
-  const framed = buildCheckpointMessage(dependencies, prepared, compiled, compactionId, sourceCommandId, progress, handoff);
+function frameCompiled(dependencies, prepared, compiled, compactionId, sourceCommandId, progress, progressMode) {
+  const framed = buildCheckpointMessage(dependencies, prepared, compiled, compactionId, sourceCommandId, progress, compiled.handoff, progressMode);
   // The shrink guarantee is stated in ROUTE prices, exactly as
   // `dsh-compaction-basic` states it (its `shadowedRouteTokenCount`): the
   // question is whether the replacement request is cheaper than the request it

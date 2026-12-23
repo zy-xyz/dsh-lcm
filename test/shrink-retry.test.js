@@ -197,6 +197,10 @@ test("an empty summary degrades to a deterministic body instead of failing", asy
   const body = out.entries.map((entry) => entry.text).join("\n");
 
   assert.equal(stub.calls.length, 3, "the empty retries still happen before falling back");
+  assert.match(instructionOf(stub.calls[1]), /previous attempt did not produce usable checkpoint text/u, "the retry prioritizes narrative rather than repeating the anchor-heavy prompt");
+  assert.match(body, /## 摘要状态/u);
+  assert.match(body, /无语义摘要/u, "an anchor-only fallback is labelled as degraded, not as a semantic summary");
+  assert.match(body, /## 逐字锚点/u);
   assert.ok(body.length > 0, "a checkpoint is produced, not a failure");
   assert.match(body, /DETERMINISTIC fallback/, "the entry header says the body is not a model summary");
   assert.match(body, /seq 0/, "and it carries per-seq pointers so the original is one lcm_expand away");
@@ -468,7 +472,25 @@ test("a deterministic fallback says which nodes it left out", async () => {
   // placed last would be the first thing cut and the body would go silent again.
   const noteAt = body.indexOf("NOT carried below");
   const firstAnchorAt = body.indexOf("(seq 0)");
-  assert.ok(noteAt >= 0 && firstAnchorAt >= 0 && noteAt < firstAnchorAt, "the note precedes the anchors");
+  assert.ok(noteAt >= 0 && firstAnchorAt > noteAt, "the note precedes the first bounded excerpt");
+});
+
+test("anchors without narrative retry once and accept the recovered prose", async () => {
+  const stub = stubLlm([() => withText("## 逐字锚点\n- do the thing\n## 已完成\n## 下一步"), () => withText(FITTING)]);
+  const span = prepared();
+  const out = await engineWith(stub).compile(span, { session: span.session, options: {} });
+  assert.equal(stub.calls.length, 2);
+  assert.match(instructionOf(stub.calls[1]), /concise semantic summary/u);
+  assert.match(out.entries[0].text, /压缩完成/u);
+});
+
+test("persistent anchor-only output degrades explicitly and keeps a recovery pointer", async () => {
+  const stub = stubLlm([() => withText("## 逐字锚点\n- do the thing")]);
+  const span = prepared();
+  const out = await engineWith(stub).compile(span, { session: span.session, options: {} });
+  assert.equal(stub.calls.length, 3);
+  assert.match(out.entries[0].text, /无语义摘要/u);
+  assert.match(out.entries[0].text, /\(seq 0\) do the thing/u);
 });
 
 test("prose-only summary is re-asked once for the anchor section", async () => {
@@ -479,7 +501,7 @@ test("prose-only summary is re-asked once for the anchor section", async () => {
   const specs = Array.from({ length: 6 }, (_, i) => ({ seq: i, text: "needle-" + i + " " + "z".repeat(200) }));
   const session = multiNodeSession(specs);
   const prose = "## Primary Request Intent\n- compress the span\n## Next Step\n- continue";
-  const anchored = "## 逐字锚点\n- needle-0\n- needle-1\n## 下一步\n- continue";
+  const anchored = "## 逐字锚点\n- needle-0\n- needle-1\n## 下一步\n- second response must not replace prose";
   const responses = [() => textReply(prose), () => textReply(anchored)];
   const stub = stubLlm(responses);
   const engine = engineWith(stub);
@@ -487,7 +509,9 @@ test("prose-only summary is re-asked once for the anchor section", async () => {
   const out = await engine.compile(preparedSpan, { session, options: undefined });
   const body = out.entries.map((entry) => entry.text).join("\n");
   assert.equal(stub.calls.length, 2, "prose bought exactly one corrective retry");
-  assert.match(body, /## 逐字锚点/u, "the retry's anchored body is what landed");
+  assert.match(body, /needle-0 \(seq 0\)/u);
+  assert.ok(body.includes(prose), "the first narrative survives index repair verbatim");
+  assert.doesNotMatch(body, /second response must not replace prose/u);
   assert.doesNotMatch(body, /DETERMINISTIC/u, "no deterministic rung needed");
 });
 
