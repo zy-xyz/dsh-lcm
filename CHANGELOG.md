@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.43.16 — 2026-12-23 — Claude preset compaction and stronger checkpoints
+
+- Add a Claude Code preset option to replace its built-in compaction with LCM while leaving the third-party preset package untouched.
+- Strengthen summary instructions for small models: preserve chronology and source ownership, record failure/fix evidence, and never guess pruned tool results.
+- Keep anchor-first checkpoints, target budgets, typed user facts and append-only recovery pointers.
+
 ## 0.43.15 — 2026-12-21 — show handoff windows on both layouts
 
 - Mark committed stage handoff checkpoints with structured source metadata so the insight tree can distinguish them from ordinary leaf summaries without parsing summary text.

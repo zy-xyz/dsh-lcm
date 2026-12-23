@@ -123,7 +123,7 @@ window.__ModuleLoader__.load({
         unreadable: 'unreadable',
         config: 'Config',
         configUnset: 'not set',
-        configNote: 'Applied at the next decision, no restart: the new value is read when it is used. Edits persist to ~/.dsh/lcm-live.json and are reused on boot. Every field explains what the value does; the ones marked "note" have a side effect when changed at runtime, and it is written under the field. Field descriptions are in Chinese.',
+        configNote: 'Most values apply at the next decision. Preset-level LCM selection persists to ~/.dsh/lcm-live.json and applies when that preset is next loaded or reloaded; this panel does not reload it. Every field explains what the value does; the ones marked "note" have a side effect when changed at runtime, and it is written under the field. Field descriptions are in Chinese.',
         configSave: 'Apply',
         configSaving: 'Applying…',
         configSaved: 'Applied',
@@ -131,6 +131,14 @@ window.__ModuleLoader__.load({
         configEmpty: 'Nothing to show.',
         configGroupCompaction: 'Compaction',
         configGroupVector: 'Embedding',
+        configGroupPresets: 'Agent presets',
+        configIntroPresets: 'Choose which presets use LCM. With no saved selection, all presets remain enabled. Changes apply when a preset is next loaded or reloaded.',
+        configPresetAll: 'Use LCM for all presets (default)',
+        configPresetClaude: 'Claude Code — use LCM instead of Claude preset compaction',
+        configPresetClaudeNote: 'This replaces the Claude preset’s compaction engine only; its other tools and prompt remain unchanged.',
+        configPresetUnavailable: 'The DSH preset registry is unavailable.',
+        configPresetRemoved: 'Preset no longer in registry — clear to remove this saved ID:',
+        configPresetSaved: 'Saved. Reload the preset to apply this selection.',
         configIntroCompaction: 'How the engine decides to compact, how much it keeps, and what bounds one pass. These read at decision time, so a new value is in force on the next step. Descriptions are in Chinese.',
         configIntroVector: 'The optional semantic layer behind lcm_search. Off by default; with it off every search is lexical. Changing the model or the endpoint invalidates what is already embedded.',
         configRisk: 'Note',
@@ -366,7 +374,7 @@ window.__ModuleLoader__.load({
         liveParamsUnavailable: '当前运行值暂不可得',
         config: '参数',
         configUnset: '未设置',
-        configNote: '改完立即生效，不用重启：新值在下一次决策时被读取。改动写入 ~/.dsh/lcm-live.json，重启后沿用。下方每一项都标了默认值与影响，带「注意」的那几项在运行中修改会有副作用，后果写在字段下面。',
+        configNote: '多数参数会在下一次决策时生效。按预设启用 LCM 的选择写入 ~/.dsh/lcm-live.json，并在该预设下次加载或重新加载时生效；本面板不会触发重载。下方每一项都标了默认值与影响，带「注意」的那几项在运行中修改会有副作用，后果写在字段下面。',
         configSave: '应用',
         configSaving: '应用中…',
         configSaved: '已生效',
@@ -374,6 +382,14 @@ window.__ModuleLoader__.load({
         configEmpty: '没有可显示的项。',
         configGroupCompaction: '压缩',
         configGroupVector: '语义召回',
+        configGroupPresets: 'Agent 预设',
+        configIntroPresets: '选择哪些预设使用 LCM。未保存选择时，所有预设保持启用；更改会在预设下次加载或重新加载时生效。',
+        configPresetAll: '所有预设使用 LCM（默认）',
+        configPresetClaude: 'Claude Code — 用 LCM 替换预设自带压缩',
+        configPresetClaudeNote: '只替换 Claude 预设的压缩引擎；其他工具和提示词保持不变。',
+        configPresetUnavailable: 'DSH 预设注册表当前不可用。',
+        configPresetRemoved: '此预设 ID 已不在注册表中；取消勾选可清除：',
+        configPresetSaved: '已保存；请重新加载预设以应用此选择。',
         configIntroCompaction: '这一组决定引擎什么时候压缩、保留多少原文、一次压缩最多花多久。这些值在每次决策时重新读取，改完下一步就按新值走。',
         configIntroVector: '这一组是 lcm_search 背后的语义层，默认关闭；关着时搜索完全走词法匹配。换模型或换端点会让已经算好的向量全部作废。',
         configRisk: '注意',
@@ -3240,7 +3256,7 @@ window.__ModuleLoader__.load({
           if (!response.ok) throw new Error(body.error ?? 'HTTP ' + response.status);
           setDraft({});
           setPairDraft(null);
-          setStatus({ tone: 'ok', text: t('configSaved') });
+          setStatus({ tone: 'ok', text: Object.prototype.hasOwnProperty.call(payload, 'enabledPresetIds') ? t('configPresetSaved') : t('configSaved') });
           onSaved();
         } catch (err) {
           setStatus({ tone: 'error', text: String(err.message ?? err) });
@@ -3253,7 +3269,8 @@ window.__ModuleLoader__.load({
       // them out: one key must not render two controls that can disagree.
       const groups = [
         { id: 'compaction', label: t('configGroupCompaction'), intro: t('configIntroCompaction') },
-        { id: 'vector', label: t('configGroupVector'), intro: t('configIntroVector') }
+        { id: 'vector', label: t('configGroupVector'), intro: t('configIntroVector') },
+        { id: 'presets', label: t('configGroupPresets'), intro: t('configIntroPresets') }
       ];
       const pairField = (entry) => {
         const key = entry.key === 'summarizationProvider' ? 'provider' : 'model';
@@ -3300,7 +3317,37 @@ window.__ModuleLoader__.load({
                     current === undefined ? h('span', { className: 'lcmi-field-unset' }, t('configUnset')) : null
                   ),
                   entry.desc === null || entry.desc === undefined ? null : h('div', { className: 'lcmi-desc' }, entry.desc),
-                  entry.type === 'boolean'
+                  entry.type === 'presetIds'
+                    ? (() => {
+                        const selection = current === undefined ? null : current;
+                        const roster = Array.isArray(data.presets) ? data.presets : [];
+                        const selected = Array.isArray(selection) ? selection : null;
+                        const rosterIds = new Set(roster.map((preset) => preset.id));
+                        const staleIds = selected === null ? [] : selected.filter((id) => !rosterIds.has(id));
+                        const toggle = (id, checked) => {
+                          const base = selected === null ? roster.map((preset) => preset.id) : selected;
+                          const next = checked ? [...new Set([...base, id])] : base.filter((value) => value !== id);
+                          set(entry.key, next, 'presetIds');
+                        };
+                        const checkbox = (id, label, checked, disabled) => h('label', { key: id, className: 'lcmi-choice' },
+                          h('input', { type: 'checkbox', checked, disabled, onChange: (event) => toggle(id, event.target.checked) }),
+                          h('span', null, label), h('code', { className: 'lcmi-field-key' }, id)
+                        );
+                        return h('div', null,
+                          h('label', { className: 'lcmi-choice' },
+                            h('input', { type: 'checkbox', checked: selection === null, onChange: (event) => set(entry.key, event.target.checked ? null : [], 'presetIds') }),
+                            h('span', null, t('configPresetAll'))
+                          ),
+                          data.presetsAvailable === false ? h('div', { className: 'lcmi-desc' }, t('configPresetUnavailable')) : null,
+                          roster.map((preset) => h('div', { key: preset.id },
+                            checkbox(preset.id, preset.id === 'claude-code' ? t('configPresetClaude') : (preset.name || preset.id) + (preset.broken ? ' — ' + String(preset.broken) : ''), selection === null || selection.includes(preset.id), false),
+                            preset.id === 'claude-code' ? h('div', { className: 'lcmi-desc', style: { margin: '2px 0 8px 24px' } }, t('configPresetClaudeNote')) : null
+                          )),
+                          staleIds.length === 0 ? null : h('div', { className: 'lcmi-desc', style: { marginTop: '8px' } }, t('configPresetRemoved')),
+                          staleIds.map((id) => checkbox(id, id, true, false))
+                        );
+                      })()
+                    : entry.type === 'boolean'
                     ? h('select', {
                         id: 'lcmi-' + entry.key,
                         value: current === undefined ? '' : String(current),

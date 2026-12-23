@@ -44,6 +44,14 @@ function overlayPath() {
  * 因为这一栏存在的意义就是把整张配置表摊开。
  */
 export const HOT_KEYS = Object.freeze([
+  {
+    key: "enabledPresetIds",
+    surface: "presets",
+    type: "presetIds",
+    label: "启用 LCM 的 Agent presets",
+    desc: "未配置时对所有 presets 启用；指定 ID 后只替换所选 presets 的原生压缩。空列表表示全部停用。",
+    risk: "保存后需重新加载 preset 才生效；当前 Agent 的 composition 保持不变。"
+  },
   // ── 压缩：纯决策，改完即生效 ────────────────────────────────────────
   {
     key: "contextThresholdRatios",
@@ -538,7 +546,7 @@ export const HOT_KEYS = Object.freeze([
     risk: "换端点后，已缓存的向量是旧端点产的、按模型名分目录存的；模型名相同而端点不同会把两个向量空间混在一起。"
   },
   { key: "vectorRerankBaseUrl", surface: "vector", type: "string", label: "Rerank 端点", desc: "rank=rerank 使用的 Cloudflare rerank shim 地址。" },
-  { key: "vectorRerankTimeoutMs", surface: "vector", type: "integer", min: 1, label: "Rerank 超时（毫秒）", desc: "超时则回退到 RRF 排序。" },
+  { key: "vectorRerankTimeoutMs", surface: "vector", type: "integer", min: 1, label: "Rerank 超时（毫秒）", desc: "等待 rerank 服务的最长时间；超时后搜索回退到 RRF 排序，不会阻塞结果返回。" },
   {
     key: "vectorModel",
     surface: "vector",
@@ -685,14 +693,16 @@ export function readOverlay() {
   }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
   const out = {};
-  for (const surface of ["compaction", "vector"]) {
+  for (const surface of ["compaction", "vector", "presets"]) {
     const slice = parsed[surface];
     if (slice === null || typeof slice !== "object" || Array.isArray(slice)) continue;
     const clean = {};
     for (const [key, value] of Object.entries(slice)) {
       const entry = BY_KEY.get(key);
       if (entry === undefined || entry.surface !== surface) continue;
-      clean[key] = value;
+      if (key === "enabledPresetIds" && value !== null &&
+          (!Array.isArray(value) || value.some((id) => typeof id !== "string" || id.trim() === ""))) continue;
+      clean[key] = key === "enabledPresetIds" ? normalizePresetIds(value) : value;
     }
     if (Object.keys(clean).length > 0) out[surface] = clean;
   }
@@ -706,6 +716,23 @@ export function readOverlay() {
  */
 export function overlayFor(surface) {
   return readOverlay()[surface] ?? {};
+}
+
+function normalizePresetIds(value) {
+  if (value === null) return null;
+  if (!Array.isArray(value) || value.some((id) => typeof id !== "string" || id.trim() === "")) {
+    throw new Error("lcm live config: enabledPresetIds must be null or an array of non-empty preset IDs");
+  }
+  return [...new Set(value)];
+}
+
+/** null preserves the historical all-presets behavior; [] opts every preset out. */
+export function enabledPresetIds() {
+  return overlayFor("presets").enabledPresetIds ?? null;
+}
+
+export function presetUsesLcm(id, selection = enabledPresetIds()) {
+  return selection === null || (typeof id === "string" && selection.includes(id));
 }
 
 /**
@@ -752,7 +779,7 @@ export function registerLiveConsumer(name, surface, keys, apply, describe) {
  * @returns `{ key: value }` for keys some registered row reports.
  */
 export function describeLive() {
-  const out = {};
+  const out = { enabledPresetIds: enabledPresetIds() };
   for (const consumer of consumers.values()) {
     let snapshot;
     try {
@@ -851,6 +878,10 @@ export function applyLive(patch) {
   for (const [key, value] of Object.entries(patch)) {
     const entry = BY_KEY.get(key);
     if (entry === undefined) throw new Error(`lcm live config: "${key}" is not a live-tunable key`);
+    if (key === "enabledPresetIds") {
+      accepted.presets = { enabledPresetIds: normalizePresetIds(value) };
+      continue;
+    }
     const owners = ownersOf(key);
     if (owners.length === 0) throw new Error(`lcm live config: no loaded row owns "${key}"`);
     for (const owner of owners) {

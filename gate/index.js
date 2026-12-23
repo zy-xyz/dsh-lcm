@@ -56,9 +56,12 @@
  * @module dsh-lcm/gate
  */
 import z from "@deepseek-ai/schemastery";
+import { presetUsesLcm } from "../src/live.js";
 
 /** The stock engine this gate evicts from every preset compaction group. */
 const DSH_COMPACTION_BASIC_PACKAGE = "@deepseek-ai/dsh-compaction-basic";
+// Public provider export; no vendor paths, version pin, or implementation import.
+const CLAUDE_COMPACTION_PACKAGE = "dsh-claude-preset/compaction";
 
 /** Id the replacement row carries. Same id the host-plane bundle row uses, so
  *  the two planes read as one engine — and the id that must never appear twice
@@ -151,6 +154,22 @@ function entryNameOf(target) {
   return "unnamed-entry";
 }
 
+/** Resolve registry identity from the preset declaration, not the Loader row ID. */
+function presetIdOf(target, config) {
+  if (entryNameOf(target) === DSH_AGENT_PRESET_PACKAGE && typeof config?.id === "string") return config.id;
+  let fiber = target?.entry ? target : target?.fiber;
+  while (fiber) {
+    if (entryNameOf(fiber) === DSH_AGENT_PRESET_PACKAGE) {
+      const id = fiber.effectiveConfig?.id ?? fiber.config?.id ?? fiber.entry?.options?.config?.id;
+      if (typeof id === "string") return id;
+    }
+    const parent = fiber.parent?.fiber;
+    if (parent === fiber) break;
+    fiber = parent;
+  }
+  return undefined;
+}
+
 /** A Loader group row: it carries its children in config, not a name. */
 function isGroupRow(row) {
   return row !== null && typeof row === "object" && row.group === true && Array.isArray(row.config);
@@ -162,7 +181,7 @@ function isLeafRow(row) {
 }
 
 function isBasicRow(row) {
-  return isLeafRow(row) && row.name === DSH_COMPACTION_BASIC_PACKAGE;
+  return isLeafRow(row) && (row.name === DSH_COMPACTION_BASIC_PACKAGE || row.name === CLAUDE_COMPACTION_PACKAGE);
 }
 
 function isLcmRow(row) {
@@ -233,6 +252,7 @@ function isOfficialCompactRow(row) {
 }
 
 function rewriteGroupChildren(rows) {
+  const hasClaude = rows.some((row) => isLeafRow(row) && row.name === CLAUDE_COMPACTION_PACKAGE);
   const basicIndexes = [];
   let hasLcm = false;
   for (let index = 0; index < rows.length; index += 1) {
@@ -253,7 +273,9 @@ function rewriteGroupChildren(rows) {
     }
     let next = row;
     if (index === targetIndex && first !== undefined) next = mergeRow(row, first);
-    if (isOfficialCompactRow(next) && next.disabled !== true) next = { ...next, disabled: true };
+    if ((isOfficialCompactRow(next) || (hasClaude && next?.name === "dsh-compaction-weave/command-compact")) && next.disabled !== true) {
+      next = { ...next, disabled: true };
+    }
     if (next !== row) changed = true;
     out.push(next);
   }
@@ -277,7 +299,10 @@ function rewriteRows(rows, insideGroup) {
     if (!child.changed) return row;
     replaced += child.replaced;
     changed = true;
-    return { ...row, config: child.rows };
+    // Claude can disable its entire compaction group via vendor settings. A
+    // selected LCM provider must not inherit that switch (nor its native commands).
+    const hasClaude = row.config.some((item) => isLeafRow(item) && item.name === CLAUDE_COMPACTION_PACKAGE);
+    return { ...row, ...(hasClaude ? { disabled: false } : {}), config: child.rows };
   });
   if (insideGroup) {
     const swapped = rewriteGroupChildren(expanded);
@@ -320,7 +345,7 @@ function stalledPresetEntries(loader) {
     if (entry?.options?.name !== DSH_AGENT_PRESET_PACKAGE) continue;
     const effective = entry.fiber?.effectiveConfig;
     // Not resolved yet: its own activation runs the live middleware.
-    if (!Array.isArray(effective?.plugins)) continue;
+    if (!Array.isArray(effective?.plugins) || !presetUsesLcm(presetIdOf(entry, effective))) continue;
     if (!rewriteRows(effective.plugins, false).changed) continue;
     const config = entry.options.config;
     const { rows, replaced, changed } = rewriteRows(config?.plugins ?? [], false);
@@ -405,7 +430,7 @@ export function registerCompactionGate(ctx) {
       const config = resolved ?? {};
       // Match STRUCTURALLY: any entry whose config nests a compaction group.
       // Unrelated entries keep their resolved config object identity.
-      if (!Array.isArray(config.plugins)) return resolved;
+      if (!Array.isArray(config.plugins) || !presetUsesLcm(presetIdOf(fiber, config))) return resolved;
       const { rows, replaced, changed } = rewriteRows(config.plugins, false);
       if (!changed) return resolved;
       const entryName = entryNameOf(fiber);

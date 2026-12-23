@@ -509,3 +509,10 @@ test("a half pair never reaches the wire", async () => {
   await partial.call(saveButton, undefined, "save");
   assert.deepEqual(partial.posted, [], "the invalid pair blocks the whole write");
 });
+
+test("Claude preset option clearly says it replaces built-in compaction", () => {
+  assert.match(CLIENT, /configPresetClaude: 'Claude Code — use LCM instead of Claude preset compaction'/u);
+  assert.match(CLIENT, /configPresetClaude: 'Claude Code — 用 LCM 替换预设自带压缩'/u);
+  assert.match(CLIENT, /preset\.id === 'claude-code' \? t\('configPresetClaude'\)/u);
+  assert.match(CLIENT, /只替换 Claude 预设的压缩引擎；其他工具和提示词保持不变/u);
+});

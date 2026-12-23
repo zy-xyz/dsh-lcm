@@ -1877,7 +1877,14 @@ const vectorReadyForStats = resolved.enabled === true;
       async handler(req, res) {
         if (refused(req, res, allowLan)) return;
         if (req.method === "GET") {
-          sendJson(res, 200, { keys: describeKeys(), values: describeLive() });
+          const registry = ctx.get?.("agentPresets", false);
+          const roster = registry ? await registry.remoteExportList() : { presets: [] };
+          sendJson(res, 200, {
+            keys: describeKeys(), values: describeLive(),
+            presets: roster.presets.map(({ id, name, description, broken, isDefault }) => ({ id, name, description, broken, isDefault })),
+            presetsAvailable: registry !== undefined && registry !== null,
+            presetSelectionApplies: "preset-reload"
+          });
           return;
         }
         if (req.method !== "POST") {

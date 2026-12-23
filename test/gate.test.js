@@ -19,6 +19,9 @@
  */
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -82,8 +85,8 @@ function fakeCtx(loader) {
 }
 
 /** A fiber as cordis actually passes it: the FIRST argument of the waterfall. */
-function fakeFiber(entryName) {
-  return { entry: { options: { id: "preset-row", name: entryName } } };
+function fakeFiber(entryName, config) {
+  return { entry: { options: { id: "preset-row", name: entryName, config } } };
 }
 
 /**
@@ -294,6 +297,95 @@ test("middleware is a no-op when ctx.on is absent, and the gate still provides",
 
   // And with no reflect either: nothing throws, nothing rewrites.
   apply({});
+});
+
+test("middleware filters by preset ID and repeated loads never double-rewrite", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "lcm-gate-preset-test-"));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const { applyLive } = await import("../src/live.js");
+  const { ctx, listeners } = fakeCtx();
+  apply(ctx);
+  const middleware = listeners.find((entry) => entry.event === "internal/config");
+  const run = (id) => {
+    const config = { id, plugins: presetTree() };
+    return middleware.listener.call({}, fakeFiber(PRESET, config), () => config);
+  };
+  const defaultConfig = run("alpha");
+  assert.equal(defaultConfig.plugins.flatMap((row) => row.config ?? []).filter((row) => row.id === LCM_ROW.id).length, 1, "unconfigured defaults to LCM");
+  applyLive({ enabledPresetIds: ["alpha"] });
+  const selected = run("alpha");
+  const skipped = run("beta");
+  assert.equal(selected.plugins.flatMap((row) => row.config ?? []).filter((row) => row.id === LCM_ROW.id).length, 1);
+  assert.equal(skipped.plugins.flatMap((row) => row.config ?? []).filter((row) => row.name === BASIC).length, 1, "unselected preset keeps native basic");
+  assert.equal(skipped.plugins.flatMap((row) => row.config ?? []).filter((row) => row.id === LCM_ROW.id).length, 0);
+  applyLive({ enabledPresetIds: ["beta"] });
+  const reloaded = run("beta");
+  assert.equal(reloaded.plugins.flatMap((row) => row.config ?? []).filter((row) => row.id === LCM_ROW.id).length, 1, "latest persisted selection is used on next load");
+  const unselectedAgain = run("alpha");
+  assert.equal(unselectedAgain.plugins.flatMap((row) => row.config ?? []).filter((row) => row.name === BASIC).length, 1);
+  assert.equal(unselectedAgain.plugins.flatMap((row) => row.config ?? []).filter((row) => row.id === LCM_ROW.id).length, 0, "no accumulated replacement survives a reload");
+  const alpha = { id: "alpha", plugins: presetTree() };
+  const beta = { id: "beta", plugins: presetTree() };
+  const skippedEntry = fakePresetEntry({ authored: alpha, effective: alpha });
+  const selectedEntry = fakePresetEntry({ authored: beta, effective: beta });
+  const swept = fakeCtx(fakeLoader([skippedEntry, selectedEntry], { await: async () => {} }));
+  await _sweepStalledPresetsForTest(swept.ctx);
+  assert.equal(skippedEntry.calls.length, 0, "startup sweep leaves unselected native composition alone");
+  assert.equal(selectedEntry.calls.length, 1, "startup sweep only repairs selected preset");
+});
+
+test("selected Claude provider replaces vendor compaction and enables its group without native commands", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "lcm-gate-claude-test-"));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const { applyLive } = await import("../src/live.js");
+  applyLive({ enabledPresetIds: ["claude-code"] });
+  const { ctx, listeners } = fakeCtx();
+  apply(ctx);
+  const middleware = listeners.find((entry) => entry.event === "internal/config");
+  const vendor = { id: "renamed-vendor-provider", name: "dsh-claude-preset/compaction" };
+  const official = { id: "command-compact", name: "@deepseek-ai/dsh-command-compact", disabled: false };
+  const weave = { id: "command-compact-weave", name: "dsh-compaction-weave/command-compact", disabled: false };
+  const pruner = { id: "tool-result-pruner", name: "@deepseek-ai/dsh-compaction-tool-result-pruner", config: { thresholdChars: 8192 } };
+  for (const disabled of [true, false, { __js: "vendorSettingIsOff" }]) {
+    const group = { id: "compaction", group: true, name: "cordis:group", disabled, isolate: { compaction: true, toolResultPruner: true }, config: [vendor, official, weave, pruner] };
+    const original = { id: "claude-code", plugins: [group] };
+    const output = middleware.listener(fakeFiber(PRESET, original), () => original);
+    const changed = output.plugins[0];
+    assert.equal(changed.disabled, false, "vendor group switch must not disable selected LCM");
+    assert.equal(changed.isolate, group.isolate);
+    assert.deepEqual(changed.config[0], LCM_ROW, "only LCM occupies the provider slot");
+    assert.equal(changed.config.some((row) => row.name === vendor.name), false, "native Claude provider is not loaded");
+    assert.deepEqual(changed.config[1], { ...official, disabled: true });
+    assert.deepEqual(changed.config[2], { ...weave, disabled: true });
+    assert.equal(changed.config[3], pruner, "pruner config remains intact");
+    assert.equal(rewriteCompactionRows(output.plugins), output.plugins, "already migrated composition is stable");
+    assert.equal(original.plugins[0], group, "authored preset is not mutated");
+    assert.equal(group.disabled, disabled);
+    assert.equal(group.config[0], vendor);
+    const unselected = { ...original, id: "other-vendor-preset" };
+    assert.equal(middleware.listener(fakeFiber(PRESET, unselected), () => unselected), unselected, "unselected vendor rows keep exact original identity and switches");
+    const entry = fakePresetEntry({ authored: original, effective: original });
+    const skipped = fakePresetEntry({ authored: unselected, effective: unselected });
+    const swept = fakeCtx(fakeLoader([entry, skipped], { await: async () => {} }));
+    await _sweepStalledPresetsForTest(swept.ctx);
+    assert.equal(entry.calls.length, 1, "startup sweep takes over selected Claude even when group disabled");
+    assert.equal(entry.options.config.plugins[0].disabled, false);
+    assert.equal(skipped.calls.length, 0);
+  }
+  const standard = { id: "standard", plugins: presetTree() };
+  assert.equal(middleware.listener(fakeFiber(PRESET, standard), () => standard), standard, "unselected DSH presets are untouched");
+  const unknown = [{ group: true, config: [{ id: "compaction-basic", name: "unknown-vendor/compaction" }] }];
+  assert.equal(rewriteCompactionRows(unknown), unknown, "do not guess providers from row IDs");
 });
 
 test("middleware rewrites the resolved config and records coverage", () => {

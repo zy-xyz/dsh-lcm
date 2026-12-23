@@ -91,6 +91,18 @@ test("a refused value changes nothing, not even the rows that accepted", () => {
   for (const off of offs) off();
 });
 
+test("preset selection persists, distinguishes all from none, and survives repeated toggles", () => {
+  fs.rmSync(path.join(home, "lcm-live.json"), { force: true });
+  assert.equal(live.enabledPresetIds(), null, "no setting keeps all presets enabled");
+  live.applyLive({ enabledPresetIds: ["alpha", "removed-preset", "alpha"] });
+  assert.deepEqual(live.enabledPresetIds(), ["alpha", "removed-preset"], "IDs are unique but unavailable IDs stay visible to clients");
+  assert.deepEqual(live.overlayFor("presets"), { enabledPresetIds: ["alpha", "removed-preset"] });
+  live.applyLive({ enabledPresetIds: [] });
+  assert.deepEqual(live.enabledPresetIds(), [], "an empty list opts out every preset");
+  live.applyLive({ enabledPresetIds: null });
+  assert.equal(live.enabledPresetIds(), null, "null restores historical all-presets behavior");
+});
+
 test("an unknown key is rejected before any row sees it", () => {
   const tool = consumer("tool", "vector", { vectorConcurrency: 4 });
   const off = tool.register();
@@ -138,7 +150,8 @@ test("the endpoint speaks GET/POST and refuses anything else", async () => {
   const { resolveConfig } = await import("../src/config.js");
   const tool = consumer("tool", "vector", { vectorConcurrency: 4 });
   const off = tool.register();
-  const routes = insightRoutes({ get: () => undefined }, resolveConfig({}));
+  const presetRegistry = { remoteExportList: async () => ({ presets: [{ id: "alpha", name: "Alpha", isDefault: true }, { id: "beta", name: "Beta", broken: "bad config", isDefault: false }] }) };
+  const routes = insightRoutes({ get: (name) => name === "agentPresets" ? presetRegistry : undefined }, resolveConfig({}));
   const route = routes.find((entry) => entry.path === "/lcm-insight/config");
   assert.notEqual(route, undefined);
 
@@ -170,11 +183,18 @@ test("the endpoint speaks GET/POST and refuses anything else", async () => {
   assert.equal(read.status, 200);
   assert.ok(Array.isArray(read.body.keys), "the form's field list comes from the server");
   assert.equal(read.body.values.vectorConcurrency, 4);
+  assert.equal(read.body.values.enabledPresetIds, null, "missing selection keeps all presets enabled");
+  assert.deepEqual(read.body.presets.map(({ id }) => id), ["alpha", "beta"]);
+  assert.equal(read.body.presetsAvailable, true);
 
   const written = await call("POST", JSON.stringify({ vectorConcurrency: 19 }));
   assert.equal(written.status, 200);
   assert.equal(written.body.values.vectorConcurrency, 19);
   assert.equal(tool.state.vectorConcurrency, 19);
+
+  const presetWrite = await call("POST", JSON.stringify({ enabledPresetIds: ["alpha", "deleted-preset"] }));
+  assert.equal(presetWrite.status, 200);
+  assert.deepEqual(presetWrite.body.values.enabledPresetIds, ["alpha", "deleted-preset"], "unknown IDs persist so the UI can display and clear them");
 
   const refused = await call("POST", JSON.stringify({ nope: 1 }));
   assert.equal(refused.status, 400);
@@ -272,7 +292,7 @@ test("every field carries a Chinese name and an explanation", async () => {
   // and a label without a sentence about what the value does leaves the reader
   // guessing at 39 compaction knobs.
   const keys = live.describeKeys();
-  assert.equal(keys.length, 70, "the whole surface is exposed");
+  assert.equal(keys.length, 73, "the whole surface is exposed, including preset selection");
   for (const entry of keys) {
     assert.equal(typeof entry.label, "string", entry.key + " has a label");
     assert.notEqual(entry.label, entry.key, entry.key + " must have a human name, not the raw key");

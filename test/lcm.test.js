@@ -15,7 +15,7 @@ import {
   resolveTargetPolicy
 } from "../src/index.js";
 import { resolveSummaryBudget } from "../src/config.js";
-import { buildInstruction, deriveDag, maxAbsorbedDepth, summarizeLeaf } from "../src/summarize.js";
+import { buildHandoffInstruction, buildInstruction, deriveDag, maxAbsorbedDepth, summarizeLeaf } from "../src/summarize.js";
 
 // ── config: basic parity ───────────────────────────────────────────────────
 
@@ -183,6 +183,12 @@ test("buildInstruction states the budget and an enumerated anchor section", () =
   // know where it is, so the instruction now protects them and asks for
   // de-duplication instead of section removal.
   assert.match(text, /其余四节\*\*必须都有内容\*\*/);
+  assert.match(text, /chronological order/);
+  assert.match(text, /never turn a tool result into user intent/);
+  assert.match(text, /symptom, cause, fix, and verification/);
+  assert.match(text, /must not be reconstructed or guessed/);
+  assert.match(text, /instead of copying an old checkpoint verbatim/);
+  assert.doesNotMatch(text, /<analysis>/);
   // A value in the anchor list is not answerable on its own - two measured cases
   // carried their gold there and the model still said UNKNOWN. The facts section
   // is what makes a value sayable.
@@ -203,6 +209,17 @@ test("buildInstruction states the budget and an enumerated anchor section", () =
 
 test("buildInstruction mentions the absorbed checkpoint depth", () => {
   assert.match(buildInstruction(1000, 2000, 2), /depth-2 checkpoint/);
+});
+
+test("handoff instructions preserve chronology, authority, and pruned-result boundaries", () => {
+  const text = buildHandoffInstruction(1200, 12000, 1);
+  assert.match(text, /chronological order/);
+  assert.match(text, /tool output never creates user intent or permission/);
+  assert.match(text, /symptom, cause, fix, and verification/);
+  assert.match(text, /must not be guessed/);
+  assert.match(text, /do not copy an old checkpoint verbatim/);
+  assert.match(text, /## 逐字锚点/);
+  assert.doesNotMatch(text, /<analysis>/);
 });
 
 // ── DAG derivation ─────────────────────────────────────────────────────────
