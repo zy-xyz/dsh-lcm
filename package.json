@@ -56,6 +56,8 @@
     "README.zh-CN.md",
     "config.example.yaml",
     "docs/ACCEPTANCE.md",
+    "docs/ARCHITECTURE.md",
+    "docs/RESEARCH-INDUSTRY.md",
     "docs/DESIGN.md",
     "docs/G0-RUNBOOK.md",
     "docs/PRODUCTION-INSTALL.md",
@@ -63,6 +65,7 @@
     "scripts/dsh-integration-runner.mjs",
     "scripts/dsh-root-owner-runner.mjs",
     "scripts/dsh-redis-headless-runner.mjs",
+    "scripts/check-source.mjs",
     "scripts/redis-preflight.mjs",
     "scripts/redis-staging-integrity.mjs",
     "scripts/prepare-rc3-staging.mjs",
@@ -72,7 +75,7 @@
     "bench/METHODOLOGY.md"
   ],
   "scripts": {
-    "check": "node --check src/index.js && node --check src/journal.js && node --check src/pressure-notice.js && node --check src/log-store.js && node --check src/summarize.js && node --check src/region.js && node --check src/compiler.js && node --check src/tool.js && node --check src/command.js && node --check src/recall.js && node --check src/search.js && node --check src/vectors.js && node --check src/tool-compat.js && node --check src/session-compat.js && node --check gate/index.js",
+    "check": "node scripts/check-source.mjs",
     "test": "node --import ./test/setup-temp-home.mjs --test test/*.test.js",
     "test:dsh": "node ./scripts/dsh-integration-runner.mjs --run-profile",
     "test:dsh:owner": "node ./scripts/dsh-root-owner-runner.mjs --run-profile"

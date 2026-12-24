@@ -884,7 +884,7 @@ out (HTTP 504); Agent2API/hy4free: provi…
 
 1. 传输层已修（`node:http`，超时归调用方）
 2. **这一轮不再跑长 prompt 测量** —— 网关冷却中，继续打只会得到更多 429，并把噪声记成结论
-3. 重跑的正确姿势：等网关冷却，或把 `--sample` 调小、串行、并把 `finish_reason` 与 `usage` 逐题落盘（`acon-final.mjs` 已经这么做，只差把 error 行也写进 JSON）
+3. 重跑的正确姿势：等网关冷却，或把 `--sample` 调小、串行、并把 `finish_reason` 与 `usage` 逐题落盘（`bench/experiments/acon-final.mjs` 已经这么做，只差把 error 行也写进 JSON）
 
 **这一节的教训比数字重要**：连续几小时对同一个网关打 150k-token 的 prompt，会把「模型表现」和「网关排期」混成一个数。以后长 prompt 的 A/B 必须先确认网关健康（成功一次小请求 + 看一次 `usage`），再开始计分。
 ### 15 题跑完：叶块 **4/15**，和整段的 2/15 没有本质差别
@@ -1492,4 +1492,3 @@ import { complete } from "./llm.mjs";                      ← 压缩调用是 h
 | C 关掉 preset registry 的默认 preset | 影响所有会话的 preset 能力，风险高 | 不建议 |
 
 **结论：`web` 要换引擎，必须先做 B。**
-

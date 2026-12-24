@@ -18,7 +18,7 @@
 
 ### G2.10：固定15题
 
-原脚本 basic15.mjs 的固定题目 ID（复用历史 JSON）：
+原脚本 `bench/experiments/basic15.mjs` 的固定题目 ID（复用历史 JSON）：
 
 ```text
 e47becba 95bcc1c8 76d63226 00ca467f 81507db6

@@ -1,9 +1,9 @@
 # Design: how `dsh-lcm` compacts a session
 
-This describes the engine as it ships at 0.8.0. The previous version of this file
-was a decision memo written before the code existed; its milestones are now either
-shipped in a different shape or dropped, and the last section lists where it and
-the code disagree.
+This document records the compression invariants and failure evidence first written
+for 0.8.0. Its implementation details and line references can drift as the engine
+evolves. For the current module layout and ownership boundaries, see
+[`ARCHITECTURE.md`](./ARCHITECTURE.md).
 
 One invariant holds everything below together: the append-only session log is the
 truth and a checkpoint is a view over it. Every mechanism in this package exists

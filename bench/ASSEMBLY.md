@@ -302,7 +302,7 @@ $ node /tmp/sim-assembly.mjs fix
 
 ## 7. 顺带该修正的两处文档陈述
 
-1. `bench/REPORT.md:1076` 与 `SESSION-STATE.md:26` 都把"单条替换约束"指向 **§21**，但 `bench/REPORT.md:432` 的 §21 是向量臂。这条约束在仓库里**没有任何契约引用**——本文 §1 是它的第一份出处。
+1. `bench/REPORT.md:1076` 与 `docs/archive/SESSION-STATE-2026-11.md:26` 都把"单条替换约束"指向 **§21**，但 `bench/REPORT.md:432` 的 §21 是向量臂。这条约束在仓库里**没有任何契约引用**——本文 §1 是它的第一份出处。
 2. `src/config.js:56-62` 说 lcm-x "keeps every leaf"，而本仓库的叶块从最老节点起切，叶**不被保留**（§3 实测：表面恒为 1 个 checkpoint，depth 线性增长）。这句话描述的是目标而非现状。
 
 ---

@@ -403,7 +403,7 @@ verified in a live profile.
   memory-bench's agentic grep arm, SUMER's goal-directed search): compression is
   lossy, and what wins is keeping lightweight pointers and fetching on demand.
   That is the architecture here, which is why recoverability is 100% while the
-  checkpoint is 3.8k tokens. See [RESEARCH-INDUSTRY.md](RESEARCH-INDUSTRY.md).
+  checkpoint is 3.8k tokens. See [RESEARCH-INDUSTRY.md](docs/RESEARCH-INDUSTRY.md).
 - **The DAG is derived, not stored.** `deriveDag()` reconstructs checkpoint
   depth from `compaction/summary` events plus their replacement message. No side
   store, no migration, rebuildable after any restart.
