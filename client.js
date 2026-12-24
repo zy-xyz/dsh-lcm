@@ -221,6 +221,20 @@ window.__ModuleLoader__.load({
         obsScopeFull: 'scope: full session history',
         obsScopeRecent: 'scope: recent 30 checkpoints per session',
         obsRows: 'rows measured',
+        econTitle: 'Penro economics — this session (50:1:200 scenario)',
+        econNote: 'Cached-read token equivalents estimated for this active session under the 50:1:200 scenario (input:cache:output), not billed amounts. Larger tau_steps or more offloads lower suffix rewrite cost; rereads add recall cost. Model-derived estimates, not measured billing.',
+        econTauSteps: 'tau steps',
+        econOffloadQ: 'offload q',
+        econOffloads: 'offloads',
+        econRereads: 'rereads',
+        econEstimates: 'estimates',
+        econBreakEven: 'break-even requests',
+        econSuffix: 'suffix tokens',
+        econFixed: 'fixed cached equiv.',
+        econCuts: 'local cuts',
+        econRework: 'expected rework',
+        econNet: 'net cached equiv.',
+        econNoData: 'No economics observation data for this session yet (50:1:200 scenario; not billed amounts).',
         savedDaily: 'Saved per day (est.)',
         filter: 'Filter',
         liveParamsUnavailable: 'live values not available right now',
@@ -370,6 +384,20 @@ window.__ModuleLoader__.load({
         pressureNote: '占压缩触发阈值的百分比；越过 100% 为红色。',
         pressureUnknown: '未知',
         obsRows: '样本行',
+        econTitle: 'Penro 经济性 — 本会话（50:1:200 假设场景）',
+        econNote: '本活跃会话按 50:1:200（输入:缓存:输出）假设场景估算的 cache 读 token 当量，非实际计费金额。tau_steps 越大、offloads 越多，后缀重写成本越低；rereads 计入回读成本。数值为模型估算，不是计费实测。',
+        econTauSteps: 'tau 步数',
+        econOffloadQ: '卸载分位 q',
+        econOffloads: '卸载次数',
+        econRereads: '回读次数',
+        econEstimates: '估算次数',
+        econBreakEven: '回本请求数',
+        econSuffix: '后缀 tokens',
+        econFixed: '固定 cache 当量',
+        econCuts: '本地小切次数',
+        econRework: '预计回读成本',
+        econNet: 'tau 步净收益',
+        econNoData: '本会话暂无经济性观测数据（50:1:200 假设场景，非实际账单）。',
         savedDaily: '每日回收（估算）',
         filter: '筛选',
         liveParamsUnavailable: '当前运行值暂不可得',
@@ -437,6 +465,21 @@ window.__ModuleLoader__.load({
     function pct(value) {
       if (value === null || value === undefined || !Number.isFinite(value)) return '—';
       return (value * 100).toFixed(value >= 0.1 ? 0 : 1) + '%';
+    }
+
+    /** Signed cached-read token equivalent: preserves negatives (net loss). */
+    function tokSigned(value) {
+      if (value === null || value === undefined) return '—';
+      const n = Number(value);
+      if (!Number.isFinite(n)) return '—';
+      return (n < 0 ? '-' : '') + tok(Math.abs(n));
+    }
+
+    /** Decimal ratio such as offload_q, shown only when finite. */
+    function dec(value) {
+      if (value === null || value === undefined) return '—';
+      const n = Number(value);
+      return Number.isFinite(n) ? n.toFixed(2) : '—';
     }
 
     function ratioText(value) {
@@ -2342,7 +2385,12 @@ window.__ModuleLoader__.load({
     function SessionView({ data, t }) {
       const report = data.report;
       const totals = report.totals;
-      if (totals.count === 0) return h('div', { className: 'lcmi-msg' }, t('emptySession'));
+      if (totals.count === 0) {
+        return h(React.Fragment, null,
+          h('div', { className: 'lcmi-msg' }, t('emptySession')),
+          h(Card, { title: t('econTitle') }, h(EconomicsPanel, { economics: data.economics, t }))
+        );
+      }
 
       const share = data.tokens !== null && data.threshold ? data.tokens / data.threshold : null;
       const spans = report.spans.map((s) => ({ label: s.label, value: s.count }));
@@ -2449,6 +2497,7 @@ window.__ModuleLoader__.load({
                 ))
               )
             ),
+        h(Card, { title: t('econTitle') }, h(EconomicsPanel, { economics: data.economics, t })),
         h(Card, { title: t('obsTitle') }, h(UsagePanel, { obs: usage, t, scopeNote: t('obsScopeFull') })),
         h(Card, { title: t('kept') + ' / ' + t('saved') },
           h(CompositionBar, {
@@ -2513,6 +2562,53 @@ window.__ModuleLoader__.load({
           )
         ),
         h('div', { className: 'lcmi-note' }, t('estimated'))
+      );
+    }
+
+    /**
+     * Session-level Penro economics readout, fed by `data.economics` on
+     * `/lcm-insight/session`. Adapted from Tranquillitatis-Lab/dsh-live-compact
+     * 1.3.0 (Penro Loop v1.2.0 by Xiangjin Xie, Apache-2.0; see src/LICENSE-PENRO
+     * and src/NOTICE). Every field is optional: a missing or null value is shown as
+     * unavailable, never as zero or as a computed guess.
+     */
+    function EconomicsPanel({ economics, t }) {
+      if (economics === null || economics === undefined) {
+        return h('div', { className: 'lcmi-note', 'data-unavailable': 'true' }, t('econNoData'));
+      }
+      const numeric = (key) => {
+        const value = economics[key];
+        return typeof value === 'number' && Number.isFinite(value) ? value : null;
+      };
+      const fields = [
+        { key: 'tau_steps', label: t('econTauSteps'), fmt: String },
+        { key: 'offload_q', label: t('econOffloadQ'), fmt: dec },
+        { key: 'offloads', label: t('econOffloads'), fmt: tok },
+        { key: 'rereads', label: t('econRereads'), fmt: tok },
+        { key: 'estimates', label: t('econEstimates'), fmt: tok },
+        { key: 'break_even_requests', label: t('econBreakEven'), fmt: (v) => v === null ? t('obsUnavailable') : String(v) },
+        { key: 'suffix_tokens', label: t('econSuffix'), fmt: tok },
+        { key: 'fixed_cached_equivalent', label: t('econFixed'), fmt: tok },
+        { key: 'cuts', label: t('econCuts'), fmt: tok },
+        { key: 'expected_rework_cached_equivalent', label: t('econRework'), fmt: tok },
+        { key: 'net_cached_equivalent', label: t('econNet'), fmt: tokSigned }
+      ];
+      return h(React.Fragment, null,
+        h('div', { className: 'lcmi-metrics' },
+          fields.map(({ key, label, fmt }) => {
+            const value = numeric(key);
+            const missing = value === null;
+            return h('div', { key, className: 'lcmi-metric' },
+              h('span', { className: 'k' }, label),
+              h('span', {
+                className: 'v',
+                'data-field': key,
+                'data-unavailable': missing ? 'true' : 'false'
+              }, missing ? t('obsUnavailable') : fmt(value))
+            );
+          })
+        ),
+        h('div', { className: 'lcmi-note', style: { marginTop: '8px' } }, t('econNote'))
       );
     }
 

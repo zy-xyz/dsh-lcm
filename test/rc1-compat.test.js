@@ -4,7 +4,7 @@ import test from "node:test";
 
 const toolsManifestPath = new URL("../node_modules/@deepseek-ai/dsh-tools/package.json", import.meta.url);
 const toolsManifest = existsSync(toolsManifestPath) ? JSON.parse(readFileSync(toolsManifestPath, "utf8")) : null;
-const isSupportedDsh03 = toolsManifest && /^0\.3\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(toolsManifest.version);
+const isSupportedDsh = toolsManifest && (toolsManifest.version === "0.4.0-alpha.1" || /^0\.3\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(toolsManifest.version));
 const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const DSH_PEERS = [
   "@deepseek-ai/dsh-compaction",
@@ -16,24 +16,24 @@ const DSH_PEERS = [
   "@deepseek-ai/dsh-util-values"
 ];
 const PRE_03_RANGE = ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0";
-const DSH_03_RANGE = ">=0.3.0-0 <0.4.0-0";
+const DSH_03_RANGE = ">=0.3.0-0 <0.4.0-0 || 0.4.0-alpha.1";
 
-test("DSH peer ranges admit the whole 0.3 line without listing RCs individually", () => {
+test("DSH peer ranges admit the 0.3 line and the tested 0.4 alpha", () => {
   for (const peer of DSH_PEERS) {
     const expected = peer === "@deepseek-ai/dsh-credentials" ? DSH_03_RANGE : `${PRE_03_RANGE} || ${DSH_03_RANGE}`;
     assert.equal(manifest.peerDependencies[peer], expected, `${peer} supported range`);
   }
 });
 
-test("installed DSH fixture is within the supported 0.3 line", { skip: !toolsManifest }, () => {
-  assert.ok(isSupportedDsh03, `unsupported DSH fixture: ${toolsManifest.version}`);
+test("installed DSH fixture is supported", { skip: !toolsManifest }, () => {
+  assert.ok(isSupportedDsh, `unsupported DSH fixture: ${toolsManifest.version}`);
   for (const peer of DSH_PEERS) {
     const installed = JSON.parse(readFileSync(new URL(`../node_modules/${peer}/package.json`, import.meta.url), "utf8"));
     assert.equal(installed.version, toolsManifest.version, `${peer} matches the installed DSH fixture`);
   }
 });
 
-test("DSH 0.3 production APIs load plugin modules and schema", { skip: !isSupportedDsh03 }, async () => {
+test("DSH production APIs load plugin modules and schema", { skip: !isSupportedDsh }, async () => {
   const [{ default: Engine }, toolModule, dshTools, llm, session, toolsPipeline, compaction, tokenMeter, utilValues] = await Promise.all([
     import("../src/index.js"),
     import("../src/tool.js"),
@@ -73,7 +73,7 @@ test("DSH 0.3 production APIs load plugin modules and schema", { skip: !isSuppor
   assert.equal(officialNative, toolsPipeline.NativeToolRegistry, "official Native preset re-exports the package registry class");
 });
 
-test("DSH 0.3 compat contributions follow host-selected Native and PTC roots", { skip: !isSupportedDsh03 }, async () => {
+test("DSH compat contributions follow host-selected Native and PTC roots", { skip: !isSupportedDsh }, async () => {
   const [{ Context }, { ToolsService }, { NativeToolRegistry }, { PtcToolRegistry }, { defineTool }, { registerToolCompat }] = await Promise.all([
     import("@deepseek-ai/cordis"),
     import("@deepseek-ai/dsh-tools"),

@@ -27,6 +27,7 @@ import { deriveEventMessage } from "./events.js";
 import { applyLive, describeKeys, describeLive } from "./live.js";
 import { appendLog, readLogs } from "./log-store.js";
 import { resolveContextThresholdRatio } from "./config.js";
+import { feedbackSnapshot } from "./penro-feedback.js";
 
 /** Chars per token, measured against `dsh-token-meter` on real checkpoint bodies. */
 const CHARS_PER_TOKEN = 3.9;
@@ -1734,8 +1735,10 @@ const vectorReadyForStats = resolved.enabled === true;
           sendJson(res, 400, { error: "id must be a session id" });
           return;
         }
+        const liveSession = ctx.get("sessions")?.get?.(id) ?? null;
         const snapshot = sessionSnapshots.get(id);
         if (snapshot !== undefined && Date.now() - snapshot.at < RECHECK_INTERVAL_MS) {
+          snapshot.body.economics = feedbackSnapshot(liveSession);
           sendJson(res, 200, snapshot.body);
           return;
         }
@@ -1746,7 +1749,6 @@ const vectorReadyForStats = resolved.enabled === true;
         }
         // Same live-log path as the app view: opening the live session's own row
         // must not re-inflate a 22 MB file the host already holds in memory.
-        const liveSession = ctx.get("sessions")?.get?.(id) ?? null;
         const report = cachedReport(entry.file, entry.mtimeMs, liveSession?.log ?? null);
         if (report === null) {
           // The session handler's own failure path: an unreadable log is not a 400, and
@@ -1783,6 +1785,7 @@ const vectorReadyForStats = resolved.enabled === true;
           title: sessionTitle(titleDir, id),
           updatedAt: entry.mtimeMs,
           report,
+          economics: feedbackSnapshot(liveSession),
           tokens: pressure?.tokens ?? null,
           threshold: pressure?.threshold ?? null,
           composition: pressure?.composition ?? null,

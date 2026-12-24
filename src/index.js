@@ -39,6 +39,10 @@ import { appendAssertions, buildAssertionInstruction, markMined, parseAssertions
 import { appendRollup, buildRollupInstruction, buildRollupRecord, isChronology, pendingRollups, planDayRollups, readRollups } from "./rollup.js";
 import { SurfaceChangedError, buildCheckpointMessage, assertNoActiveCompaction, commitBatchSurface, compactSurfaceRegion, compileRegionLeaf, inspectCompactionEntryState, prepareCompaction, selectCompactableRange, selectCompactableRanges, validateSurfaceRegion } from "./region.js";
 import { ProactiveCompaction, ProactiveError, proactiveRoot } from "./proactive.js";
+import { feedbackFor } from "./penro-feedback.js";
+import { ingress } from "./ingress.js";
+import { localCut } from "./local-cut.js";
+import { applyPreview } from "./ingress.js";
 import { EmphasisError } from "./emphasis.js";
 import { defineCompactTool, renderJob, renderOffer } from "./proactive-tool.js";
 import { consume as consumeNotice, hydrateFromDurableRows, newNoticeState, noticeText, shouldNotice } from "./pressure-notice.js";
@@ -1281,9 +1285,8 @@ export class LcmCompactionEngine extends CompactionEngine {
    * model-request overflow recovery. `compactIfNeeded` and `compactPressure`
    * stay dynamically dispatched so subclass overrides are honored at event time.
    *
-   * The five listeners are `dsh-compaction-basic`'s five: pre-step pressure,
-   * idle status, the `agent/request` model-switch gate, the session/event
-   * overflow bookkeeping, and `agent/request-error` overflow recovery.
+   * Handles pressure, idle status, model switches, session events and overflow
+   * recovery across both versions of the request event.
    */
   _registerAutomaticCompaction() {
     const { ctx } = this;
@@ -1291,7 +1294,12 @@ export class LcmCompactionEngine extends CompactionEngine {
       ctx.logger.info(`compaction (${trigger}): shadowed ${result.shadowedSeqs.length} surface nodes (seqs ${result.shadowedRange.start}-${result.shadowedRange.end}, ~${result.shadowedTokenCount} tokens) with the instant compiler`);
     };
     const disposers = [];
-    disposers.push(ctx.on("agent/pre-step", async ({ agent, signal }, next) => {
+    disposers.push(ctx.on("tools/result", (exec, result) => {
+      if (exec.name !== "read" || result.isError || !this.ownsAgent(exec.agent)) return;
+      const path = exec.arguments?.file_path;
+      if (typeof path === "string") feedbackFor(exec.agent.session).read(path);
+    }));
+    disposers.push(ctx.on("agent/pre-step", async ({ agent, signal, turn, step }, next) => {
       // NOT MY AGENT: another engine row is the provider for this session, so this
       // listener must be a pass-through. It still sits in the chain (Cordis delivers
       // by scope ancestry), it just has nothing to say about the step.
@@ -1303,6 +1311,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       // only add another fold nobody can recover from.
       if (await this._flushGate(agent)) return next();
       if (!signal.aborted) try {
+        if (agent.session?.surface !== undefined) feedbackFor(agent.session).beginStep(turn, step);
         // THE SAFE BOUNDARY for a model-requested checkpoint. A tool call is always
         // inside a tool-call/result pair, and replacing a span that straddles the pair
         // is exactly what the region transaction refuses; between steps the pair is
@@ -1314,6 +1323,14 @@ export class LcmCompactionEngine extends CompactionEngine {
         // transaction only - no model call - so the turn is not delayed by it.
         const folded = await this._commitBackgroundAtBoundary(agent, signal);
         if (folded !== null) logResult(folded.compiled === undefined ? folded : { shadowedSeqs: folded.shadowedSeqs ?? [folded.start], shadowedRange: { start: folded.start, end: folded.end }, shadowedTokenCount: folded.shadowedTokens }, "background body");
+        // Commit prepared bodies before the local append-only tool-result previews:
+        // changing the surface first would stale a body that was already paid for.
+        if (agent.session?.surface !== undefined) {
+          const feedback = feedbackFor(agent.session);
+          ingress(agent.session, this.ctx.tokenMeter, feedback);
+          const local = localCut(agent.session, this.ctx.tokenMeter, feedback);
+          if (local !== null) applyPreview(agent.session, this.ctx.tokenMeter, feedback, local.seq, local.text, "cut");
+        }
         // SOFT THRESHOLD: `compactIfNeeded` prices the route and HANDS the work to the
         // background job (see the `defer` option below), then returns — the turn is
         // never delayed by a model call. A returning-from-idle sweep is the exception
@@ -1546,7 +1563,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       // the check keeps the rule single: an engine only touches its own agents.
       if (agent !== undefined && this.ownsAgent(agent)) this.overflowRetries.delete(agent);
     }));
-    disposers.push(ctx.on("agent/request-error", async ({ agent, failure, signal }, next) => {
+    const recoverOverflow = async ({ agent, failure, signal }, next) => {
       if (failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next();
       // Overflow recovery is a compaction, so only the owner may attempt it.
       if (!this.ownsAgent(agent)) return next();
@@ -1574,6 +1591,11 @@ export class LcmCompactionEngine extends CompactionEngine {
       if (result !== null) logResult(result, "context overflow recovery");
       this.overflowRetries.set(agent, retries + 1);
       return { kind: "retry" };
+    };
+    disposers.push(ctx.on("agent/request-error", recoverOverflow));
+    disposers.push(ctx.on("agent/request-finish", ({ agent, reason, signal }, next) => {
+      if (reason.kind !== "error" && reason.kind !== "aborted") return next();
+      return recoverOverflow({ agent, failure: reason.failure, signal }, next);
     }));
     return () => {
       for (const dispose of disposers) {

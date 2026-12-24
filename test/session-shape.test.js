@@ -36,7 +36,6 @@ test("sessionEvents reads a real Session through snapshotEvents()", () => {
   assert.equal("events" in session, false, "a real Session has no `events` property");
   assert.deepEqual(sessionEvents(session), events, "the accessor finds the log anyway");
 });
-
 test("sessionEvents keeps the fixture path working", () => {
   const events = [checkpoint(1, T0, "a".repeat(400))];
   assert.deepEqual(sessionEvents({ events }), events, "an `events` array still wins");
@@ -152,4 +151,3 @@ test("coverage still hides visible messages when the strict surface fold refuses
   ];
   assert.deepEqual(panel.sort(), expected.sort(), "the two shadowed messages are counted, the visible replacement is not");
 });
-

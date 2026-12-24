@@ -245,3 +245,44 @@ test("the emergency overflow path stays synchronous and safe", { skip }, async (
   assert.ok(w.session.log.filter((event) => event.type === "compaction/start").length >= 1, "and it wrote a transaction");
   assert.equal(w.engine.pendingFloors?.has(w.session.id) ?? false, false, "the emergency path owes no background floor");
 });
+
+test("only successful reads on our model steps update the session reuse horizon", { skip }, async () => {
+  const { feedbackFor } = await import("../src/penro-feedback.js");
+  const { agent, session, engine } = world({ turns: 1, gated: false });
+  const bank = feedbackFor(session);
+  const step = step => agent.ctx.waterfall("agent/pre-step", { agent, turn: 1, step, signal: new AbortController().signal }, () => ({ kind: "accept", messages: [] }));
+  const read = (isError, owner = agent) => agent.ctx.emit("tools/result",
+    { agent: owner, name: "read", arguments: { file_path: "file" } }, { isError });
+  engine.compactIfNeeded = async () => null;
+  await step(1);
+  read(false);
+  await step(2);
+  read(true);
+  read(false, { session });
+  assert.equal(bank.snapshot().tau_steps, 10);
+  read(false);
+  assert.ok(bank.snapshot().tau_steps < 10);
+});
+
+test("request-finish forwards success and unrelated failures, and only retries after overflow recovery", { skip }, async () => {
+  const { agent, session } = world({ gated: false });
+  const { CONTEXT_WINDOW_EXCEEDED_CODE: code } = await import("@deepseek-ai/dsh-llm");
+  const finish = (reason, signal = new AbortController().signal) =>
+    agent.ctx.waterfall("agent/request-finish", { agent, reason, signal }, () => "forwarded");
+  const overflow = { kind: "error", failure: { code } };
+  const generation = session.surface.replaceGeneration;
+  assert.equal(await finish({ kind: "stop" }), "forwarded");
+  assert.equal(await finish({ kind: "error", failure: { code: "RATE_LIMIT" } }), "forwarded");
+  assert.equal(await finish({ ...overflow, kind: "aborted" }, AbortSignal.abort()), "forwarded");
+  assert.equal(session.surface.replaceGeneration, generation);
+  assert.deepEqual(await finish(overflow), { kind: "retry" });
+  assert.ok(session.surface.replaceGeneration > generation);
+  assert.equal(await finish(overflow), "forwarded");
+});
+
+test("request-error still recovers overflow on older hosts", { skip }, async () => {
+  const { agent } = world({ gated: false });
+  const { CONTEXT_WINDOW_EXCEEDED_CODE: code } = await import("@deepseek-ai/dsh-llm");
+  const payload = { agent, failure: { code }, signal: new AbortController().signal };
+  assert.deepEqual(await agent.ctx.waterfall("agent/request-error", payload, () => undefined), { kind: "retry" });
+});

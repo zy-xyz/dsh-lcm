@@ -33,6 +33,7 @@ import { insightRoutes, readLog, sessionFiles, warmReports } from "./insight.js"
 import { deriveEventMessage } from "./events.js";
 import { readRollups } from "./rollup.js";
 import { registerToolCompat } from "./tool-compat.js";
+import { feedbackFor } from "./penro-feedback.js";
 
 const name = "tool-lcm-expand";
 // `webServer` carries the insight endpoints. Declaring it here rather than adding a
@@ -214,6 +215,8 @@ function executeRecall(exec, type, id, resolved, maxTokens) {
     throw new HarnessError(error.message, "RECALL_INVALID_BUDGET", { cause: error });
   }
   const recalled = recallSession(agent.session, selections, { maxRecallTokens: budget });
+  const feedback = feedbackFor(agent.session);
+  for (const seq of recalled.seqs) feedback.reread(seq);
   return {
     text: recalled.text,
     recalled: recalled.recalled,

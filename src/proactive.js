@@ -43,6 +43,38 @@ import { buildCheckpointMessage, prepareCompaction, selectCompactableRanges, val
 import { validateEmphasis } from "./emphasis.js";
 import { resolveSummaryBudget } from "./config.js";
 import { nextDecisionId, sessionTag } from "./diagnostics.js";
+import { computeFixedCompactionCost, computeReworkCost, SCENARIO_RATES } from "./penro-cost.js";
+import { feedbackFor } from "./penro-feedback.js";
+import { DEFAULT_MAX_RECALL_TOKENS } from "./recall.js";
+
+// Warm span-only summary request, budget-sized output and one cold rewrite.
+// The optional feedback scenario prices a single possible archive read.
+export function estimateOfferCost(nodes, lastSeq, span, budget, latestTokens, feedback) {
+  let suffix = 0;
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    if (nodes[i].seq === lastSeq) break;
+    suffix += nodes[i].tokens;
+  }
+  const fixed = computeFixedCompactionCost(SCENARIO_RATES, 1, latestTokens, budget, suffix + budget);
+  const saved = span - budget;
+  const extra = feedback ? Math.round(feedback.offload_q * computeReworkCost(
+    SCENARIO_RATES, 1, latestTokens, Math.min(span, DEFAULT_MAX_RECALL_TOKENS)
+  )) : 0;
+  return {
+    scenario: feedback ? "warm_span_with_recall" : "warm_span_no_recall",
+    input_to_cached: SCENARIO_RATES[0],
+    output_to_cached: SCENARIO_RATES[2],
+    suffix_tokens: suffix,
+    fixed_cached_equivalent: fixed,
+    expected_rework_cached_equivalent: extra,
+    break_even_requests: saved > 0 ? Math.ceil((fixed + extra) / saved) : null,
+    ...(feedback && {
+      tau_steps: feedback.tau_steps,
+      offload_q: feedback.offload_q,
+      net_cached_equivalent: Math.round(saved * feedback.tau_steps - fixed - extra)
+    })
+  };
+}
 
 /**
  * How many candidates one offer may show when the ledger was built without an
@@ -365,6 +397,8 @@ export class ProactiveCompaction {
     const store = this.candidates.get(session.id) ?? new Map();
     this.candidates.set(session.id, store);
     const candidates = [];
+    const feedback = feedbackFor(session);
+    const observed = { ...feedback.snapshot(), total_tokens: measurement.totalTokens };
     for (const range of ranges) {
       let selection;
       try {
@@ -410,9 +444,13 @@ export class ProactiveCompaction {
         route_tokens: candidate.routeTokens,
         budget: candidate.budget,
         estimated_reclaim: Math.max(0, candidate.spanTokens - candidate.budget.default),
+        cost_estimate: estimateOfferCost(
+          measurement.nodes, candidate.seqs.at(-1), prepared.shadowedRouteTokenCount, candidate.budget.default, measurement.totalTokens, observed
+        ),
         expires_at: new Date(candidate.expiresAt).toISOString()
       });
     }
+    if (candidates.length) feedback.estimate(candidates[0].cost_estimate);
     this.save(session.id);
     const active = this.activeJob(session.id);
     return {

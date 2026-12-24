@@ -15,14 +15,15 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { ProactiveCompaction, ProactiveError, CANDIDATE_TTL_MS, READY_TTL_MS } from "../src/proactive.js";
+import { ProactiveCompaction, ProactiveError, CANDIDATE_TTL_MS, READY_TTL_MS, estimateOfferCost } from "../src/proactive.js";
 import { defineCompactTool, renderJob } from "../src/proactive-tool.js";
 
 let foldSurface;
 try {
   ({ foldSurface } = await import("@deepseek-ai/dsh-session/surface"));
-} catch {
-  foldSurface = null;
+} catch (error) {
+  if (!["ERR_PACKAGE_PATH_NOT_EXPORTED", "ERR_MODULE_NOT_FOUND"].includes(error.code)) throw error;
+  ({ foldSurface } = await import("@deepseek-ai/dsh-session-store"));
 }
 
 const SURFACE_TYPES = new Set(["system/message", "developer/message", "user/message", "assistant/message", "tool/result"]);
@@ -128,6 +129,16 @@ function settled(result) {
 
 // ── A. the ledger ──────────────────────────────────────────────────────────
 
+test("offer economics charges only the rewritten suffix and rounds up to whole requests", () => {
+  const nodes = [{ seq: 90, tokens: 1000 }, { seq: 3, tokens: 200 }];
+  const early = estimateOfferCost(nodes, 90, 1000, 100, 2000);
+  assert.equal(early.suffix_tokens, 200);
+  assert.equal(early.fixed_cached_equivalent, 36700);
+  assert.equal(early.break_even_requests, 41);
+  assert.equal(estimateOfferCost(nodes, 3, 1000, 100, 2000).break_even_requests, 30);
+  assert.equal(estimateOfferCost(nodes, 3, 100, 100, 2000).break_even_requests, null);
+});
+
 test("offer mints opaque, stable candidate ids inside the engine budget window", { skip: foldSurface === null }, () => {
   const session = fakeSession();
   const { manager } = ledger();
@@ -138,6 +149,9 @@ test("offer mints opaque, stable candidate ids inside the engine budget window",
   for (const candidate of first.candidates) {
     assert.match(candidate.candidate_id, /^[0-9a-f-]{36}$/u, "ids are opaque uuids, not seqs");
     assert.ok(candidate.span_tokens > 0);
+    assert.equal(candidate.cost_estimate.scenario, "warm_span_with_recall");
+    assert.ok(candidate.cost_estimate.expected_rework_cached_equivalent > 0);
+    assert.ok(candidate.cost_estimate.suffix_tokens >= SPEC.retainTokens);
     assert.equal(candidate.budget.min, CONFIG.summaryFloorTokens);
     assert.equal(candidate.budget.max, CONFIG.checkpointCap);
     assert.ok(candidate.budget.default >= candidate.budget.min && candidate.budget.default <= candidate.budget.max);
