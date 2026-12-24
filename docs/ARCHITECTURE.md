@@ -7,7 +7,7 @@
 ```text
 DSH 宿主
   ├─ 插件与运行时编排：src/index.js
-  ├─ 前端客户端：client.js  ←→  /lcm-insight HTTP 只读接口
+  ├─ 前端客户端：client.js  ←→  /lcm-insight HTTP 观测与配置接口
   └─ 兼容门禁：gate/
               │
               └─ 纯前端不导入服务端模块或 Node API
@@ -15,8 +15,8 @@ DSH 宿主
 
 - `client.js` 是 DSH 声明的客户端入口。它只负责字典、视图、交互和呈现服务端返回的数据；不直接读 Session、文件、Redis 或宿主服务。客户端增加功能时通过已有 HTTP 路由取数据，不在前端复制后端算法。
 - `src/index.js` 是插件 composition root：声明配置、提供 `CompactionEngine`、确认 agent/session 所属关系、挂载生命周期和命令、协调后台任务。复杂逻辑放到按职责命名的模块，避免新增业务算法继续堆进这个文件。
-- `src/insight.js` 提供只读观测接口；`client.js` 通过它显示的 HTTP 响应边界与后端隔离。写操作留在引擎生命周期中。
-- `gate/index.js` 适配并验证不同 DSH API 版本。运行时功能不要反向依赖门禁模块。
+- `src/insight.js` 提供 `/lcm-insight/app`、`/lcm-insight/session` 和 `/lcm-insight/logs` 对应的观测路由。`/lcm-insight/config` 将配置变更交给 `src/live.js` 的 `applyLive`。会话压缩和提交仍由引擎协调。
+- `gate/index.js` 拦截预设加载时的 `internal/config`，结合 `src/preset-selection.js` 选择预设使用的压缩器。运行时功能不要反向依赖门禁模块。
 
 ## 后端模块归属
 
@@ -36,7 +36,7 @@ DSH 宿主
 
 ## 仓库根目录
 
-根目录只保留包和宿主约定的入口/元数据：`package.json`、`README*`、`CHANGELOG.md`、`LICENSE`、`SECURITY.md`、`.gitignore`、插件配置样例与补丁、`client.js`，以及 marketplace 读取的 `awesome-entry.yml`。
+根目录只保留包和宿主约定的入口/元数据：`AGENTS.md`、`package.json`、`README*`、`CHANGELOG.md`、`LICENSE`、`SECURITY.md`、`.gitignore`、插件配置样例与补丁、`client.js`，以及 marketplace 读取的 `awesome-entry.yml`。
 
 - `src/`、`gate/`、`test/` 分别放运行时模块、兼容门禁和自动化测试。
 - `docs/` 放维护文档；过期交接快照进入 `docs/archive/`，研究材料进入 `docs/research/`，证据材料放在 `docs/`。
@@ -48,7 +48,7 @@ DSH 宿主
 
 1. 依赖方向从客户端/宿主入口指向领域模块，再指向基础设施；底层模块不反向导入 `src/index.js`。
 2. 领域模块接收 Session、meter、feedback 等显式依赖；不自行寻找全局 Session、读取配置文件或注册宿主事件，除非它本身就是清晰标注的入口/基础设施边界。
-3. Session append-only 日志及 compaction 事务协议是权威状态；缓存、Redis 索引、统计和 HTTP 面板是可重建或只读视图。不能以摘要或 sidecar 替代原始事件。
+3. Session append-only 日志及 compaction 事务协议是权威状态；缓存、Redis 索引、统计和面板里的历史视图均为派生数据。不能以摘要或 sidecar 替代原始事件。
 4. 前端字段来自服务端稳定的 JSON 响应；金额/Token 估算必须说明价格场景和估算属性，不把估算伪装为实账。
 5. `package.json#exports` 是包公开接口清单。新内部模块默认不增加子路径导出；需要导出时必须有宿主外部消费者和兼容测试作为证据。
 

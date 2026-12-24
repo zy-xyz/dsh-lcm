@@ -46,7 +46,7 @@ import { applyPreview } from "./ingress.js";
 import { EmphasisError } from "./emphasis.js";
 import { defineCompactTool, renderJob, renderOffer } from "./proactive-tool.js";
 import { consume as consumeNotice, hydrateFromDurableRows, newNoticeState, noticeText, shouldNotice } from "./pressure-notice.js";
-import { ANCHOR_ONLY_SUFFIX, splitCheckpoint, HANDOFF_SKELETON, SUMMARY_SKELETON, buildHandoffInstruction, isEngineNoticeMessage, maxAbsorbedDepth, summarizeLeaf } from "./summarize.js";
+import { ANCHOR_BUDGET_RATIO, ANCHOR_ONLY_SUFFIX, splitCheckpoint, HANDOFF_SKELETON, SUMMARY_SKELETON, attributeAnchorPointers, buildHandoffInstruction, isEngineNoticeMessage, maxAbsorbedDepth, summarizeLeaf } from "./summarize.js";
 import { HOT_KEYS, hotKeysFor, overlayFor, registerLiveConsumer } from "./live.js";
 import { isCheckpoint, sessionFiles } from "./insight.js";
 import { nightlyDelayMs, nightlyOptions, selectIdleSessions } from "./nightly.js";
@@ -844,6 +844,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     this.proactive = new ProactiveCompaction({
       meter: this.ctx.tokenMeter,
       compile: (prepared, agent, signal, options) => this.compile(prepared, agent, signal, options),
+      directHandoff: (prepared, agent, options) => this.compileDirectHandoff(prepared, agent, options),
       config: this.config,
       dir: proactiveRoot(),
       // The model's preparation window is the SAME resource decision the automatic
@@ -1646,6 +1647,12 @@ export class LcmCompactionEngine extends CompactionEngine {
     const budget = Number.isSafeInteger(options?.targetTokens) && options.targetTokens > 0
       ? options.targetTokens
       : this.effectiveMaxTokens(prepared.shadowedTokenCount);
+    if (options?.summary !== undefined) {
+      if (options?.handoff !== true) {
+        throw new ProactiveError("SUMMARY_NOT_ALLOWED", "summary is only accepted for a handoff compilation.");
+      }
+      return this.compileDirectHandoff(prepared, agent, { budget, summary: options.summary });
+    }
     // A stage handoff uses its own structured instruction (progress / decisions /
     // constraints / remaining work / key references) while every engine rule —
     // anchors, retries, the shrink gate and the safe-boundary commit — is unchanged.
@@ -1826,6 +1833,79 @@ export class LcmCompactionEngine extends CompactionEngine {
       maxTokens: sentCeiling,
       usage: result.usage,
       rawOutput: result.rawOutput
+    };
+  }
+  /**
+   * Build a handoff checkpoint from a main-session supplied summary without a
+   * separate model call. The text is checkpoint data only: anchors are attributed
+   * against the shadowed span, framing and the shrink gate are unchanged, and
+   * the ordinary safe-boundary commit / stale checks still apply.
+   * @param prepared - priced selection snapshot.
+   * @param agent - the session owner whose routed model authored the summary.
+   * @param options - budget and the validated summary text.
+   * @returns a compiled body shaped for the handoff commit path.
+   */
+  compileDirectHandoff(prepared, agent, { budget, summary }) {
+    const target = routedTarget(prepared.session) ?? resolveSummarizationTarget(this.config, agent);
+    if (target === undefined || target.provider.length === 0 || target.model.length === 0) {
+      throw new ProactiveError("NO_ROUTE", "A direct handoff summary needs a routed provider/model to record its authorship.");
+    }
+    let text = summary;
+    if (this.config.anchorPointers !== false) {
+      text = attributeAnchorPointers(text, prepared.session, prepared.shadowedSeqs, Math.max(24, Math.floor(budget * ANCHOR_BUDGET_RATIO)));
+    }
+    if (text.trim().length === 0) {
+      throw new ProactiveError("SUMMARY_INVALID", "The direct handoff summary is empty after anchor attribution; call handoff again with summary prose.");
+    }
+    const original = splitCheckpoint(text);
+    const hasNarrative = original.prose.split("\n").some((line) => line.trim().length > 0 && !/^#{1,6}\s/u.test(line.trim()));
+    if (!hasNarrative) {
+      throw new ProactiveError("SUMMARY_INVALID", "The direct handoff summary must contain summary prose, not only headings or an anchor index.");
+    }
+    if (this.config.anchorPointers !== false && prepared.shadowedTokenCount >= 4096 && !hasAnchorPointer(original.anchors)) {
+      // Same recovery rule as the model path, but the deterministic index is the
+      // fallback: a direct summary must never trigger a second summary request.
+      const index = deterministicCheckpoint(prepared, Math.floor(budget * 0.2), true);
+      text = `${index}\n\n## 摘要正文\n${original.prose}`;
+    }
+    const tokens = estimateEntryTokens(text);
+    const limit = prepared.shadowedRouteTokenCount ?? prepared.shadowedTokenCount;
+    if (limit > 0 && tokens >= limit) {
+      throw new ProactiveError(
+        "SUMMARY_TOO_LARGE",
+        "The direct handoff summary is ~" + tokens + " tokens, not smaller than the ~" + limit + "-token shadowed span; shorten it and call handoff again."
+      );
+    }
+    const entries = [
+      {
+        seq: prepared.shadowedSeqs[0],
+        text: `[lcm stage handoff · ${prepared.shadowedSeqs.length} nodes · seqs ${prepared.start}-${prepared.end} · ~${prepared.shadowedTokenCount} → ~${tokens} tokens · anchors below carry (seq N): restore with lcm_expand, or find anything else with lcm_search]\n${text}`,
+        kind: "checkpoint"
+      }
+    ];
+    engineDebug(this.config, `direct handoff summary accepted tokens=${tokens} shadowed=${limit}`);
+    return {
+      entries,
+      stats: {
+        nodes: prepared.shadowedSeqs.length,
+        entries: 1,
+        toolCalls: 0,
+        toolResults: 0,
+        images: 0,
+        documents: 0,
+        reasoningElided: 0,
+        noiseElided: 0,
+        checkpoints: 1,
+        tokens,
+        elidedToolRows: 0,
+        elidedRows: 0
+      },
+      capped: false,
+      handoff: true,
+      // The main session's routed model authored this body. No independent
+      // summarization call was made, so no sent cap, usage or raw output exists.
+      provider: target.provider,
+      model: target.model
     };
   }
   /**
@@ -2564,6 +2644,9 @@ export class LcmCompactionEngine extends CompactionEngine {
       throw new ProactiveError("ENGINE_NOT_OWNER", "This compaction engine does not serve this agent's session; the engine that owns it answers lcm_compact.");
     }
     try {
+      if (args?.summary !== undefined && action !== "handoff" && ["offer", "apply", "status", "commit", "cancel"].includes(action)) {
+        throw new ProactiveError("SUMMARY_NOT_ALLOWED", "summary is only accepted with action=\"handoff\"; omit it for action=\"" + action + "\".");
+      }
       switch (action) {
         case "offer": {
           const spec = await this._proactiveSpec(agent);
@@ -2595,6 +2678,7 @@ export class LcmCompactionEngine extends CompactionEngine {
             requestId: args?.request_id,
             targetTokens: Number.isSafeInteger(args?.target_summary_tokens) ? args.target_summary_tokens : undefined,
             emphasis: args?.emphasis,
+            summary: args?.summary,
             signal: exec?.signal,
             ...this.proactiveIdentity(agent)
           }));
@@ -2675,6 +2759,16 @@ export class LcmCompactionEngine extends CompactionEngine {
       if (staleWhy !== undefined) {
         proactive.settleCommit(agent.session.id, job.id, { error: { code: "STALE_IDENTITY", message: staleWhy, name: "SurfaceChangedError" } });
         engineDebug(this.config, "model-requested body refused at the boundary: " + staleWhy);
+        continue;
+      }
+      // SPAN AT THE BOUNDARY, also before any transaction. The prepared body was
+      // priced for these exact seqs and their bytes; a replacement or edit inside
+      // the span makes it stale. Appends outside the span (a normal tail turn)
+      // keep it valid.
+      const spanWhy = proactive.spanStaleReason(agent.session, job.id);
+      if (spanWhy !== undefined) {
+        proactive.settleCommit(agent.session.id, job.id, { error: { code: "STALE_SPAN", message: spanWhy, name: "SurfaceChangedError" } });
+        engineDebug(this.config, "model-requested body refused at the boundary: " + spanWhy);
         continue;
       }
       if (floor !== undefined) {

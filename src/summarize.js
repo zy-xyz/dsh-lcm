@@ -890,7 +890,7 @@ function anchorTextOf(line) {
  * from that sentence on purpose, so prompt and code cannot drift apart.
  */
 const ANCHOR_LINE_CAP = 120;
-const ANCHOR_BUDGET_RATIO = 0.2;
+export const ANCHOR_BUDGET_RATIO = 0.2;
 
 /**
  * The section headings the instruction itself printed.

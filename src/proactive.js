@@ -90,6 +90,8 @@ export const MAX_CANDIDATES = 4;
 export const CANDIDATE_TTL_MS = 10 * 60 * 1000;
 /** How long a READY body may wait for its commit before it is reported timed out. */
 export const READY_TTL_MS = 30 * 60 * 1000;
+/** Longest direct main-session handoff summary accepted, in characters. */
+export const HANDOFF_SUMMARY_MAX_CHARS = 64 * 1024;
 /** Terminal jobs kept per session file (older ones are dropped on save). */
 const MAX_JOBS = 24;
 /** Candidates kept per session file. */
@@ -252,6 +254,29 @@ function refusalReceipt({ reasonCode, sessionId, jobId, candidateId, preEstimate
 }
 
 /**
+ * Validate the optional main-session handoff summary at the request boundary.
+ * @param summary - the caller's untrusted `summary` argument.
+ * @returns the trimmed body, or undefined when the argument was omitted.
+ */
+function validateHandoffSummary(summary) {
+  if (summary === undefined) return undefined;
+  if (typeof summary !== "string") {
+    throw new ProactiveError("SUMMARY_INVALID", "handoff summary must be a string when given.");
+  }
+  const text = summary.trim();
+  if (text.length === 0) {
+    throw new ProactiveError("SUMMARY_INVALID", "handoff summary must be non-empty when given; omit it to use the background summarizer.");
+  }
+  if (text.length > HANDOFF_SUMMARY_MAX_CHARS) {
+    throw new ProactiveError(
+      "SUMMARY_TOO_LARGE",
+      "handoff summary is " + text.length + " characters; the limit is " + HANDOFF_SUMMARY_MAX_CHARS + ". Shorten it or omit summary."
+    );
+  }
+  return text;
+}
+
+/**
  * The model-requested compaction ledger.
  *
  * One instance per engine row; all state is keyed by session id because two
@@ -261,11 +286,13 @@ export class ProactiveCompaction {
   /**
    * @param options - meter, compile hook, config, store dir, clock and logger.
    */
-  constructor({ meter, compile, config, dir, clock = () => Date.now(), log = () => undefined, maxConcurrent = 1 }) {
+  constructor({ meter, compile, directHandoff, config, dir, clock = () => Date.now(), log = () => undefined, maxConcurrent = 1 }) {
     /** Set by the engine from its own exported MIN_SUMMARY_TARGET_TOKENS. */
     this.minSummaryTargetTokens = 64;
     this.meter = meter;
     this.compile = compile;
+    /** Build a checkpoint body from a caller-supplied handoff summary; no model call. */
+    this.directHandoff = directHandoff;
     this.config = config;
     this.dir = dir ?? proactiveRoot();
     this.clock = clock;
@@ -332,9 +359,12 @@ export class ProactiveCompaction {
     const jobs = new Map();
     for (const job of Array.isArray(parsed?.jobs) ? parsed.jobs : []) {
       if (typeof job?.id !== "string") continue;
-      if (job.state === "preparing" || job.state === "commit_scheduled") {
+      // A ready body lived only in memory too. A reload cannot resurrect it, and
+      // leaving it ready (or committable) would dispatch a body-less job to the
+      // commit boundary. Every in-flight state is therefore closed here.
+      if (job.state === "preparing" || job.state === "ready" || job.state === "commit_scheduled") {
         job.state = "interrupted";
-        job.error = { code: "INTERRUPTED", message: "the engine reloaded while this summary was being prepared; offer again" };
+        job.error = { code: "INTERRUPTED", message: "the engine reloaded before this summary could be committed; offer again" };
         job.endedAt = now;
       }
       jobs.set(job.id, job);
@@ -630,7 +660,7 @@ export class ProactiveCompaction {
    * @param request - session, agent, spec, request id, optional budget/emphasis/signal.
    * @returns the preparing payload, or a nothing_to_handoff payload.
    */
-  handoff({ session, agent, spec, requestId, targetTokens, emphasis, signal, routeKey, stamp }) {
+  handoff({ session, agent, spec, requestId, targetTokens, emphasis, summary, signal, routeKey, stamp }) {
     this.ensureLoaded(session.id);
     if (typeof requestId !== "string" || requestId.length === 0) {
       throw new ProactiveError("REQUEST_ID_REQUIRED", "handoff needs a request_id you generate once; reuse it when retrying so one intent cannot start two jobs.");
@@ -641,6 +671,7 @@ export class ProactiveCompaction {
     for (const job of jobs.values()) {
       if (job.requestId === requestId) return this.jobPayload(job, "already_started");
     }
+    const directSummary = validateHandoffSummary(summary);
     // A hard cut overlaps every leaf span, so it needs the surface to itself.
     const active = this.activeJobs(session.id);
     if (active.length > 0) {
@@ -677,6 +708,30 @@ export class ProactiveCompaction {
     const budget = this.budgetFor(prepared.shadowedTokenCount);
     const chosen = this.validateBudget(targetTokens, budget);
     const cleanedEmphasis = validateEmphasis(emphasis);
+    let direct;
+    if (directSummary !== undefined) {
+      if (typeof this.directHandoff !== "function") {
+        throw new ProactiveError("DIRECT_UNAVAILABLE", "This engine has no direct handoff summary builder; omit summary to use the background summarizer.");
+      }
+      // The caller's summary is checkpoint DATA only: anchor attribution, framing,
+      // shrink pricing and the committed checkpoint are the same engine path a
+      // model-written handoff body takes. It never replaces the handoff instruction.
+      const compiled = this.directHandoff(prepared, agent, { budget: chosen, summary: directSummary });
+      const framed = this.framedPrice(prepared, compiled);
+      const spanRouteTokens = prepared.shadowedRouteTokenCount ?? prepared.shadowedTokenCount;
+      if (framed === null) {
+        throw new ProactiveError("SPAN_UNSTABLE", "The direct handoff summary could not be priced for this span; call handoff again.");
+      }
+      if (framed >= spanRouteTokens) {
+        throw new ProactiveError(
+          "SUMMARY_TOO_LARGE",
+          "The framed direct handoff checkpoint (~" + framed + " tokens) is not smaller than the ~" + spanRouteTokens +
+            "-token span it would replace; shorten summary and call handoff again."
+        );
+      }
+      direct = { compiled, framed };
+    }
+    const now = this.clock();
     const job = {
       id: randomUUID(),
       requestId,
@@ -693,12 +748,12 @@ export class ProactiveCompaction {
       // the ledger persists the fingerprint, never the text.
       emphasis: cleanedEmphasis,
       emphasisPrint: emphasisPrint(cleanedEmphasis),
-      state: "preparing",
+      state: direct === undefined ? "preparing" : "ready",
       attempt: 0,
       routeKey,
       stamp,
-      createdAt: this.clock(),
-      startedAt: this.clock(),
+      createdAt: now,
+      startedAt: now,
       endedAt: null,
       kept: null,
       framed: null,
@@ -707,7 +762,26 @@ export class ProactiveCompaction {
       targetMet: null,
       error: null
     };
+    if (direct !== undefined) {
+      job.compiled = direct.compiled;
+      job.kept = direct.compiled.stats?.tokens ?? null;
+      job.framed = direct.framed;
+      job.promise = Math.max(0, prepared.shadowedTokenCount - direct.framed);
+      job.readyAt = now;
+    }
     jobs.set(job.id, job);
+    if (direct !== undefined) {
+      // The main session wrote this body, so no summarizer call starts. The ready
+      // body is deliberately not persisted on its own: commit() writes the
+      // scheduled ledger record first, which a reload turns into interrupted.
+      const scheduled = this.commit(session, job.id, { routeKey, stamp });
+      if (scheduled.state === "commit_scheduled") {
+        this.log(session, "compaction/proactive", "info", "direct handoff summary ready: " + describeSpan(prepared) + ", framed " + direct.framed + "/" + prepared.shadowedTokenCount + " tokens", {
+          mode: "proactive", phase: "ready", start: job.start, end: job.end, framed: direct.framed, span: prepared.shadowedTokenCount
+        });
+      }
+      return scheduled;
+    }
     this.save(session.id);
     // Fire and forget: the promise is the job's own state, never the tool's wait.
     this.runPrepare({ session, agent, job, signal }).catch(() => undefined);
@@ -776,6 +850,34 @@ export class ProactiveCompaction {
       return { state: "stale", reason: "the span is no longer one the planner would compact (retention or configuration moved over it)" };
     }
     return { state: "ok" };
+  }
+
+  /**
+   * Check a job's recorded span against the live surface before scheduling or
+   * committing its body. Only the recorded seqs and their content must match;
+   * appends outside the span are allowed, while a replacement or edit inside it
+   * makes the prepared body stale.
+   * @param session - the live session.
+   * @param jobId - the job id.
+   * @returns a reason string, or undefined when the span still matches.
+   */
+  spanStaleReason(session, jobId) {
+    const job = this.jobs.get(session.id)?.get(jobId);
+    if (job === undefined) return undefined;
+    let selection;
+    try {
+      selection = validateSurfaceRegion(session, job.start, job.end);
+    } catch (error) {
+      return "the job's span is no longer a legal replacement target: " + (error instanceof Error ? error.message : String(error));
+    }
+    const recorded = Array.isArray(job.seqs) ? job.seqs : [];
+    if (recorded.length !== selection.shadowedSeqs.length || selection.shadowedSeqs.some((seq, index) => seq !== recorded[index])) {
+      return "the surface nodes under this span changed";
+    }
+    if (spanDigest(session, selection.shadowedSeqs) !== job.digest) {
+      return "the content of this span changed";
+    }
+    return undefined;
   }
 
 
@@ -955,6 +1057,11 @@ export class ProactiveCompaction {
     if (job.state === "commit_scheduled") return this.jobPayload(job, "commit_scheduled");
     if (job.state !== "ready") {
       throw new ProactiveError("JOB_NOT_READY", "This job is " + job.state + "; call status again on a later step. Nothing has been written.");
+    }
+    const spanWhy = this.spanStaleReason(session, jobId);
+    if (spanWhy !== undefined) {
+      this.settleCommit(session.id, jobId, { error: { code: "STALE_SPAN", message: spanWhy, name: "SurfaceChangedError" } });
+      return this.jobPayload(job, "stale");
     }
     if (this.clock() - (job.readyAt ?? job.createdAt) > READY_TTL_MS) {
       job.state = "timed_out";
@@ -1190,7 +1297,7 @@ export class ProactiveCompaction {
     for (const [sessionId, jobs] of this.jobs) {
       let dirty = false;
       for (const job of jobs.values()) {
-        if (job.state !== "preparing" && job.state !== "commit_scheduled") continue;
+        if (job.state !== "preparing" && job.state !== "ready" && job.state !== "commit_scheduled") continue;
         job.controller?.abort(new Error(reason));
         job.state = "interrupted";
         job.error = { code: "INTERRUPTED", message: reason };

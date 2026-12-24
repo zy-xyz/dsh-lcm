@@ -17,7 +17,7 @@
 - 数据集：`LongMemEval_S`，HuggingFace `xiaowu0162/longmemeval`，revision `2ec2a557f339b6c0369619b1ed5793734cc87533`（pin 死）。500 题，全部有非空 `answer_session_ids`。
 - 隔离：**每题一个全新的内存 session**（`bench/longmemeval.mjs`）。跨题不共享任何状态。这是公平性契约，和 lcm-x 的 per-question `tempfile` store 对应。
 - 查询：METHODOLOGY 规定用**问题原文**。我们照做，并额外报一个 `tokenOr` 变体（分词、去停用词、OR 成一条正则）—— 因为 lcm-x 自己的 `fts` 臂就是这么构造查询的，不这样构造就没法比。两张表都报，标注清楚哪张是 METHODOLOGY 口径。
-- 标注：`answer_session_ids`，session 级。**没有 turn 级标注，所以我们不报 tR@k** —— 编一个出来没有意义。
+- 评分采用 `answer_session_ids`，以会话为单位。部分对话轮带 `has_answer` 字段，旧脚本未按轮评分，也不把该字段放入检索文本。
 - 指标：recall@1/5/10/50、MRR、NDCG@10（binary relevance，完整 IDCG）。
 
 ### Layer 2 — 端到端判分
@@ -84,7 +84,7 @@ node bench/layer2-qa.mjs data/longmemeval_s.json --limit 100
 | 数据规模 | 500 题 | 500 题 | 同 |
 | 检索单元 | 对话 chunk / session 摘要 | 事件（一条消息一个事件） | 我们的日志粒度就是事件，seq 指针指向事件 |
 | 嵌入 | FastEmbed `bge-small-en-v1.5`（floor）/ `voyage-context-3` | 可选 OpenAI 兼容端点，默认关闭 | 不引入本地模型依赖 |
-| turn 级指标 | 报（有逐 turn 标注） | **不报**（LongMemEval_S 没有逐 turn 标注） | 不编 |
+| turn 级指标 | 报（有逐 turn 标注） | 本次仅对会话评分 | 禁止将证据标注作为输入 |
 | 存储 | SQLite + 向量表 | append-only 日志 + 可选磁盘向量缓存 | 日志本身就是存储 |
 | 原项目的 scope prior | 有（所以需要合成 session id 防提权） | 无 | 少一个作弊面 |
 

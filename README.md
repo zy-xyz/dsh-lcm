@@ -1,427 +1,244 @@
 # dsh-lcm
 
-**English** · [简体中文](README.zh-CN.md)
+[English](README.en.md) · [文档导航](https://github.com/zy-xyz/dsh-lcm/blob/master/docs/README.md) · [配置示例](config.example.yaml) · [架构](docs/ARCHITECTURE.md) · [版本记录](CHANGELOG.md)
 
-Version history: [CHANGELOG.md](CHANGELOG.md). It records `package.json` version snapshots in Git; commit dates do not establish registry publication.
+**让 DeepSeek Harness 在长任务中保留最近的对话，需要时还能找回被压缩的原文。**
 
-Lossless Context Management compaction engine for the [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
+例如，编译日志已经折叠成摘要，模型却需要核对一条报错。用 `lcm_search` 搜索错误码，再把命中的 `seq` 交给 `lcm_expand`，就能读回那条工具结果。恢复依赖原始会话日志仍在。摘要本身可能遗漏细节。
 
-A drop-in replacement for `@deepseek-ai/dsh-compaction-basic`: the same
-`ctx.compaction` seam, the **same configuration surface with the same defaults**,
-the same durable transaction protocol. Only the summarizer changes — the model
-writes a structured checkpoint, every shadowed node stays in the append-only
-session log, and the checkpoint carries `seq N` pointers so the agent can
-restore the exact original tokens with `lcm_expand`.
+## 实测
 
-Built on the [LCM paper](https://papers.voltropy.com/LCM) (Ehrlich & Blackman,
-2026-02) and on the durable-protocol work in
-[`dsh-compaction-instant`](https://github.com/TsFreddie/dsh-compaction-instant).
+<!-- current-results -->
 
-> **Status: passes the fidelity gate; installation is a deliberate step.**
->
-> Measured against `dsh-compaction-basic` with type-grouped verbatim recall on two
-> corpora, this backend hands the model **3.0–3.5× more of the exact literals**
-> (7/14 vs 2/14 on a 4.3k span, 15/24 vs 4/24 on an 8.1k span) and reaches **75%**
-> of what the model can still quote from the same text *uncompacted*, where
-> `basic` reaches 20%. On LongMemEval_S its lexical search scores sR@5 **0.774**
-> against `lcm-x`'s own lexical arm at 0.20, and one full trace shows a 1 669-token
-> checkpoint answering a question whose evidence was compressed away, via a single
-> `lcm_search`.
->
-> Installing it replaces `compaction-basic` for the whole profile, so it stays a
-> deliberate choice rather than a default. See [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)
-> for the gate table and [bench/REPORT.md](bench/REPORT.md) for every number, including
-> the two measurement bugs that reversed earlier conclusions.
+**LongMemEval_S · 全量检索（离线，500 题）**
+按问题原文做转义字面检索时，主线 `searchSession` 的 `seq`、`score`、`density` 三种排序完全一致：`Recall@10=0.002`，`MRR=0.002`，`NDCG@10=0.001`，`zero-hit=0.998`。
+| 离线检索臂 | Recall@5 | Recall@10 | 覆盖率@10 | MRR | NDCG@10 |
+|---|---:|---:|---:|---:|---:|
+| 主线 density（500 题） | 0.002 | 0.002 | 0.001 | 0.002 | 0.001 |
+| 主线 density（去除 30 道 `_abs`，470 题） | 0.002 | 0.002 | 0.001 | 0.002 | 0.001 |
+| 词 OR 对照 B（非主线，500 题） | 0.676 | 0.872 | 0.781 | 0.373 | 0.465 |
 
-## What is measured, and what is not
+词 OR 对照将题干内容词按 OR 检索，**不是本产品当前实现，也不代表已启用优化**。检索分数不是 LongMemEval 标准端到端问答分数；本次未评测回答质量。向量与混合检索未纳入本次全量结果。数据版本和 SHA-256、拒答题划分、逐题输出及复现命令见[测试报告](bench/results/longmemeval-control-lex-20261224.md)。
 
-An audit of the first benchmark round (see [bench/REPORT.md](bench/REPORT.md))
-retracted three of its claims. The current state:
+### 同一数据集上的独立 LCM-X 报告
 
-| claim | status |
-|---|---|
-| configuration is a drop-in superset of basic | **verified** — 153 tests, identical defaults and budget math |
-| the transaction actually commits | **verified** — `test/region.test.js` replays every append through the harness's own `foldSurface` |
-| **a dropped fact stays recoverable** | **verified on production data** — see below |
-| **the summary keeps more exact literals** | **verified** — 2 corpora, same instrument: **7/14 vs 2/14**, **15/24 vs 4/24** |
-| this summary is *denser* than basic's | not claimed — density is not the goal, fidelity is |
-| lcm is cheaper | **no**: the leaf unit costs about **7.95×** the tokens of a single pass, see [the leaf unit](#the-leaf-unit-and-what-it-costs) |
+| 系统 / 检索臂 | LongMemEval_S 会话 Recall@5 | Recall@10 | 评测条件 |
+|---|---:|---:|---|
+| dsh-lcm 主线字面查询，C470 | 0.002 | 0.002 | 本次离线运行；不调用嵌入模型。 |
+| dsh-lcm 词 OR 对照 B，C470 | 0.677 | 0.868 | 本次独立基线，不是发布功能。 |
+| LCM-X FTS，n=470 | 0.201 | 0.364 | 独立 v3 报告，含不同的摄取、查询与排序管线。 |
+| LCM-X chunk vectors，n=470 | 0.955 | 0.984 | 独立 v3 报告，使用 `BAAI/bge-small-en-v1.5`；不是本次同条件对照。 |
 
-### The measured difference that is not a prompt trick
+LCM-X 数字来自其 [500 题 v3 FastEmbed 报告](https://github.com/electricsheephq/lcm-x/blob/64f8b186301ed6dbdb3a8f101a95e690da0f41c1/benchmarks/results/longmemeval-v3-500q-fastembed.md)。双方使用相同的 LongMemEval_S 固定 revision 和 470 道非拒答题，但索引、题干处理、候选单位与嵌入设置不同；这是一张**文献/实现参照表，不是受控胜负榜**。正式比较需在同一 runner、配置、候选窗口及评分流程下重跑。
 
-On the real 436 194-token production span (`bench/recovery.mjs`):
+[历史实验](bench/results/longmemeval-20261107.md)曾把完整问题当作字面字符串查询。[历史保真测试](bench/REPORT.md)则统计压缩后能逐字引用的内容。两者回答的问题不同，不能用来推断端到端问答准确率。
 
-| | value |
-|---|---|
-| anchors the production summary actually carried | **3 / 24 (12.5%)** |
-| anchors recovered byte-exactly through `lcm_expand` | 21 / 21 |
-| **anchors the model can still obtain** | **24 / 24 (100%)** |
-| permanently lost | **0** |
+### 工具结果能否逐字读回？
 
-At that size **no summary can hold everything** — that is a capacity ceiling, not a
-model failure. A summarizer-only checkpoint stops at 12.5% because nothing in it
-tells the model the rest exists. This one carries `seq` pointers and a recall guide,
-so the rest is one call away.
+在 36 次合成回放中，18 个 `bash` 结果有 12 个生成了预览，18 个 `read` 对照全部保留原样。按原始 `seq` 读回后 **36/36 逐字一致**，其中包括全部 12 个预览。
 
-Precisely stated: *discoverable* recoverability goes from 12.5% to 100%. Basic is not
-at zero — `session_search` exists — but its checkpoint never points at it.
+| 原始字符数 | 8,192 | 32,768 | 65,536 | 131,072 |
+|---|---:|---:|---:|---:|
+| `bash` 预览字符数 | 1,712 | 1,714 | 1,715 | 1,717 |
+| `read` 保留字符数 | 8,192 | 32,768 | 65,536 | 131,072 |
 
-The old "denser summary" framing is gone: measured with type-grouped verbatim
-recall on two corpora, this backend's summary carries **3.0–3.5× more of the exact
-literals** than basic's (7/14 vs 2/14 on a 4.3k span; 15/24 vs 4/24 on an 8.1k
-span) and reaches **75%** of what the model can still quote from the *uncompacted*
-text, against basic's 20%. That is the claim, and it holds on both corpora.
-Installation is still a deliberate step — it disables `compaction-basic`.
+[回放脚本](bench/preview-replay.mjs)使用内存会话、生产预览和回读函数。每组分别设定 4,096、65,536、262,144 个前缀 token，按每 4 个 ASCII 字符约 1 token 加固定开销估算。另两档 512 和 2,048 字符均保持原样。运行 `node bench/preview-replay.mjs` 可核对[逐例结果](bench/results/preview-replay.json)。这里只测可见文本长度和回读一致性，不测真实账单。
 
-The honest structural claim, which needs no benchmark: **the checkpoint is a view
-over a log that keeps everything.** A summary that drops a path is recoverable
-with `lcm_expand`; a summary that drops it in a summarizer-only backend is gone
-from the model's reach.
-
-## What changes
-
-| | `dsh-compaction-basic` | `dsh-compaction-instant` | **`dsh-lcm`** |
-|---|---|---|---|
-| summarizer | LLM | deterministic compiler | **LLM** |
-| summary shape | free-form prose | verbatim excerpts | **5 narrative sections + an enumerated anchor list** |
-| original text after compaction | log only, no model-side path | `(seq N)` + recall tool | **`(seq N)` + `lcm_expand`** |
-| checkpoint self-check | `framed < shadowed` | `framed < shadowed` | `framed < shadowed` |
-| summary-DAG depth | 1 | 1 | **derived from the log, unbounded** |
-
-Everything except the summary step is the harness's own transaction, inherited
-verbatim: lock assertions, `compaction/start|summary|end` bracketing, surface
-stability checks, the shrink guarantee, and the failure vocabulary.
-
-### Stage handoff and pressure guidance
-
-At a deliberate phase boundary, the session model can call `lcm_compact` with
-`action: "handoff"` to prepare a structured stage summary in the background.
-It is committed only at the next safe boundary; the original session log remains
-append-only. This is an explicit model action, not an automatic consequence of
-approaching the context threshold, and the summarizer only writes the requested
-summary—it does not choose whether to hand off.
-
-The pressure notice reports measured remaining tokens, threshold, committed
-checkpoint count, checkpoint generation, and scheduling/automatic-compaction
-state. It also lists neutral factors that may favor proactive compaction or a
-stage handoff without making that choice for the session model.
-
-Committed handoff checkpoints carry structured source metadata distinct from
-ordinary leaf summaries. The LCM insight view marks their window boundary in both
-the desktop DAG and mobile subtree, with the seq range and token estimates;
-ordinary checkpoints are not labelled as handoffs.
-
-## Configuration
-
-Thresholds are selected from contextThresholdRatios using adapter-provided contextWindow. An omitted table or tier is filled from the defaults shown below. There is no global thresholdRatio fallback; modelPolicies may override it for an exact provider/model route.
-Full annotated file: [`config.example.yaml`](config.example.yaml).
-
-Migration: a former top-level thresholdRatio is rejected. Move a general value into all four contextThresholdRatios buckets, or move a model-specific value into that modelPolicies row.
-
-```yaml
-- id: compaction-lcm
-  name: dsh-lcm
-  config:
-    # ── capacity-derived threshold tiers (adapter contextWindow; K=1000) ──
-    contextThresholdRatios:    # K=1000; first 3 tiers 0.8, from 512K 0.75; >1M extends final tier
-      below128k: 0.8
-      from128kTo256k: 0.8
-      from256kTo512k: 0.8
-      from512k: 0.75
-    headroomTokens: 65536
-    retainRatio: 0.05          # mutually exclusive with retainTokens; ~47k on a 1M window
-    # The pair is set TOGETHER or not at all: "" + "" follows the session's own
-    # route, a filled pair sends every leaf summary to another provider/model.
-    # The settings panel renders them as one "follow the session / dedicated
-    # model" choice for that reason.
-    summarizationProvider: ""  # "" = the routed model
-    summarizationModel: ""
-    maxTokens: 65536           # caps the summary target; the request ceiling is 2 x the target
-    compactionRetries: 1
-    maxOverflowRetries: 1
-    modelPolicies: []            # exact provider/model; row thresholdRatio takes precedence
-    auto: true
-    # ── LCM-only ──
-    summaryRatio: 0.20         # floor == cap == 2000, so the target is a flat 2000
-    summaryFloorTokens: 2000   # lcm-x leaf_target_min_tokens
-    checkpointCap: 2000        # lcm-x leaf_target_max_tokens (equal on purpose)
-    leafSpanTokens: 24000      # one compaction summarises at most this much; 48000 halves the call count
-    leafConcurrency: 4         # how many independent leaf summaries one round may PREPARE
-                               # at once (default 4; a generation window only — not fan-in, not commit width)
-    # An automatic threshold sweep PREPARES up to leafConcurrency (4) of these leaves
-    # CONCURRENTLY while the session is idle, and only when the WHOLE round is prepared
-    # and validated does it
-    # commit it in ONE atomic batch append at a safe boundary (the current turn's
-    # pre-step), oldest first in surface order. If any leaf fails, nothing is
-    # committed — no prefix lands — and already-generated bodies are salvaged for
-    # the next round. The commit is followed by exactly one durability flush; a
-    # failed flush leaves the new checkpoints in memory only (not durable) and
-    # arms the fail-closed latch until a probe flush succeeds. On-disk recovery
-    # is the JSONL writer's best-effort torn-tail truncation, not absolute atomic
-    # disk rollback. Measured on one seed and a stubbed 2.5 s leaf: serial
-    # 15 046 ms, four-wide 5 028 ms (2.99x), same tokens reclaimed.
-    # /compact requests background preparation and atomic pre-step publication.
-    # The compactNow API, overflow recovery, nightly and idle force passes stay serial.
-    condensationFanin: 4       # same-depth checkpoints merge into one higher node at this fanin
-    anchorPointers: true       # post-hoc (seq N) on each verbatim anchor
-    emptySummaryRetries: 2     # retry a response with no text block (a truncated-but-textual one is never retried)
-    backgroundLeafPrep: false  # pre-compute the next leaf while idle; off, like lcm-x
-    temporalRollups: true      # day-level timeline index; ON, like lcm-x
-    rollupBuildsPerPass: 2
-    rollupMaintenanceBudgetMs: 5000
-    assertionExtraction: false # mine (subject, predicate, object) triples; off, like lcm-x
-    assertionMaxSourcesPerPass: 4
-
-# The semantic route lives on the SEARCH row, not on the engine. The engine
-# declares and resolves the vector keys but the compaction path never reads one,
-# so a "vectorEnabled: true" here looks enabled in --dump-config while search
-# quietly stays lexical.
-- id: tool-lcm-expand
-  name: dsh-lcm/tool
-  config:
-    rank: hybrid               # both gates must open: this + vectorEnabled
-    vectorEnabled: false       # off by default; with it false, rank hybrid IS the lexical result
-    vectorBaseUrl: "http://10.126.126.4:20128/v1"
-    vectorModel: "mistral-proxy/codestral-embed"
-    vectorDim: 1536
-    # A hosted gateway needs a bearer token; a local LM Studio does not. This is
-    # the NAME of the environment variable, never the key: the composition ships
-    # in this repository. "" (the default) sends no Authorization header.
-    vectorApiKeyEnv: "OMNIROUTE_API_KEY"
-    vectorTopK: 8
-    vectorCandidateTokens: 100000  # first-search cost is per text; this bounds it
-    vectorCandidateLimit: 500      # count ceiling, so tiny events cannot buy the same cost
-    vectorTimeoutMs: 20000
-    vectorCacheDir: ".lcm-vectors"
-```
-
-Vector cache paths are resolved against the current `DSH_HOME` (or `~/.dsh` when unset), never the process working directory. Omit `vectorCacheDir` or use `.lcm-vectors` for a portable default. Explicit absolute paths remain authoritative; an imported Linux path must be corrected in both tool/command row overrides and `$DSH_HOME/lcm-live.json` (`vector.vectorCacheDir`). No data is moved or deleted automatically.
-
-Redis read-cache mode is optional and off by default. In that mode Redis is a bounded cache and SQLite remains the primary vector store/source of truth (the separately selected Redis vector-store backend is a different option). Code defaults for the Redis read cache are 1,000 entries, 64 MiB accounted bytes and a 30-second sliding TTL. The current web profile overrides these with 40,000 entries, 768 MiB and 7 days; these profile values are not package defaults.
-
-### Optional semantic search
-
-`lcm_search` is a regex over the durable log — built for "the agent remembers a
-string", not for natural-language questions. On LongMemEval_S, feeding the
-question text verbatim produced **zero hits on 499 of 500 questions**; that is a
-query-shape mismatch, not a bug in the matcher. Two ways out, both opt-in:
-
-- `rank: "vector"` — embedding KNN against any OpenAI-compatible endpoint.
-  Cosine, not dot product (the endpoint returns unnormalised vectors, and a
-  dot-product ranking measurably inverts the order). Results are cached on disk
-  by `sha256(model + truncated text)`.
-- `rank: "hybrid"` — RRF (k=60) over lexical and vector, the same fusion
-  `lcm-x` uses for its `hybrid_rrf` arm.
-
-With `vectorEnabled: false` — the default — both modes cost nothing: the search
-path is byte-identical to the lexical one, asserted by test. An unreachable
-backend degrades to lexical and says so in the result text instead of throwing.
-
-**Which events the semantic route can see.** Only events the current surface does
-*not* show — the compacted half. Ranking the tail would be wasted: those messages
-are already in the model's context verbatim. Measured on a 24 013-event session,
-"newest N events" covered 100% of the live tail and 1.6% of the compacted history,
-i.e. the wrong half. The window is priced in **tokens** (`vectorCandidateTokens`),
-because cost tracks text length and not event count: on the measured endpoint
-~18 ms per text plus ~0.23 ms per token, and neither batching (87–92 ms/text at
-batch sizes 8–128) nor concurrency (8 parallel POSTs were *worse*, 205 ms/text)
-moves it. 100 000 tokens is ~200 compacted events and ~19 s cold, then free per
-text from the disk cache. Older compacted events are reachable by pattern, not by
-similarity — `rank: "hybrid"` is what keeps them in the answer, and every result
-header states the region it actually covered.
-
-Budget math, with threshold ratio selected by context capacity:
-
-```
-messageBudget   = contextWindow − reservedCompletionTokens
-pressureBudget  = messageBudget − headroomTokens
-thresholdTokens = floor(min(contextWindow × resolvedThresholdRatio(contextWindow), pressureBudget))
-retainTokens    = retainTokens ?? floor(messageBudget × retainRatio)
-targetTokens    = clamp(shadowed × summaryRatio, summaryFloorTokens, checkpointCap)
-```
-
-The last line is the only new one, and it is a **target**, not the request
-ceiling. The request carries `max(4096, 2 x target)`: a reasoning-first backend
-spends part of any ceiling on hidden reasoning, and leaving the ceiling unset was
-worse, because the provider then substitutes a smaller default of its own. The
-transaction is bounded by the shrink guarantee (framed summary must be smaller
-than the span it replaces), which is a post-hoc check no cap can replace.
-
-### The leaf unit, and what it costs
-
-One compaction summarises at most `leafSpanTokens` (24 000) of the compactable
-prefix, starting from the oldest node and walking the boundary back to a balanced
-tool-pair edge. A 436 194-token history therefore takes 19 leaves, not one pass.
-
-The leaf exists because the single pass fails: on 15 measured questions the
-provider cut the response before the sections finished, leaving 1 section on 5 of
-them. The same prompt over 24k leaves returned 7/7 with all 6 sections and
-`finish: stop` on every one ([bench/REPORT.md](bench/REPORT.md) §32).
-
-What it buys: a summary that is never truncated, complete sections, and a bounded
-summariser prompt per call. Same-depth leaves then condense into one higher node
-once `condensationFanin` (4) siblings accumulate, so the surface grows
-logarithmically instead of as a flat row. A leaf that returns no text, or that the
-request ceiling cuts, falls to a deterministic body built from the span itself; a
-leaf that comes back over the shrink bound gets one retry at half the budget, then
-deterministic truncation. Neither rung calls the model, so the compaction converges
-instead of failing.
-
-What it costs: every leaf re-sends the fixed prefix (system prompt plus
-instruction). Projected from the measured prefix of 271 301 tokens over the same
-436 194-token history:
-
-| | calls | tokens (gross) | vs basic |
-|---|---|---|---|
-| `dsh-compaction-basic`, one pass | 1 | 712 975 | 1.00× |
-| `dsh-lcm`, 19 × 24k leaves | 19 | 5 665 439 | **7.95×** |
-
-Cache hits absorb most of the money but not the token count: with leaves 2..19 at
-cache-hit prices the projection is 1 270 361 price-equivalent against basic's
-610 217, about **2.08×**. Both figures are projections, not a measured lcm run at
-that size.
-
-The knob is `leafSpanTokens`. Raising it to 48 000 halves the leaf count, and
-therefore the prefix re-sends, at the cost of each leaf carrying more detail and
-being likelier to drop some. 24 000 is the default because it is the size at which
-the measured response stopped being truncated.
-
-## Operational logs
-
-The existing LCM panel includes a **Logs** tab with two scopes: plugin-wide events (startup, live-config key changes, and insight-route failures) and the current session’s compaction lifecycle. Entries are structured JSONL under `$DSH_HOME/lcm-logs/`, paged newest-first, and rotated at 2 MiB per file with one previous generation retained. A cursor that aged out during rotation is reported explicitly.
-
-Compaction records contain route-independent metadata such as trigger mode, pass count, token estimates, stop reason and duration. Message bodies and prompts are not logged; structured secret-bearing keys and common credential-shaped strings are scrubbed before persistence. Each `compaction/start` has exactly one `finish`, `partial`, `error`, or `aborted` terminal entry.
-
-The Logs tab polls only while open, shows local time with the original ISO timestamp on hover, and separates plugin scope from the active session.
-
-## Concurrency and atomic batch commits
-
-The automatic threshold path prepares leaf summaries while the session is idle
-through a bounded concurrent window (`leafConcurrency`, default 4 — a
-generation knob, unrelated to `condensationFanin`), then commits the fully
-prepared round as ONE atomic batch at a safe boundary: a single log append
-holding every leaf's
-`compaction/start|summary|replacement|end` group, oldest first. Failure rules:
-
-- a leaf that fails to prepare commits nothing for the round; bodies that did
-  land are salvaged for the next round;
-- the batch is re-validated at the boundary (route, config stamp, span, source
-  keys, per-leaf shrink gate) and a failed check commits nothing;
-- the commit is followed by exactly one durability flush. A failed flush leaves
-  the batch visible in memory only and arms the fail-closed latch — no further
-  compaction is priced or committed for that session until a probe flush
-  succeeds;
-- on-disk recovery after a crash is the JSONL writer's best-effort torn-tail
-  truncation, not absolute atomic disk rollback.
-
-The LCM panel's run-values card shows the configured parallel-leaf width;
-`leafConcurrency` is hot-configurable and only re-prices future rounds.
-The `/compact` command queues background preparation (also with `auto: false`),
-leaves the original surface untouched during preparation, and publishes complete
-validated batches at the target agent’s owned pre-step boundaries. Acceptance is
-not completion; an idle session needs a later agent step before a ready batch can
-publish. Repeated requests coalesce onto the existing per-session request.
-The `compactNow()` API stays idle-only; overflow recovery, nightly and idle force
-passes keep the serial one-leaf transaction.
-
-## Tools
-
-| tool | purpose |
-|---|---|
-| `lcm_expand` | restore exact original content by `seq` (`"3-7,15"`), `result` (`"3"`) or `checkpoint` (`"1"`) |
-| `lcm_search` | keyword/regex search over the whole durable log, including content a checkpoint omitted; optional `vector`/`hybrid` ranking when embeddings are configured |
-| `recall` / `search` | **the original backend's names, kept as aliases** — identical behaviour |
-| `/lcm-search <pattern>` | the human-side search; appends hits as a durable user message |
-| `/lcm-status` | checkpoints, depth, tokens saved |
-| `/lcm-embed status` | model, width, cache directory, files, **which source answers the bearer token**, and whether the layer is on |
-| `/lcm-embed backfill [--apply] [--limit N] [--window]` | preview (default) or fill the vector cache for the whole compacted corpus — lcm-x's `/lcm embed backfill`. `--limit` caps one pass's work (each pass advances); `--window` fills only the priced search window instead |
-| `/recall <pattern>` | **the original command name, kept as an alias** |
-
-Nothing that already pointed at `recall`, `search` or `/recall` breaks when
-switching backends. Set `legacyNames: false` on either plugin row to drop the
-aliases and register only the LCM names.
-
-## Install
-
-One command, no hand-editing of profile files:
-
-```bash
-dsh plugin --profile web add <path-to-this-package-or-its-tarball>
-```
-
-From a git URL — the path a marketplace install takes, and the one verified here
-(`dsh plugin --profile <p> add github:zy-xyz/dsh-lcm` installed 0.15.0 with the
-bundle manifest intact in ~1m51s, building from source):
+## 快速开始
 
 ```bash
 dsh plugin --profile web add github:zy-xyz/dsh-lcm
 ```
 
-Every official package is a peer, not a dependency: the harness already ships
-`@deepseek-ai/dsh-compaction`, `dsh-llm`, `dsh-session`, `dsh-token-meter`,
-`dsh-tools`, `dsh-util-values`, `cordis` and `schemastery`, and a second copy is
-a version-skew bug. They are declared `optional` in `peerDependenciesMeta`, so a
-profile that resolves them from the host tree gets no warning noise, and the dsh
-ranges enumerate patch tuples with an explicit prerelease tag
-(`>=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || …`) because node-semver otherwise
-admits a prerelease only on the exact `major.minor.patch` tuple named in the
-range — `^0.2.2-0` accepts `0.2.2-rc.1` and silently rejects `0.2.3-rc.1`.
+将 `web` 换成目标 profile。按插件管理器提示重启，在 LCM 面板选择要启用的预设，重新加载预设后用 `/lcm-status` 检查。未选中的预设沿用原有压缩器。需要回滚时参见[安装手册](docs/PRODUCTION-INSTALL.md)。
 
-That runs pnpm in the profile, then the plugin manager's own reconciliation
-(`reconcileBundleSelection`) registers the package in `dsh.profile.bundles`
-because this package declares `dsh.bundle.patch`. From then on the bundle patch is
-a layer of the profile: it stands `compaction-basic` down with `disabled: true`
-(one `ctx.compaction` per context — `config: {auto: false}` is NOT enough, the row
-still registers the service and this engine then fails to take the seam), inserts
-this engine plus its tools, and adds the preset-plane latch described in
-`cordis.patch.yml`. Restart the process to load it; nothing else needs touching.
+## 一条消息如何经过 LCM
 
-Verify without booting:
-
-```bash
-dsh --profile web --dump-config | grep -A1 -E 'id: compaction-basic|id: compaction-lcm'
+```mermaid
+flowchart TD
+  P{预设启用 LCM？} -->|否| B[预设原有压缩器]
+  P -->|是| A[消息和工具结果写入追加式日志]
+  A --> S[当前可见上下文]
+  S --> E[Penro 估算复用间隔、回读概率与重建成本]
+  E --> I[大结果按收益生成首尾预览]
+  I --> L[本地小切评估旧工具结果]
+  L --> W{是否需要压缩？}
+  W -->|正常| N[继续推理]
+  W -->|窗口超限或模型切换| EM[同步处理单个历史片段]
+  EM --> J
+  G -->|摘要失败时可降级| Z[保留原文片段与序号]
+  Z --> J
+  W -->|压力触发或手动请求| F[划分历史片段并保留近期消息]
+  S -->|主动压缩| F
+  F --> G[叶摘要 · 可并行准备]
+  G -->|历史摘要再压缩| H[分层摘要]
+  G --> J[校验会话与提交边界]
+  H --> J
+  S -->|阶段硬切| K{主模型提供正文？}
+  K -->|是| KA[直写交接摘要 · 无额外摘要请求]
+  K -->|否| KB[后台生成交接摘要]
+  KA --> J
+  KB --> J
+  J --> C[原子提交检查点和原文序号]
+  C --> N
+  A --> R[历史检索与恢复]
+  R --> X[按 seq 或结果编号展开原文]
+  R -->|时间线| Y[按天查看历史]
+  R --> Q[关键词与正则检索]
+  R --> V[可选向量检索]
+  V --> X
+  V --- D[SQLite 或 Redis 向量库 · 可选 Redis 读缓存]
+  Q --> M[混合排序 RRF]
+  V --> M
+  M --> T[可选 Rerank 重排]
+  Q --> X
+  T --> X
+  M --> X
+  X --> N
+  X -.回读反馈.-> E
+  C --> U[管理面板 · 检查点树与硬切标记]
+  E --> O[成本估算与用量]
+  O --> U
+  U --- UI[预设选择 · 热配置 · 运行日志]
 ```
 
-Expected: `compaction-basic` carries `disabled: true`, and `compaction-lcm` is
-present. Remove it with `dsh plugin --profile web remove dsh-lcm`; the stock
-composition returns.
+**读图提示**　预览和小切只在预计能节省成本时替换可见内容，原始事件仍留在日志里。Penro 使用场景费率和会话反馈估算收益，不能据此推算服务商的实际账单。向量检索、重排和 Redis 都是可选项。
 
-`docs/PRODUCTION-INSTALL.md` carries the rollback commands and what was actually
-verified in a live profile.
+## 同类方案和研究来源
 
-## Design notes
+[产品对照与论文依据](docs/REFERENCES.md)列出各项目解决的问题、借鉴关系和证据来源。Penro 复用范围见[声明](src/NOTICE)与[许可](src/LICENSE-PENRO)。
 
-- **The log is the truth; the checkpoint is a view.** A checkpoint never
-  destroys information the agent can no longer reach — which is what lets this
-  backend compress harder than a summarizer-only one.
-- **Anchors are an enumeration, not a request.** Asking a model to "keep the
-  important strings" while it writes prose retains ~40%; asking it for a flat
-  one-per-line list of every identifier retains ~74%. Measured, see
-  [bench/REPORT.md](bench/REPORT.md).
-- **Pointer density beats summary density.** Industry measurements converge on
-  the same point (Anthropic's just-in-time context, Letta's filesystem-as-memory,
-  memory-bench's agentic grep arm, SUMER's goal-directed search): compression is
-  lossy, and what wins is keeping lightweight pointers and fetching on demand.
-  That is the architecture here, which is why recoverability is 100% while the
-  checkpoint is 3.8k tokens. See [RESEARCH-INDUSTRY.md](docs/RESEARCH-INDUSTRY.md).
-- **The DAG is derived, not stored.** `deriveDag()` reconstructs checkpoint
-  depth from `compaction/summary` events plus their replacement message. No side
-  store, no migration, rebuildable after any restart.
-- **One atomic batch per round.** The automatic threshold path prepares the
-  whole round concurrently and commits it once; the surface never shows a
-  half-committed round.
-- **Fail closed.** A transport failure, a rate limit or an abort raises; the
-  transaction writes one `compaction/end` with the error and the original history
-  is untouched. A model-side outcome does not raise: an empty body and an
-  over-long one both land on the deterministic rung, because turning "the model
-  wrote too much" into "the compaction fails" repeated on every step.
+## 工具
 
-## Limitations
+| 工具 | 用途 |
+|---|---|
+| `lcm_expand` | 按 `seq`（`"3-7,15"`）、`result`（`"3"`）或 `checkpoint`（`"1"`）逐字还原原文 |
+| `lcm_search` | 在整个持久日志上做关键词/正则检索，包括 checkpoint 省略掉的内容；配置了嵌入时可选 `vector`/`hybrid` 排序 |
+| `recall` / `search` | **原后端的名字，保留为别名**——行为完全相同 |
+| `/lcm-search <pattern>` | 人这一侧的检索；把命中作为一条持久 user 消息追加 |
+| `/lcm-status` | checkpoint 数、深度、省下的 token |
+| `/lcm-embed status` | 模型、宽度、缓存目录、文件数、**bearer token 由哪个来源提供**、以及这一层是否开着 |
+| `/lcm-embed backfill [--apply] [--limit N] [--window]` | 预演（默认）或填满整个已压缩语料的向量缓存——即 lcm-x 的 `/lcm embed backfill`。`--limit` 限定单轮工作量（每一轮都推进）；`--window` 只填计价过的检索窗口 |
+| `/recall <pattern>` | **原命令名，保留为别名** |
 
-- One compaction is `ceil(span / leafSpanTokens)` model calls, run serially: seconds
-  per leaf, and the leaf count grows with the span.
-- `dsh 0.2.2-rc.1` exposes no settings-section installer, so the engine reads the
-  composition entry directly; `settings.yaml` overlays do not apply.
-- The A/B above is one span. Cost is **not** at parity: the leaf unit multiplies
-  the token count, see [the leaf unit](#the-leaf-unit-and-what-it-costs). Fidelity
-  is the claim; the multiplier is the price.
+换后端时，原来指向 `recall`、`search` 或 `/recall` 的东西都不会坏。在两行插件任一上设 `legacyNames: false` 可去掉别名、只注册 LCM 名字。
+
+`lcm_timeline` 按日浏览历史，`lcm_compact` 支持主动压缩与阶段交接。
+
+### 阶段交接与压力提示
+
+主模型在阶段结束时调用 `lcm_compact`，选择 `action: "handoff"`，并用 `request_id` 标识这次交接。
+
+- **主模型直写**　提供 `summary` 时，当前主模型直接写明已完成事项、决策、风险、下一步和可核对的原文序号。引擎检查正文、处理锚点并计算封装后的长度，不再发起摘要模型请求。
+- **后台生成**　省略 `summary` 时，沿用原有摘要生成流程。需要强调某些信息时用 `emphasis` 指定重点。
+
+两条路径都保留追加式日志，排队后在安全边界校验并提交。队列状态不代表已提交。交接正文只记录任务进度，不能替代当前指令。
+
+压力提示报告实测剩余 token、阈值、已提交 checkpoint 数、checkpoint generation
+以及调度/自动压缩状态；同时列出可能更适合主动压缩或阶段交接的中性因素，
+不代替会话主模型作选择。
+
+已提交的 handoff checkpoint 带有区别于普通叶摘要的结构化 source 元数据。LCM
+洞察页会在桌面 DAG 和手机 subtree 中标出真实窗口边界，并显示 seq 范围和
+token 估值；普通 checkpoint 不会被标成硬切。
+
+## 检索选项
+
+默认按关键词或正则检索。启用向量后，`rank: "vector"` 按语义召回，`hybrid` 用 RRF 合并词面和向量候选，`rerank` 可进一步重排。向量检索聚焦已折叠的历史。使用外部嵌入或重排服务前，确认允许将候选内容发送到该端点。
+
+Redis 读缓存可选且默认关闭。该模式下 Redis 只是有界缓存，SQLite 仍是主向量库/事实来源（单独显式选择 Redis 向量存储后端是另一种模式）。代码默认的 Redis 读缓存上限为 1,000 条、记账字节 64 MiB、滑动 TTL 30 秒。
+
+<details>
+<summary>展开配置示例与运行日志</summary>
+
+## 配置
+
+触发阈值按 adapter 提供的 contextWindow 选择 contextThresholdRatios；整个对象或个别档位缺失时按下列默认值补齐；不再有全局 thresholdRatio fallback，modelPolicies 的精确 provider/model 项可覆盖。完整带注释文件：[config.example.yaml](config.example.yaml)。
+
+迁移说明：旧顶层 thresholdRatio 会被拒绝。全局统一比例应移入 contextThresholdRatios 四档；特定模型比例应移入对应的 modelPolicies 项。
+
+```yaml
+- id: compaction-lcm
+  name: dsh-lcm
+  config:
+    # ── 按 contextWindow 分档（K=1000）──
+    contextThresholdRatios:    # K=1000；前三档 0.8，512K 起 0.75；超 1M 沿用末档
+      below128k: 0.8
+      from128kTo256k: 0.8
+      from256kTo512k: 0.8
+      from512k: 0.75
+    headroomTokens: 65536
+    retainRatio: 0.05          # 与 retainTokens 互斥；1M 窗口下约 47k
+    summarizationProvider: ""  # "" = 走当前路由的模型
+    summarizationModel: ""
+    maxTokens: 65536           # 限制摘要目标；请求上限是目标的 2 倍
+    compactionRetries: 1
+    maxOverflowRetries: 1
+    modelPolicies: []            # provider/model 精确匹配；行内 thresholdRatio 优先
+    auto: true
+    # ── 仅 LCM ──
+    summaryRatio: 0.20         # 下限==上限==2000，所以目标恒为 2000
+    summaryFloorTokens: 2000   # lcm-x leaf_target_min_tokens
+    checkpointCap: 2000        # lcm-x leaf_target_max_tokens（相等是有意的）
+    leafSpanTokens: 24000      # 一次压缩最多吃这么多；48000 可把调用次数减半
+    leafConcurrency: 4         # 一轮同时「准备」多少个叶摘要（默认 4；只是生成窗口，与 fan-in/提交宽度无关）
+    # 自动阈值 sweep 在会话空闲时按 leafConcurrency（默认 4）并发准备同层叶摘要，
+    # 整轮全部备齐并校验后，才在安全边界（当前 turn 的 pre-step）一次性原子提交：单次日志追加，含
+    # 每叶的 start/summary/替换/end 四事件组，按表面顺序最老在前。任一叶失败则整批
+    # 零提交、已生成的体留给下轮回收；提交后只做一次落盘 flush，flush 失败时新
+    # checkpoint 仅在内存中（不算 durable），fail-closed 闩停止该会话后续压缩直到
+    # 探测 flush 成功。崩溃后的磁盘恢复是 JSONL 写入方的尽力 torn-tail 截断，不是
+    # 绝对的原子回滚。/compact 采用后台准备与安全 pre-step 整批提交；
+    # compactNow API、overflow 恢复、nightly 与 idle 强制 pass 仍保持逐叶串行。
+    condensationFanin: 4       # 同深度 checkpoint 凑够这个数就合并成上一层的一个节点
+    anchorPointers: true       # 事后给每条逐字锚点补 (seq N)
+    emptySummaryRetries: 2     # 无文本块的响应重试；有文本但被截断的从不重试
+    backgroundLeafPrep: false  # 空闲时预计算下一个叶；默认关，与 lcm-x 一致
+    temporalRollups: true      # 按天时间线索引；默认开，与 lcm-x 一致
+    rollupBuildsPerPass: 2
+    rollupMaintenanceBudgetMs: 5000
+    assertionExtraction: false # 抽取（主语, 谓语, 宾语）三元组；默认关，与 lcm-x 一致
+    assertionMaxSourcesPerPass: 4
+    # ── sweep 的两个时钟与收尾预留 ──
+    fullSweepMaxSeconds: 120       # lcm-x 的 120s；110s 可用 / 32.3s 中位叶 = 3 个叶
+    fullSweepSoftSeconds: 0        # 0 = 不设软目标；比目标还短的时钟会一个叶就掐死 sweep
+    fullSweepTargetShare: 0.08     # 0.08×750000=60000，在一次穿越能压的 64437 之内
+    fullSweepReserveSeconds: 10    # 硬上限里为“提交 + 重新测量”预留的一段
+    leafEstimateFloorSeconds: 15   # 软目标判定用的叶耗时下限
+
+# 语义路由挂在 SEARCH 行上，不在引擎行。引擎声明并解析 vector 键，
+# 但压缩路径一个都不读，所以这里写 "vectorEnabled: true" 只会在
+# --dump-config 里看起来是开的，而 search 悄悄仍是词面。
+- id: tool-lcm-expand
+  name: dsh-lcm/tool
+  config:
+    rank: hybrid               # 两道门都得开：这个 + vectorEnabled
+    vectorEnabled: false       # 默认关；为 false 时 rank hybrid 就是词面结果
+    vectorBaseUrl: "http://10.126.126.4:20128/v1"
+    vectorModel: "mistral-proxy/codestral-embed"
+    vectorDim: 1536
+    # 密钥由环境变量名指定，再从 $DSH_HOME/.credentials.yaml 的 refs: 兜底。
+    # ""（默认）不发 Authorization 头。
+    vectorApiKeyEnv: "OMNIROUTE_API_KEY"
+    vectorTopK: 8
+    vectorCandidateTokens: 30000   # 首搜成本按文本计价，这个界定它
+    vectorCandidateLimit: 500      # 条数上限，防止一堆小事件买到同样的成本
+    vectorTimeoutMs: 30000
+    vectorCacheDir: ".lcm-vectors"
+```
+
+向量缓存相对路径统一基于当前 `DSH_HOME`（未设置则 `~/.dsh`），不依赖启动目录。省略 `vectorCacheDir` 或设为 `.lcm-vectors` 即为跨平台默认。显式绝对路径仍有效；从 Linux 移植的旧值须同时检查工具/命令 row 覆盖及 `$DSH_HOME/lcm-live.json` 的 `vector.vectorCacheDir`，改为 `.lcm-vectors` 或本机已有缓存绝对目录。不会自动搬移、删除缓存或更换嵌入模型。
+
+## 运行日志
+
+现有 LCM 面板新增「日志」页签，分为**插件级**（启动、热配置键变更、洞察路由失败）与**当前会话级**（压缩生命周期）两种范围。结构化 JSONL 保存在 `$DSH_HOME/lcm-logs/`，按最新优先分页；每个文件达 2 MiB 后轮转，并保留上一代。若分页游标已随轮转过期，界面会明确提示，不会回到最新页循环。
+
+压缩记录只含触发方式、批次数、token 估算、停止原因和耗时等元数据；不记录消息正文或 prompt。凭据字段和常见密钥格式在落盘前清理；每个 `compaction/start` 恰配一个 `finish`、`partial`、`error` 或 `aborted` 终态。
+
+日志仅在打开页签时轮询；时间按本地时区显示，悬停可查看原始 ISO 时间戳。插件级与当前会话级互不混读。
+
+</details>
+
+## 维护与许可
+
+[开发设计](docs/DESIGN.md) · [集成测试](docs/DSH-INTEGRATION-TEST.md) · [安全披露](SECURITY.md) · [MIT](LICENSE)

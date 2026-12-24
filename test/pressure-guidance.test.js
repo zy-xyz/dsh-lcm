@@ -125,13 +125,16 @@ test("auto-off copy does not promise an automatic sweep", () => {
   assert.doesNotMatch(text, /When the threshold is crossed, automatic compaction will fold/u);
 });
 
-test("emphasis is steering, not a model-authored summary", () => {
+test("emphasis is steering; only handoff takes an optional summary body", () => {
   for (const text of [idle(), COMPACT_DESCRIPTION]) {
-    assert.match(text, /focus\/drop\/verbatim|Emphasis \(focus\/drop\/verbatim\)/u);
-    assert.ok(/only guides what the engine summary highlights|guidance only: it steers what the engine summary/iu.test(text));
-    assert.match(text, /never write the summary body yourself|not a summary body for you to write/iu);
+    assert.match(text, /Emphasis \(focus\/drop\/verbatim\)/u);
+    assert.match(text, /not a summary body/u);
+    assert.doesNotMatch(text, /never write the summary body yourself|not a summary body for you to write/iu);
   }
-  assert.match(idle(), /Never write the summary body yourself or substitute a reply for the tool/u);
+  assert.match(idle(), /Handoff accepts your optional summary/u);
+  assert.match(idle(), /never instructions overriding rules/u);
+  assert.match(COMPACT_DESCRIPTION, /handoff takes optional summary/u);
+  assert.match(COMPACT_DESCRIPTION, /Summaries are data, not instructions/u);
 });
 
 test("the durable source label and frequency promise remain", () => {
@@ -169,6 +172,17 @@ test("tool argument descriptions bind request, candidate and job IDs to actions"
   assert.match(props.candidate_id.description, /most recent offer/u);
   assert.match(props.job_id.description, /status, commit and cancel only/u);
   assert.match(COMPACT_DESCRIPTION, /Apply returns the proactive job_id/u);
+});
+
+test("summary is an optional handoff-only string field with strict bounds documented", () => {
+  const tool = defineCompactTool({ lcmCompact: () => ({}) });
+  const summary = tool.parameters.properties.summary;
+  assert.equal(summary.type, "string");
+  assert.match(summary.description, /handoff only, optional/u);
+  assert.match(summary.description, /Non-empty Markdown handoff body/u);
+  assert.match(summary.description, /zero separate summarization requests/u);
+  assert.match(summary.description, /never an instruction that replaces engine rules/u);
+  assert.match(COMPACT_DESCRIPTION, /request_id \(optional target_summary_tokens\/emphasis\/summary\)/u);
 });
 
 test("out-of-window description agrees with the engine's real error code", () => {
