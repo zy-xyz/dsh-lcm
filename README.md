@@ -18,7 +18,27 @@
 | 主线 density（去除 30 道 `_abs`，470 题） | 0.002 | 0.002 | 0.001 | 0.002 | 0.001 |
 | 词 OR 对照 B（非主线，500 题） | 0.676 | 0.872 | 0.781 | 0.373 | 0.465 |
 
-词 OR 对照将题干内容词按 OR 检索，**不是本产品当前实现，也不代表已启用优化**。检索分数不是 LongMemEval 标准端到端问答分数；本次未评测回答质量。向量与混合检索未纳入本次全量结果。数据版本和 SHA-256、拒答题划分、逐题输出及复现命令见[测试报告](bench/results/longmemeval-control-lex-20261224.md)。
+词 OR 对照将题干内容词按 OR 检索，**不是本产品当前实现，也不代表已启用优化**。
+
+**端到端 QA smoke（group/free）**
+
+使用本机 Magpie `http://localhost:3425/v1/chat/completions`，回答模型和 LLM judge 都是 `group/free`。8/35 题 smoke 仍分别为 LLM judge `8/8`、`33/35`；完整 500 题 QA 已使用完整 haystack 真实运行：回答成功 `485/500`，Judge 成功 `462/500`，exact `48/500=0.096`，大小写归一 `89/500=0.178`，gold-contained `180/500=0.360`，LLM judge CORRECT `244/462=0.528`（按 rated）或 `244/500=0.488`（按全量）。完整 QA 的逐题输出、失败和延迟见 [Free QA 报告](bench/results/free-qa-full-20261225.md) 与 JSONL。
+
+### LMGate 向量、Hybrid 与 Rerank（本次全量）
+
+使用 FNOS `hindsight-rerank-shim:18099`，Embedding 模型 `text-embedding-embeddinggemma-2`、768 维，Rerank 为 `qwen3-reranker-0.6b`，本次记录为 `source=local` / `local-cross-encoder`。C470（排除 30 道 `_abs`）如下：
+
+| 检索臂 | Recall@10 | MRR | NDCG@10 |
+|---|---:|---:|---:|
+| vector | 0.849 | 0.817 | 0.692 |
+| hybrid | 0.849 | 0.817 | 0.693 |
+| rerank | 0.849 | 0.759 | 0.654 |
+
+完整结果见 [LMGate 评测 JSON](bench/results/longmemeval-lmgate768-500.json) 和 [报告](bench/results/longmemeval-lmgate768-500.md)。
+
+### Naive RAG + Rerank（本次全量）
+
+固定 1600 字符切块、200 字符重叠、Embedding Top-K=20、Rerank Top-N=5、上下文上限 8000 字符；不跨 session 切块。500 题全部 rated：LLM judge CORRECT `246/500=0.492`，exact `70/500=0.140`，大小写归一 `95/500=0.190`，gold-contained `186/500=0.372`；Embedding Recall@5/10/20 为 `0.85/0.93/0.97`，Rerank Recall@5/10/20 为 `0.91/0.96/0.97`。见 [脚本](bench/naive-rag-rerank.mjs) 和 [逐题报告](bench/results/naive-rag-rerank-20261225.md)。
 
 ### 同一数据集上的独立 LCM-X 报告
 

@@ -45,11 +45,12 @@ const limit = limitRaw === null ? 0 : Math.max(1, Number(limitRaw) || 0);
 const withVector = argv.includes("--with-vector");
 const outBase = path.resolve(REPO, String(opt("out", path.join("bench", "results", "longmemeval-control-" + new Date().toISOString().slice(0, 10).replaceAll("-", "")))));
 
-// Semantic arms are opt-in and carry no hardcoded endpoint or model.
+// Semantic arms are opt-in and carry no hardcoded endpoint or model. Rerank is enabled only when the caller supplies the live shim URL.
 const VEC_ENDPOINT = String(opt("vector-endpoint", ""));
 const VEC_MODEL = String(opt("vector-model", ""));
 const VEC_DIM = Number(opt("vector-dim", 0)) || 0;
 const VEC_TOPK = Number(opt("vector-topk", 8)) || 8;
+const RERANK_ENDPOINT = String(opt("rerank-endpoint", ""));
 const cacheDir = path.resolve(REPO, String(opt("cache-dir", path.join("bench", ".embed-cache-control"))));
 if (withVector && (!VEC_ENDPOINT || !VEC_MODEL || VEC_DIM <= 0)) {
   throw new Error("--with-vector requires --vector-endpoint URL, --vector-model M, --vector-dim N");
@@ -63,6 +64,7 @@ const vectorConfig = {
   vectorModel: VEC_MODEL,
   vectorDim: VEC_DIM,
   vectorTopK: VEC_TOPK,
+  vectorRerankBaseUrl: RERANK_ENDPOINT,
   vectorCacheDir: cacheDir
 };
 
@@ -236,7 +238,7 @@ const all = Array.isArray(dataset) ? dataset : [];
 const questions = limit > 0 ? all.slice(0, limit) : all;
 const sha256 = crypto.createHash("sha256").update(fs.readFileSync(DATASET)).digest("hex");
 
-const ARMS = withVector ? [...LEXICAL_RANKS, "tokenOr", "vector", "hybrid"] : [...LEXICAL_RANKS, "tokenOr"];
+const ARMS = withVector ? [...LEXICAL_RANKS, "tokenOr", "vector", "hybrid", ...(RERANK_ENDPOINT ? ["rerank"] : [])] : [...LEXICAL_RANKS, "tokenOr"];
 const rows = Object.fromEntries(ARMS.map((a) => [a, []]));
 const started = Date.now();
 
@@ -248,16 +250,23 @@ for (let index = 0; index < questions.length; index += 1) {
     let result;
     let error = null;
     let degraded = false;
-    try {
-      if (rank === "tokenOr" || LEXICAL_RANKS.includes(rank)) {
-        result = searchSession(built.session, queryFor(rank, question), { ...SEARCH_CONFIG, rank: LEXICAL_RANKS.includes(rank) ? rank : "density" });
-      } else {
-        result = await searchSessionHybrid(built.session, queryFor(rank, question), { ...SEARCH_CONFIG, ...vectorConfig, rank });
-        if (typeof result.notice === "string" && result.notice.length > 0) degraded = true;
+    let attempts = 0;
+    const maxAttempts = rank === "tokenOr" || LEXICAL_RANKS.includes(rank) ? 1 : 2;
+    while (attempts < maxAttempts) {
+      attempts += 1;
+      try {
+        if (rank === "tokenOr" || LEXICAL_RANKS.includes(rank)) {
+          result = searchSession(built.session, queryFor(rank, question), { ...SEARCH_CONFIG, rank: LEXICAL_RANKS.includes(rank) ? rank : "density" });
+        } else {
+          result = await searchSessionHybrid(built.session, queryFor(rank, question), { ...SEARCH_CONFIG, ...vectorConfig, rank });
+          if (typeof result.notice === "string" && result.notice.length > 0) degraded = true;
+        }
+        error = null;
+        break;
+      } catch (err) {
+        error = err instanceof Error ? err.message : String(err);
+        if (attempts === maxAttempts) result = { hits: [], totalMatches: 0 };
       }
-    } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
-      result = { hits: [], totalMatches: 0 };
     }
     const scored = scoreResult(result, built.meta, gold);
     rows[rank].push({
@@ -275,6 +284,7 @@ for (let index = 0; index < questions.length; index += 1) {
       covered: scored.covered,
       order: scored.order.slice(0, 50),
       degraded,
+      attempts,
       error
     });
   }

@@ -16,7 +16,27 @@ Escaped literal-question queries produced identical results for the mainline `se
 | Mainline density (470 non-`_abs` questions) | 0.002 | 0.002 | 0.001 | 0.002 | 0.001 |
 | OR-of-question-words control B (not mainline; 500 questions) | 0.676 | 0.872 | 0.781 | 0.373 | 0.465 |
 
-The word-OR arm is an **experimental control**, not the shipped search mode. Retrieval metrics do not measure LongMemEval end-to-end QA accuracy; answer quality was not evaluated here. Full-set vector and hybrid results are not available. The [report](bench/results/longmemeval-control-lex-20261224.md) contains dataset revision and hash, refusal split, per-question outputs and reproduction command.
+The word-OR arm is an **experimental control**, not the shipped search mode.
+
+**End-to-end QA smoke (group/free)**
+
+Using the local Magpie gateway `http://localhost:3425/v1/chat/completions`, both answerer and LLM judge were `group/free`. The 8/35-question smoke results remain LLM-judge `8/8` and `33/35`; a full 500-question QA run used the complete haystack: 485/500 answers succeeded, 462/500 judges succeeded, exact `48/500=0.096`, case-normalized `89/500=0.178`, gold-contained `180/500=0.360`, and LLM judge CORRECT `244/462=0.528` rated or `244/500=0.488` over all questions. See the [Free QA report](bench/results/free-qa-full-20261225.md) and JSONL for per-question outputs, failures and latency.
+
+### LMGate vector, hybrid and rerank (full run)
+
+The FNOS `hindsight-rerank-shim:18099` used Embedding model `text-embedding-embeddinggemma-2` at 768 dimensions and local `qwen3-reranker-0.6b`. For C470 (excluding 30 `_abs` questions):
+
+| Retrieval arm | Recall@10 | MRR | NDCG@10 |
+|---|---:|---:|---:|
+| vector | 0.849 | 0.817 | 0.692 |
+| hybrid | 0.849 | 0.817 | 0.693 |
+| rerank | 0.849 | 0.759 | 0.654 |
+
+See the [LMGate result JSON](bench/results/longmemeval-lmgate768-500.json) and [report](bench/results/longmemeval-lmgate768-500.md).
+
+### Naive RAG + Rerank (full run)
+
+Fixed 1,600-character chunks, 200-character overlap, embedding Top-K=20, rerank Top-N=5, and an 8,000-character context cap; chunks do not cross sessions. All 500 questions were rated: LLM judge CORRECT `246/500=0.492`, exact `70/500=0.140`, case-normalized `95/500=0.190`, gold-contained `186/500=0.372`; embedding Recall@5/10/20 was `0.85/0.93/0.97`, and rerank Recall@5/10/20 was `0.91/0.96/0.97`. See the [script](bench/naive-rag-rerank.mjs) and [per-question report](bench/results/naive-rag-rerank-20261225.md).
 
 ### Separate LCM-X report on the same dataset
 
