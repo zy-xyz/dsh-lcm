@@ -2,15 +2,15 @@
 
 ## 先看比较口径
 
-本项目只对照四类指定对象：dsh-lcm、Naive RAG + Rerank、LCM-X / 原版 LCM、DSH Live Compact、Billion Context。未有可核实 LongMemEval 数字的方案不填入成绩表；实现来源和能力描述不等于评测成绩。
+本项目只对照用户指定的五项：dsh-lcm、Naive RAG + Rerank、LCM-X / 原版 LCM、DSH Live Compact、Billion Context。各项目自测成绩保留各自数据集和评分口径，不混成同条件排行榜。
 
 | 方案 | 主要处理对象 | 证据 |
 |---|---|---|
 | [dsh-lcm](../README.md) | DSH 会话日志与当前上下文 | 本仓库的完整 QA、向量、Hybrid 和 Rerank 结果。 |
 | Naive RAG + Rerank | 固定切块、向量召回和交叉编码器重排 | 本仓库的 500 题逐题结果。 |
-| [Billion Context](https://github.com/zy-xyz/dsh-lcm/blob/4396ecc52ed0aba2402f7d8254f3bb2c4cde11bc/ref/billion-context/dsh.bundle.patch.yml) | DSH 宿主及预设压缩策略 | 补丁和集成参考；不把补丁当作检索或 QA 成绩。 |
-| [LCM-X / 原版 LCM](https://github.com/electricsheephq/lcm-x) | 分层记忆、检索与恢复 | [500题 v3 报告](https://github.com/electricsheephq/lcm-x/blob/64f8b186301ed6dbdb3a8f101a95e690da0f41c1/benchmarks/results/longmemeval-v3-500q-fastembed.md)及其公开 LongMemEval QA 结果。 |
-| [DSH Live Compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) | 工具结果保留、回读和成本估算 | 代码和归属来源；没有在本页填入未经核实的 LongMemEval 数字。 |
+| [Billion Context](https://github.com/ranxianglei/billion-context) | 大上下文代理记忆与压缩 | [LongMemEval-S 79.20%](https://github.com/ranxianglei/billion-context/blob/HEAD/benchmarks/third-party-1500/README.md)：项目公布的独立第三方 1500 项评测之一（LME 500项）；同表 raw `full` 为83.20%，embedding-rerank 为62.60%。本仓库另有 [DSH bundle 集成补丁](https://github.com/zy-xyz/dsh-lcm/blob/4396ecc52ed0aba2402f7d8254f3bb2c4cde11bc/ref/billion-context/dsh.bundle.patch.yml)。 |
+| [LCM-X / 原版 LCM](https://github.com/electricsheephq/lcm-x) | 分层记忆、检索与恢复 | 公开 OmniMemEval LongMemEval LLM judge `87.00%`（[结果表](https://github.com/electricsheephq/lcm-x/blob/8d1ff33904abccbcdef9363cf8ae82fc97574b26/docs/user_memory/results.md#result-summary)，[证据发布](https://github.com/electricsheephq/OmniMemEval/releases/tag/lcmx-v0.28.0-results-20261018)）；另有[500题 v3 retrieval 报告](https://github.com/electricsheephq/lcm-x/blob/64f8b186301ed6dbdb3a8f101a95e690da0f41c1/benchmarks/results/longmemeval-v3-500q-fastembed.md)。 |
+| [DSH Live Compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) | 工具结果保留、回读和成本估算 | [1.1.17 自测](https://github.com/Tranquillitatis-Lab/dsh-live-compact/blob/main/docs/benchmark-dsh-1.1.17.md)：WebUniverse 固定20题/391评分项，整题满分14/20、rubric 382/391、平均奖励0.97613；与 LongMemEval 不是同一基准。 |
 
 ## 实现和实验依据
 

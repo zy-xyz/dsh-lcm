@@ -1,0 +1,312 @@
+{
+  "runId": "cda2d5b3-1b25-4a8c-86af-947b0bd14bd6",
+  "rowRunIds": [
+    "cf943293-1b2b-4f5c-b4a7-a25e6e2b604c",
+    "0c6f22c7-0c65-4110-864e-a55f2a4158b6"
+  ],
+  "startedAt": "2026-12-25T07:26:33.068Z",
+  "finishedAt": "2026-12-25T07:26:33.265Z",
+  "dataset": "/home/agent/workspaces/lcmx-study/data/longmemeval_s.json",
+  "datasetSha256": "08d8dad4be43ee2049a22ff5674eb86725d0ce5ff434cde2627e5e8e7e117894",
+  "scope": {
+    "offset": 0,
+    "limit": 500,
+    "selected": 500
+  },
+  "config": {
+    "retrieval": "src/search.js searchSessionHybrid",
+    "rank": "rerank",
+    "maxHits": 20,
+    "maxRecallTokens": 20000,
+    "vectorTopK": 20,
+    "vectorCandidateLimit": 2000,
+    "vectorCandidateTokens": 500000,
+    "vectorTimeoutMs": 120000,
+    "vectorRerankTimeoutMs": 30000,
+    "contextChars": 8000,
+    "retries": 1,
+    "concurrency": 1,
+    "embedUrl": "http://172.17.0.1:18099/v1",
+    "embedModel": "text-embedding-embeddinggemma-2",
+    "embedDim": 768,
+    "rerankUrl": "http://172.17.0.1:18099/v1/rerank",
+    "rerankModelLabel": "qwen3-reranker-0.6b",
+    "qaGateway": "http://localhost:3425/v1",
+    "qaModel": "group/free",
+    "answerMaxTokens": 4096,
+    "judgeMaxTokens": 4096
+  },
+  "probe": {
+    "embed": {
+      "url": "http://172.17.0.1:18099/v1/embeddings",
+      "request_model": "text-embedding-embeddinggemma-2",
+      "requested_dim": 768,
+      "reported_model": "text-embedding-embeddinggemma-2",
+      "dim": 768,
+      "source": "local",
+      "error": null
+    },
+    "rerank": {
+      "url": "http://172.17.0.1:18099/v1/rerank/",
+      "request_model": "omitted (shim default)",
+      "reported_model": "qwen3-reranker-0.6b",
+      "source": "local-cross-encoder",
+      "error": null
+    }
+  },
+  "metrics": {
+    "c500": {
+      "retrieval": {
+        "n": 500,
+        "recallAt1": 0.88,
+        "recallAt5": 0.976,
+        "recallAt10": 0.996,
+        "recallAt20": 0.996,
+        "coveredAt5": 0.9461666666666668,
+        "coveredAt10": 0.9828666666666667,
+        "mrr": 0.9228555555555555,
+        "ndcgAt10": 0.9234997672495685,
+        "zeroHitCount": 0,
+        "zeroHitRate": 0
+      },
+      "qa": {
+        "n": 500,
+        "answered": 500,
+        "answerError": 0,
+        "judgeRated": 500,
+        "judgeCorrect": 345,
+        "judgeWrong": 155,
+        "judgeError": 0,
+        "judgeCorrectOfRated": 0.69,
+        "judgeCorrectOfSelected": 0.69,
+        "exact": 20,
+        "caseNormalized": 99,
+        "goldContained": 243
+      }
+    },
+    "c470": {
+      "retrieval": {
+        "n": 470,
+        "recallAt1": 0.8787234042553191,
+        "recallAt5": 0.9765957446808511,
+        "recallAt10": 0.9957446808510638,
+        "recallAt20": 0.9957446808510638,
+        "coveredAt5": 0.9496453900709221,
+        "coveredAt10": 0.9839007092198582,
+        "mrr": 0.9223640661938534,
+        "ndcgAt10": 0.9254858003481489,
+        "zeroHitCount": 0,
+        "zeroHitRate": 0
+      },
+      "qa": {
+        "n": 470,
+        "answered": 470,
+        "answerError": 0,
+        "judgeRated": 470,
+        "judgeCorrect": 345,
+        "judgeWrong": 125,
+        "judgeError": 0,
+        "judgeCorrectOfRated": 0.7340425531914894,
+        "judgeCorrectOfSelected": 0.7340425531914894,
+        "exact": 20,
+        "caseNormalized": 99,
+        "goldContained": 243
+      }
+    },
+    "byType": {
+      "knowledge-update": {
+        "n": 78,
+        "qa": {
+          "n": 78,
+          "answered": 78,
+          "answerError": 0,
+          "judgeRated": 78,
+          "judgeCorrect": 59,
+          "judgeWrong": 19,
+          "judgeError": 0,
+          "judgeCorrectOfRated": 0.7564102564102564,
+          "judgeCorrectOfSelected": 0.7564102564102564,
+          "exact": 2,
+          "caseNormalized": 12,
+          "goldContained": 49
+        },
+        "retrieval": {
+          "n": 78,
+          "recallAt1": 0.9358974358974359,
+          "recallAt5": 1,
+          "recallAt10": 1,
+          "recallAt20": 1,
+          "coveredAt5": 0.9871794871794872,
+          "coveredAt10": 0.9871794871794872,
+          "mrr": 0.967948717948718,
+          "ndcgAt10": 0.9657060557645055,
+          "zeroHitCount": 0,
+          "zeroHitRate": 0
+        }
+      },
+      "multi-session": {
+        "n": 133,
+        "qa": {
+          "n": 133,
+          "answered": 133,
+          "answerError": 0,
+          "judgeRated": 133,
+          "judgeCorrect": 85,
+          "judgeWrong": 48,
+          "judgeError": 0,
+          "judgeCorrectOfRated": 0.6390977443609023,
+          "judgeCorrectOfSelected": 0.6390977443609023,
+          "exact": 5,
+          "caseNormalized": 17,
+          "goldContained": 61
+        },
+        "retrieval": {
+          "n": 133,
+          "recallAt1": 0.9398496240601504,
+          "recallAt5": 0.9849624060150376,
+          "recallAt10": 1,
+          "recallAt20": 1,
+          "coveredAt5": 0.9424812030075188,
+          "coveredAt10": 0.981203007518797,
+          "mrr": 0.9604218880534671,
+          "ndcgAt10": 0.9387132562391713,
+          "zeroHitCount": 0,
+          "zeroHitRate": 0
+        }
+      },
+      "single-session-assistant": {
+        "n": 56,
+        "qa": {
+          "n": 56,
+          "answered": 56,
+          "answerError": 0,
+          "judgeRated": 56,
+          "judgeCorrect": 51,
+          "judgeWrong": 5,
+          "judgeError": 0,
+          "judgeCorrectOfRated": 0.9107142857142857,
+          "judgeCorrectOfSelected": 0.9107142857142857,
+          "exact": 12,
+          "caseNormalized": 33,
+          "goldContained": 36
+        },
+        "retrieval": {
+          "n": 56,
+          "recallAt1": 0.875,
+          "recallAt5": 0.9464285714285714,
+          "recallAt10": 1,
+          "recallAt20": 1,
+          "coveredAt5": 0.9464285714285714,
+          "coveredAt10": 1,
+          "mrr": 0.9107142857142857,
+          "ndcgAt10": 0.9317798751052819,
+          "zeroHitCount": 0,
+          "zeroHitRate": 0
+        }
+      },
+      "single-session-preference": {
+        "n": 30,
+        "qa": {
+          "n": 30,
+          "answered": 30,
+          "answerError": 0,
+          "judgeRated": 30,
+          "judgeCorrect": 12,
+          "judgeWrong": 18,
+          "judgeError": 0,
+          "judgeCorrectOfRated": 0.4,
+          "judgeCorrectOfSelected": 0.4,
+          "exact": 0,
+          "caseNormalized": 0,
+          "goldContained": 0
+        },
+        "retrieval": {
+          "n": 30,
+          "recallAt1": 0.8,
+          "recallAt5": 0.9,
+          "recallAt10": 1,
+          "recallAt20": 1,
+          "coveredAt5": 0.9,
+          "coveredAt10": 1,
+          "mrr": 0.8652777777777778,
+          "ndcgAt10": 0.8973556170572049,
+          "zeroHitCount": 0,
+          "zeroHitRate": 0
+        }
+      },
+      "single-session-user": {
+        "n": 70,
+        "qa": {
+          "n": 70,
+          "answered": 70,
+          "answerError": 0,
+          "judgeRated": 70,
+          "judgeCorrect": 62,
+          "judgeWrong": 8,
+          "judgeError": 0,
+          "judgeCorrectOfRated": 0.8857142857142857,
+          "judgeCorrectOfSelected": 0.8857142857142857,
+          "exact": 0,
+          "caseNormalized": 22,
+          "goldContained": 55
+        },
+        "retrieval": {
+          "n": 70,
+          "recallAt1": 0.8428571428571429,
+          "recallAt5": 0.9857142857142858,
+          "recallAt10": 1,
+          "recallAt20": 1,
+          "coveredAt5": 0.9857142857142858,
+          "coveredAt10": 1,
+          "mrr": 0.9071428571428571,
+          "ndcgAt10": 0.9304866939750716,
+          "zeroHitCount": 0,
+          "zeroHitRate": 0
+        }
+      },
+      "temporal-reasoning": {
+        "n": 133,
+        "qa": {
+          "n": 133,
+          "answered": 133,
+          "answerError": 0,
+          "judgeRated": 133,
+          "judgeCorrect": 76,
+          "judgeWrong": 57,
+          "judgeError": 0,
+          "judgeCorrectOfRated": 0.5714285714285714,
+          "judgeCorrectOfSelected": 0.5714285714285714,
+          "exact": 1,
+          "caseNormalized": 15,
+          "goldContained": 42
+        },
+        "retrieval": {
+          "n": 133,
+          "recallAt1": 0.8270676691729323,
+          "recallAt5": 0.9774436090225563,
+          "recallAt10": 0.9849624060150376,
+          "recallAt20": 0.9849624060150376,
+          "coveredAt5": 0.9152882205513784,
+          "coveredAt10": 0.9619047619047618,
+          "mrr": 0.8852130325814537,
+          "ndcgAt10": 0.8822672037554578,
+          "zeroHitCount": 0,
+          "zeroHitRate": 0
+        }
+      }
+    },
+    "retrievalRows": 500,
+    "retrievalErrors": 0
+  },
+  "failures": [],
+  "outputs": {
+    "jsonl": "/home/agent/workspaces/lcmx-study/dsh-lcm/bench/results/dsh-lcm-retrieval-qa-20261225.jsonl",
+    "json": "/home/agent/workspaces/lcmx-study/dsh-lcm/bench/results/dsh-lcm-retrieval-qa-20261225.json",
+    "md": "/home/agent/workspaces/lcmx-study/dsh-lcm/bench/results/dsh-lcm-retrieval-qa-20261225.md"
+  },
+  "meta": {
+    "gitRev": "8c501c6",
+    "jsonlLines": 500,
+    "missing": []
+  }
+}

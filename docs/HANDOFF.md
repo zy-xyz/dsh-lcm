@@ -8,7 +8,7 @@ README 对照范围已按用户要求收窄为：Naive RAG + Rerank、dsh-lcm QA
 
 ## 已验证
 
-- LongMemEval_S 500 题完整评测已完成：dsh-lcm full-haystack QA 的 LLM judge CORRECT 为 244/462 rated（0.5281）和 244/500 全量（0.488）；Naive RAG+Rerank 为 246/500（0.492）。
+- LongMemEval_S 500题检索闭环 QA 已完成：生产 searchSessionHybrid 命中证据组装上下文后由 group/free 回答和 Judge，C500 CORRECT 345/500（0.690），C470 345/470（0.734），0最终失败；原始 full-haystack 控制结果不是 dsh-lcm 能力成绩，不用于主页宣传。Naive RAG+Rerank 为246/500（0.492）。
 - 向量/Hybrid/Rerank 的 C470 Recall@10 均为 0.849；详细逐题结果见 `bench/results/longmemeval-lmgate768-500.*`。
 - [预览与回读回放](../bench/preview-replay.mjs)共 36 例，12 个结果被预览，原文按 seq 回读 36/36 逐字一致。
 - `lcm_compact action="handoff"` 支持主模型直接提供 `summary`，并保留后台生成路径；重复请求、过期片段和重启恢复已有回归覆盖。

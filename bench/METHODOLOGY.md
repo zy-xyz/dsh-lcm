@@ -95,16 +95,15 @@ node bench/layer2-qa.mjs data/longmemeval_s.json --limit 100
 - **模型会退化**：有一次 `lcm` 臂把同一句话重复 30+ 次。单次调用不是结论。
 - **`max_tokens` 是否执行取决于路由**，不取决于通道：`deepseek-v4-flash-auto` 忽略，`balanced-lite` / `best` 执行。跨路由数字不可比。
 - **不要走 MCP 通道做基准**：约 60 秒硬截止会杀掉整个臂，之前一次 basicplus 臂因此零数据。用 `bench/llm.mjs`（直连 OpenAI 兼容 HTTP）。
-## 8. 本次 Free QA 与 FNOS shim 评测补充
+## 8. QA 路径边界与 smoke
 
-- 回答模型和 LLM judge：`group/free`，本机 Magpie 网关 `http://localhost:3425/v1/chat/completions`。8 题和 35 题是 smoke，不是全量 LongMemEval QA；分别记录精确子串、大小写归一和 LLM judge。
-- Embedding/Rerank：只请求 FNOS `hindsight-rerank-shim:18099`。shim 先转发到电脑 `192.168.2.121:1234`，失败再调用 Cloudflare fallback；报告必须区分 `local`、`local-cross-encoder` 和 `cloudflare`，不可把三者合并为一个模型成绩。
-- 语义臂失败请求最多重试一次，逐题 JSON 写入 `attempts` 和 `error`；成功缓存复用，失败项重跑。
-- QA 输入使用 gold 会话的 ceiling arm 做 smoke，不能宣称完整 haystack 的长期记忆准确率；完整 QA 需要固定 answerer、judge、提示、窗口和逐题结果。
-## 9. 本次完整评测结果（2026-12-25）
+- 8 题和 35 题 gold-session ceiling 是 smoke，不代表完整检索闭环 QA。
+- 原始 full-haystack QA 只是一种控制输入，不代表 dsh-lcm 检索能力，主页不引用其分数。
 
-- LMGate 全量检索：500 题，C470 排除 30 个 `_abs`；FNOS shim Embedding 使用 `text-embedding-embeddinggemma-2` / 768 维，Rerank 使用本地交叉编码器。C470 的 vector/hybrid/rerank Recall@10 分别为 0.849/0.849/0.849。
-- dsh-lcm QA：完整 haystack、回答和 Judge 均 `group/free`；485/500 回答成功，462/500 Judge 成功，LLM judge CORRECT 为 244/462 rated（0.5281）和 244/500 全量（0.488）。
-- Naive RAG + Rerank：1600/200 字符切块、Top-K=20、Rerank Top-N=5、8000 字符上下文上限；500 题全部 rated，LLM judge CORRECT 246/500（0.492），Rerank Recall@5/10/20=0.91/0.96/0.97。
-- LCM-X 的 87.00 是独立 OmniMemEval 报告，不能当同条件对照；DSH Live Compact 和 Billion Context 本轮没有同条件 LongMemEval QA 数字，保留为能力/架构参照。
-- 复现：`node bench/longmemeval-control500.mjs --with-vector --vector-endpoint http://172.17.0.1:18099/v1 --vector-model text-embedding-embeddinggemma-2 --vector-dim 768 --rerank-endpoint http://172.17.0.1:18099 --out bench/results/longmemeval-lmgate768-500`；`HOME=/home/agent node --max-old-space-size=4096 bench/naive-rag-rerank.mjs --limit 500 --concurrency 3`。
+## 9. 2026-12-25 全量评测结果
+
+- LMGate 检索：500题；C470 vector/hybrid/rerank Recall@10 = 0.849/0.849/0.849，使用 EmbeddingGemma-2 与 Qwen3-Reranker-0.6B。
+- dsh-lcm 检索闭环 QA：500/500 已完成；生产 `searchSessionHybrid(rank="rerank")`，每题以命中事件正文组装至多 8000 字符上下文，`group/free` answer 与独立 judge。C500 Judge CORRECT 345/500（69.0%）；C470 345/470（73.4%）。C470 Recall@10/MRR/NDCG@10 = 0.996/0.922/0.925。最终检索、回答、judge 失败均为0，10条记录曾重试。
+- Naive RAG + Rerank：1600字符 chunk、200 overlap、Embedding Top-K 20、Rerank Top-N 5、context cap 8000；Judge CORRECT 246/500（49.2%），Rerank Recall@5/10/20=0.91/0.96/0.97。
+- LCM-X LongMemEval LLM judge 87.00 来自独立 OmniMemEval 报告；不是同条件排名。DSH Live Compact 与 Billion Context 不填入无证据分数。
+- 逐题证据：`bench/results/dsh-lcm-retrieval-qa-20261225.jsonl`；脚本：`bench/dsh-lcm-retrieval-qa.mjs`。

@@ -1,0 +1,158 @@
+{
+  "runId": "ff722bf3-fdd7-4a66-98e2-8cb4d5740ae4",
+  "startedAt": "2026-12-25T05:59:53.099Z",
+  "finishedAt": "2026-12-25T06:01:22.111Z",
+  "dataset": "/home/agent/workspaces/lcmx-study/data/longmemeval_s.json",
+  "datasetSha256": "08d8dad4be43ee2049a22ff5674eb86725d0ce5ff434cde2627e5e8e7e117894",
+  "scope": {
+    "offset": 0,
+    "limit": 8,
+    "selected": 8
+  },
+  "config": {
+    "retrieval": "src/search.js searchSessionHybrid",
+    "rank": "rerank",
+    "maxHits": 20,
+    "maxRecallTokens": 20000,
+    "vectorTopK": 20,
+    "vectorCandidateLimit": 2000,
+    "vectorCandidateTokens": 500000,
+    "vectorTimeoutMs": 120000,
+    "vectorRerankTimeoutMs": 30000,
+    "contextChars": 8000,
+    "retries": 1,
+    "concurrency": 2,
+    "embedUrl": "http://172.17.0.1:18099/v1",
+    "embedModel": "text-embedding-embeddinggemma-2",
+    "embedDim": 768,
+    "rerankUrl": "http://172.17.0.1:18099/v1/rerank",
+    "rerankModelLabel": "qwen3-reranker-0.6b",
+    "qaGateway": "http://localhost:3425/v1",
+    "qaModel": "group/free",
+    "answerMaxTokens": 4096,
+    "judgeMaxTokens": 4096
+  },
+  "probe": {
+    "embed": {
+      "url": "http://172.17.0.1:18099/v1/embeddings",
+      "request_model": "text-embedding-embeddinggemma-2",
+      "requested_dim": 768,
+      "reported_model": "text-embedding-embeddinggemma-2",
+      "dim": 768,
+      "source": "local",
+      "error": null
+    },
+    "rerank": {
+      "url": "http://172.17.0.1:18099/v1/rerank/",
+      "request_model": "omitted (shim default)",
+      "reported_model": "qwen3-reranker-0.6b",
+      "source": "local-cross-encoder",
+      "error": null
+    }
+  },
+  "metrics": {
+    "c500": {
+      "retrieval": {
+        "n": 8,
+        "recallAt1": 0.75,
+        "recallAt5": 0.875,
+        "recallAt10": 1,
+        "recallAt20": 1,
+        "coveredAt5": 0.875,
+        "coveredAt10": 1,
+        "mrr": 0.7875,
+        "ndcgAt10": 0.8344897041940537,
+        "zeroHitCount": 0,
+        "zeroHitRate": 0
+      },
+      "qa": {
+        "n": 8,
+        "answered": 8,
+        "answerError": 0,
+        "judgeRated": 8,
+        "judgeCorrect": 8,
+        "judgeWrong": 0,
+        "judgeError": 0,
+        "judgeCorrectOfRated": 1,
+        "judgeCorrectOfSelected": 1,
+        "exact": 0,
+        "caseNormalized": 4,
+        "goldContained": 8
+      }
+    },
+    "c470": {
+      "retrieval": {
+        "n": 8,
+        "recallAt1": 0.75,
+        "recallAt5": 0.875,
+        "recallAt10": 1,
+        "recallAt20": 1,
+        "coveredAt5": 0.875,
+        "coveredAt10": 1,
+        "mrr": 0.7875,
+        "ndcgAt10": 0.8344897041940537,
+        "zeroHitCount": 0,
+        "zeroHitRate": 0
+      },
+      "qa": {
+        "n": 8,
+        "answered": 8,
+        "answerError": 0,
+        "judgeRated": 8,
+        "judgeCorrect": 8,
+        "judgeWrong": 0,
+        "judgeError": 0,
+        "judgeCorrectOfRated": 1,
+        "judgeCorrectOfSelected": 1,
+        "exact": 0,
+        "caseNormalized": 4,
+        "goldContained": 8
+      }
+    },
+    "byType": {
+      "single-session-user": {
+        "n": 8,
+        "qa": {
+          "n": 8,
+          "answered": 8,
+          "answerError": 0,
+          "judgeRated": 8,
+          "judgeCorrect": 8,
+          "judgeWrong": 0,
+          "judgeError": 0,
+          "judgeCorrectOfRated": 1,
+          "judgeCorrectOfSelected": 1,
+          "exact": 0,
+          "caseNormalized": 4,
+          "goldContained": 8
+        },
+        "retrieval": {
+          "n": 8,
+          "recallAt1": 0.75,
+          "recallAt5": 0.875,
+          "recallAt10": 1,
+          "recallAt20": 1,
+          "coveredAt5": 0.875,
+          "coveredAt10": 1,
+          "mrr": 0.7875,
+          "ndcgAt10": 0.8344897041940537,
+          "zeroHitCount": 0,
+          "zeroHitRate": 0
+        }
+      }
+    },
+    "retrievalRows": 8,
+    "retrievalErrors": 0
+  },
+  "failures": [],
+  "outputs": {
+    "jsonl": "/home/agent/workspaces/lcmx-study/dsh-lcm/bench/results/dsh-lcm-retrieval-qa-smoke-20261225.jsonl",
+    "json": "/home/agent/workspaces/lcmx-study/dsh-lcm/bench/results/dsh-lcm-retrieval-qa-smoke-20261225.json",
+    "md": "/home/agent/workspaces/lcmx-study/dsh-lcm/bench/results/dsh-lcm-retrieval-qa-smoke-20261225.md"
+  },
+  "meta": {
+    "gitRev": "8c501c6",
+    "jsonlLines": 8,
+    "missing": []
+  }
+}

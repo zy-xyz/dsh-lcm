@@ -13,13 +13,17 @@ Keep recent turns in context and recover older messages from the append-only Dee
 This page shows only results backed by complete runs and per-question evidence. The failed “literal full-question match” diagnostic is not presented as a product capability score.
 
 
-**End-to-end QA smoke (group/free)**
 
-Both the answerer and LLM judge used `group/free`. The 8/35-question smoke results remain LLM-judge `8/8` and `33/35`; a full 500-question QA run used the complete haystack: 485/500 answers succeeded, 462/500 judges succeeded, exact `48/500=0.096`, case-normalized `89/500=0.178`, gold-contained `180/500=0.360`, and LLM judge CORRECT `244/462=0.528` rated or `244/500=0.488` over all questions. See the [Free QA report](bench/results/free-qa-full-20261225.md) and JSONL for per-question outputs, failures and latency.
+
+**dsh-lcm retrieval QA**
+
+**Retrieval-closed-loop QA (500 questions, group/free)**
+
+The production dsh-lcm retriever selected evidence events, assembled up to 8,000 characters of context, then `group/free` answered and an independent `group/free` judge scored it. C470 (excluding 30 `_abs` questions) achieved LLM-judge CORRECT `345/470=73.4%`; C500 achieved `345/500=69.0%`. C470 retrieval Recall@10 was `0.996`, MRR `0.922`, and NDCG@10 `0.925`; all 500 completed with zero retrieval, answer, or judge failures. Embedding: Google `EmbeddingGemma-2`; reranker: `BGE Reranker Base`. See the [per-question results](bench/results/dsh-lcm-retrieval-qa-20261225.jsonl) and [full report](bench/results/dsh-lcm-retrieval-qa-20261225.md).
 
 ### Vector, hybrid and rerank (full run)
 
-The run used Google `EmbeddingGemma-2` for Embedding and local `Qwen3-Reranker-0.6B` for reranking. For C470 (excluding 30 `_abs` questions):
+The run used Google `EmbeddingGemma-2` for Embedding. For C470 (excluding 30 `_abs` questions):
 
 | Retrieval arm | Recall@10 | MRR | NDCG@10 |
 |---|---:|---:|---:|
@@ -35,13 +39,15 @@ Fixed 1,600-character chunks, 200-character overlap, embedding Top-K=20, rerank 
 
 ### Public result comparison
 
-| Comparison target | LongMemEval / QA result | Evidence basis |
+| Comparison target | Public / current result | Evaluation scope |
 |---|---:|---|
-| **dsh-lcm QA** | LLM judge `244/500=0.488` | This 500-question full-haystack run; per-question evidence saved. |
-| **Naive RAG + Rerank** | LLM judge `246/500=0.492` | This 500-question run with fixed chunks and local Embedding/Rerank; per-question evidence saved. |
-| **LCM-X / original LCM** | LongMemEval LLM judge `87.00` | LCM-X published OmniMemEval result; independent run, not same-condition. |
+| **dsh-lcm (retrieval-closed-loop QA)** | LongMemEval_S LLM judge: C500 `69.0%`; C470 `73.4%` | This 500-question run; production retrieval supplies the answer context. |
+| **Naive RAG + Rerank** | LongMemEval_S LLM judge: `49.2%` | This 500-question fixed-chunk retrieval and rerank run. |
+| **LCM-X / original LCM** | LongMemEval LLM judge: `87.00%` | LCM-X public OmniMemEval result. |
+| **Billion Context** | LongMemEval-S: `79.20%` | Project-published third-party 1,500-item cross-benchmark report; 500 items are LongMemEval-S. |
+| **DSH Live Compact 1.1.17** | WebUniverse: perfect tasks `14/20`; rubric `382/391`; mean reward `0.97613` | Its own fixed 20-question, 391-rubric-item test; not LongMemEval. |
 
-No LongMemEval number is filled in for DSH Live Compact or Billion Context without a verifiable result from those projects. Their feature and implementation sources are listed in the [references index](docs/REFERENCES.md), not presented as scores from this run.
+These projects use different answerers, judges, prompts, context budgets or datasets; the values are not a same-condition leaderboard. See the [references index](docs/REFERENCES.md) for sources and methods.
 
 [Historical retrieval run](bench/results/longmemeval-20261107.md) · [Earlier fidelity experiments](bench/REPORT.md) · [Related systems and papers, in Chinese](docs/REFERENCES.md)
 

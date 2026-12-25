@@ -15,13 +15,17 @@
 本页只展示能对应到完整运行和逐题证据的结果；不把“整句题干字面匹配”这种诊断性失败当成产品能力成绩。
 
 
-**端到端 QA smoke（group/free）**
 
-使用 `group/free` 作为回答模型和 LLM judge。8/35 题 smoke 仍分别为 LLM judge `8/8`、`33/35`；完整 500 题 QA 使用完整 haystack：回答成功 `485/500`，Judge 成功 `462/500`，exact `48/500=0.096`，大小写归一 `89/500=0.178`，gold-contained `180/500=0.360`，LLM judge CORRECT `244/462=0.528`（按 rated）或 `244/500=0.488`（按全量）。逐题输出、失败和延迟见 [Free QA 报告](bench/results/free-qa-full-20261225.md) 与 JSONL。
+
+**真正的 dsh-lcm 检索 QA 评测**
+
+**检索闭环 QA（500题，group/free）**
+
+使用 dsh-lcm 生产检索，将命中事件组装为最多 8000 字符的证据上下文，再由 `group/free` 回答并独立评分。C470（排除 30 道 `_abs`）LLM judge CORRECT 为 `345/470=73.4%`；C500 为 `345/500=69.0%`。C470 检索 Recall@10 `0.996`、MRR `0.922`、NDCG@10 `0.925`；500/500 完成，0 检索/回答/Judge 失败。Embedding 为 Google `EmbeddingGemma-2`，Rerank 为 `BGE Reranker Base`。见[逐题结果](bench/results/dsh-lcm-retrieval-qa-20261225.jsonl)和[完整报告](bench/results/dsh-lcm-retrieval-qa-20261225.md)。
 
 ### 向量、Hybrid 与 Rerank（本次全量）
 
-使用 Google `EmbeddingGemma-2` 作为 Embedding，使用本地 `Qwen3-Reranker-0.6B` 作为 Rerank。C470（排除 30 道 `_abs`）如下：
+使用 Google `EmbeddingGemma-2` 作为 Embedding。C470（排除 30 道 `_abs`）如下：
 
 | 检索臂 | Recall@10 | MRR | NDCG@10 |
 |---|---:|---:|---:|
@@ -37,13 +41,15 @@
 
 ### 公开结果对照
 
-| 对照对象 | LongMemEval / QA 结果 | 证据口径 |
+| 对照对象 | 项目公开 / 本次成绩 | 测试口径 |
 |---|---:|---|
-| **dsh-lcm QA** | LLM judge `244/500=0.488` | 本次 500 题完整 haystack；逐题结果已保存。 |
-| **Naive RAG + Rerank** | LLM judge `246/500=0.492` | 本次 500 题；固定切块和本地 Embedding/Rerank；逐题结果已保存。 |
-| **LCM-X / 原版 LCM** | LongMemEval LLM judge `87.00` | LCM-X 公布的 OmniMemEval 结果；独立运行，不与本次同条件。 |
+| **dsh-lcm（检索闭环 QA）** | LongMemEval_S LLM judge：C500 `69.0%`；C470 `73.4%` | 本次 500题；生产检索命中证据组装上下文后回答。 |
+| **Naive RAG + Rerank** | LongMemEval_S LLM judge：`49.2%` | 本次 500题；固定切块、向量召回与重排。 |
+| **LCM-X / 原版 LCM** | LongMemEval LLM judge：`87.00%` | LCM-X 在 OmniMemEval 的公开结果。 |
+| **Billion Context** | LongMemEval-S：`79.20%` | 项目公开的第三方 1,500 项跨基准报告；LongMemEval-S 为其中 500题。 |
+| **DSH Live Compact 1.1.17** | WebUniverse：整题满分 `14/20`；rubric `382/391`；平均奖励 `0.97613` | 项目自己的固定 20题、391评分项测试；不是 LongMemEval。 |
 
-本页不为 DSH Live Compact 或 Billion Context 填入未经核实的 LongMemEval 数字。它们的功能/实现来源见[参考索引](docs/REFERENCES.md)，不冒充本次评测成绩。
+这些项目使用不同 answerer、judge、prompt、上下文预算或数据集，数值不构成同条件排行榜。结果链接与方法见[参考索引](docs/REFERENCES.md)。
 
 [历史实验](bench/results/longmemeval-20261107.md)曾把完整问题当作字面字符串查询。[历史保真测试](bench/REPORT.md)则统计压缩后能逐字引用的内容。两者回答的问题不同，不能用来推断端到端问答准确率。
 
