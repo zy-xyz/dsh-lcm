@@ -20,11 +20,11 @@ The word-OR arm is an **experimental control**, not the shipped search mode.
 
 **End-to-end QA smoke (group/free)**
 
-Using the local Magpie gateway `http://localhost:3425/v1/chat/completions`, both answerer and LLM judge were `group/free`. The 8/35-question smoke results remain LLM-judge `8/8` and `33/35`; a full 500-question QA run used the complete haystack: 485/500 answers succeeded, 462/500 judges succeeded, exact `48/500=0.096`, case-normalized `89/500=0.178`, gold-contained `180/500=0.360`, and LLM judge CORRECT `244/462=0.528` rated or `244/500=0.488` over all questions. See the [Free QA report](bench/results/free-qa-full-20261225.md) and JSONL for per-question outputs, failures and latency.
+Both the answerer and LLM judge used `group/free`. The 8/35-question smoke results remain LLM-judge `8/8` and `33/35`; a full 500-question QA run used the complete haystack: 485/500 answers succeeded, 462/500 judges succeeded, exact `48/500=0.096`, case-normalized `89/500=0.178`, gold-contained `180/500=0.360`, and LLM judge CORRECT `244/462=0.528` rated or `244/500=0.488` over all questions. See the [Free QA report](bench/results/free-qa-full-20261225.md) and JSONL for per-question outputs, failures and latency.
 
-### LMGate vector, hybrid and rerank (full run)
+### Vector, hybrid and rerank (full run)
 
-The FNOS `hindsight-rerank-shim:18099` used Embedding model `text-embedding-embeddinggemma-2` at 768 dimensions and local `qwen3-reranker-0.6b`. For C470 (excluding 30 `_abs` questions):
+The run used Google `EmbeddingGemma-2` for Embedding and local `Qwen3-Reranker-0.6B` for reranking. For C470 (excluding 30 `_abs` questions):
 
 | Retrieval arm | Recall@10 | MRR | NDCG@10 |
 |---|---:|---:|---:|
@@ -32,22 +32,23 @@ The FNOS `hindsight-rerank-shim:18099` used Embedding model `text-embedding-embe
 | hybrid | 0.849 | 0.817 | 0.693 |
 | rerank | 0.849 | 0.759 | 0.654 |
 
-See the [LMGate result JSON](bench/results/longmemeval-lmgate768-500.json) and [report](bench/results/longmemeval-lmgate768-500.md).
+See the [vector result JSON](bench/results/longmemeval-lmgate768-500.json) and [report](bench/results/longmemeval-lmgate768-500.md).
 
 ### Naive RAG + Rerank (full run)
 
 Fixed 1,600-character chunks, 200-character overlap, embedding Top-K=20, rerank Top-N=5, and an 8,000-character context cap; chunks do not cross sessions. All 500 questions were rated: LLM judge CORRECT `246/500=0.492`, exact `70/500=0.140`, case-normalized `95/500=0.190`, gold-contained `186/500=0.372`; embedding Recall@5/10/20 was `0.85/0.93/0.97`, and rerank Recall@5/10/20 was `0.91/0.96/0.97`. See the [script](bench/naive-rag-rerank.mjs) and [per-question report](bench/results/naive-rag-rerank-20261225.md).
 
-### Separate LCM-X report on the same dataset
+### Specified product comparison
 
-| System / arm | LongMemEval_S session Recall@5 | Recall@10 | Conditions |
-|---|---:|---:|---|
-| dsh-lcm literal-query mainline, C470 | 0.002 | 0.002 | Offline run; no embedding model. |
-| dsh-lcm word-OR control B, C470 | 0.677 | 0.868 | Experimental baseline, not shipped. |
-| LCM-X FTS, n=470 | 0.201 | 0.364 | Separate v3 report; different ingestion, query and ranking pipeline. |
-| LCM-X chunk vectors, n=470 | 0.955 | 0.984 | Separate v3 report using `BAAI/bge-small-en-v1.5`; not a controlled arm here. |
+| Comparison target | Result in this run | Notes |
+|---|---|---|
+| **dsh-lcm QA** | LLM judge `244/500=0.488` | Full haystack, 500 questions, `group/free`. |
+| **Naive RAG + Rerank** | LLM judge `246/500=0.492` | Fixed chunks, EmbeddingGemma-2 and Qwen3-Reranker-0.6B. |
+| **LCM-X / original LCM** | External report: session Recall@5/10 `0.955/0.984` (chunk vectors) | Separate v3 FastEmbed report, not a controlled ranking. |
+| **DSH Live Compact** | No same-condition LongMemEval QA run here | Compared as a tool-result retention, readback and cost-control approach. |
+| **Billion Context / million-context approach** | No same-condition LongMemEval QA run here | Compared as a large-context and host-intervention approach. |
 
-LCM-X values are from its [500-question v3 FastEmbed report](https://github.com/electricsheephq/lcm-x/blob/64f8b186301ed6dbdb3a8f101a95e690da0f41c1/benchmarks/results/longmemeval-v3-500q-fastembed.md). Both reports use the same fixed LongMemEval_S revision and 470 non-abstention questions, but differ in indexing, question handling, candidate units and embedding setup. This is a **reference table, not a controlled ranking**. A fair product comparison needs one shared runner, configuration, candidate window and scoring path.
+LCM-X values come from its [500-question v3 FastEmbed report](https://github.com/electricsheephq/lcm-x/blob/64f8b186301ed6dbdb3a8f101a95e690da0f41c1/benchmarks/results/longmemeval-v3-500q-fastembed.md). Its indexing, question handling, candidate units and embedding setup differ from this run, so it is external reference data, not a direct ranking.
 
 [Historical retrieval run](bench/results/longmemeval-20261107.md) · [Earlier fidelity experiments](bench/REPORT.md) · [Related systems and papers, in Chinese](docs/REFERENCES.md)
 
@@ -188,7 +189,7 @@ Migration: a former top-level thresholdRatio is rejected. Move a general value i
   config:
     rank: hybrid               # both gates must open: this + vectorEnabled
     vectorEnabled: false       # off by default; with it false, rank hybrid IS the lexical result
-    vectorBaseUrl: "http://10.126.126.4:20128/v1"
+    vectorBaseUrl: "https://embedding.example/v1"
     vectorModel: "mistral-proxy/codestral-embed"
     vectorDim: 1536
     # A hosted gateway needs a bearer token; a local LM Studio does not. This is

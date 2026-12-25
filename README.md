@@ -22,11 +22,11 @@
 
 **端到端 QA smoke（group/free）**
 
-使用本机 Magpie `http://localhost:3425/v1/chat/completions`，回答模型和 LLM judge 都是 `group/free`。8/35 题 smoke 仍分别为 LLM judge `8/8`、`33/35`；完整 500 题 QA 已使用完整 haystack 真实运行：回答成功 `485/500`，Judge 成功 `462/500`，exact `48/500=0.096`，大小写归一 `89/500=0.178`，gold-contained `180/500=0.360`，LLM judge CORRECT `244/462=0.528`（按 rated）或 `244/500=0.488`（按全量）。完整 QA 的逐题输出、失败和延迟见 [Free QA 报告](bench/results/free-qa-full-20261225.md) 与 JSONL。
+使用 `group/free` 作为回答模型和 LLM judge。8/35 题 smoke 仍分别为 LLM judge `8/8`、`33/35`；完整 500 题 QA 使用完整 haystack：回答成功 `485/500`，Judge 成功 `462/500`，exact `48/500=0.096`，大小写归一 `89/500=0.178`，gold-contained `180/500=0.360`，LLM judge CORRECT `244/462=0.528`（按 rated）或 `244/500=0.488`（按全量）。逐题输出、失败和延迟见 [Free QA 报告](bench/results/free-qa-full-20261225.md) 与 JSONL。
 
-### LMGate 向量、Hybrid 与 Rerank（本次全量）
+### 向量、Hybrid 与 Rerank（本次全量）
 
-使用 FNOS `hindsight-rerank-shim:18099`，Embedding 模型 `text-embedding-embeddinggemma-2`、768 维，Rerank 为 `qwen3-reranker-0.6b`，本次记录为 `source=local` / `local-cross-encoder`。C470（排除 30 道 `_abs`）如下：
+使用 Google `EmbeddingGemma-2` 作为 Embedding，使用本地 `Qwen3-Reranker-0.6B` 作为 Rerank。C470（排除 30 道 `_abs`）如下：
 
 | 检索臂 | Recall@10 | MRR | NDCG@10 |
 |---|---:|---:|---:|
@@ -34,22 +34,23 @@
 | hybrid | 0.849 | 0.817 | 0.693 |
 | rerank | 0.849 | 0.759 | 0.654 |
 
-完整结果见 [LMGate 评测 JSON](bench/results/longmemeval-lmgate768-500.json) 和 [报告](bench/results/longmemeval-lmgate768-500.md)。
+完整结果见[向量评测 JSON](bench/results/longmemeval-lmgate768-500.json)和[报告](bench/results/longmemeval-lmgate768-500.md)。
 
 ### Naive RAG + Rerank（本次全量）
 
 固定 1600 字符切块、200 字符重叠、Embedding Top-K=20、Rerank Top-N=5、上下文上限 8000 字符；不跨 session 切块。500 题全部 rated：LLM judge CORRECT `246/500=0.492`，exact `70/500=0.140`，大小写归一 `95/500=0.190`，gold-contained `186/500=0.372`；Embedding Recall@5/10/20 为 `0.85/0.93/0.97`，Rerank Recall@5/10/20 为 `0.91/0.96/0.97`。见 [脚本](bench/naive-rag-rerank.mjs) 和 [逐题报告](bench/results/naive-rag-rerank-20261225.md)。
 
-### 同一数据集上的独立 LCM-X 报告
+### 指定产品对照
 
-| 系统 / 检索臂 | LongMemEval_S 会话 Recall@5 | Recall@10 | 评测条件 |
-|---|---:|---:|---|
-| dsh-lcm 主线字面查询，C470 | 0.002 | 0.002 | 本次离线运行；不调用嵌入模型。 |
-| dsh-lcm 词 OR 对照 B，C470 | 0.677 | 0.868 | 本次独立基线，不是发布功能。 |
-| LCM-X FTS，n=470 | 0.201 | 0.364 | 独立 v3 报告，含不同的摄取、查询与排序管线。 |
-| LCM-X chunk vectors，n=470 | 0.955 | 0.984 | 独立 v3 报告，使用 `BAAI/bge-small-en-v1.5`；不是本次同条件对照。 |
+| 对照对象 | 本轮结果 | 说明 |
+|---|---|---|
+| **dsh-lcm QA** | LLM judge `244/500=0.488` | 本次完整 haystack、500题、`group/free`。 |
+| **Naive RAG + Rerank** | LLM judge `246/500=0.492` | 本次固定切块、EmbeddingGemma-2、Qwen3-Reranker-0.6B。 |
+| **LCM-X / 原版 LCM** | 外部报告：session Recall@5/10 `0.955/0.984`（chunk vectors） | 独立 v3 FastEmbed 报告，不是同条件胜负。 |
+| **DSH Live Compact** | 本轮未测同条件 LongMemEval QA | 作为工具结果保留、回读和成本控制方案对照。 |
+| **Billion Context / 百万上下文方案** | 本轮未测同条件 LongMemEval QA | 作为大上下文与宿主介入方案对照。 |
 
-LCM-X 数字来自其 [500 题 v3 FastEmbed 报告](https://github.com/electricsheephq/lcm-x/blob/64f8b186301ed6dbdb3a8f101a95e690da0f41c1/benchmarks/results/longmemeval-v3-500q-fastembed.md)。双方使用相同的 LongMemEval_S 固定 revision 和 470 道非拒答题，但索引、题干处理、候选单位与嵌入设置不同；这是一张**文献/实现参照表，不是受控胜负榜**。正式比较需在同一 runner、配置、候选窗口及评分流程下重跑。
+LCM-X 数字来自其 [500题 v3 FastEmbed 报告](https://github.com/electricsheephq/lcm-x/blob/64f8b186301ed6dbdb3a8f101a95e690da0f41c1/benchmarks/results/longmemeval-v3-500q-fastembed.md)。它与本次使用不同的索引、题干处理、候选单位和嵌入设置，因此只作外部参考，不与本次成绩直接排名。
 
 [历史实验](bench/results/longmemeval-20261107.md)曾把完整问题当作字面字符串查询。[历史保真测试](bench/REPORT.md)则统计压缩后能逐字引用的内容。两者回答的问题不同，不能用来推断端到端问答准确率。
 
@@ -234,7 +235,7 @@ Redis 读缓存可选且默认关闭。该模式下 Redis 只是有界缓存，S
   config:
     rank: hybrid               # 两道门都得开：这个 + vectorEnabled
     vectorEnabled: false       # 默认关；为 false 时 rank hybrid 就是词面结果
-    vectorBaseUrl: "http://10.126.126.4:20128/v1"
+    vectorBaseUrl: "https://embedding.example/v1"
     vectorModel: "mistral-proxy/codestral-embed"
     vectorDim: 1536
     # 密钥由环境变量名指定，再从 $DSH_HOME/.credentials.yaml 的 refs: 兜底。
