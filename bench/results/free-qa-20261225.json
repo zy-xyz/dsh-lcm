@@ -1,0 +1,529 @@
+{
+ "benchmark": "LongMemEval_S end-to-end QA smoke (free model)",
+ "runAt": "2026-12-24T17:30:13.179715+00:00",
+ "gitHead": "db4c307",
+ "dataset": {
+  "path": "/home/agent/workspaces/lcmx-study/data/longmemeval_s.json",
+  "sha256": "08d8dad4be43ee2049a22ff5674eb86725d0ce5ff434cde2627e5e8e7e117894",
+  "totalQuestions": 500,
+  "first8Ids": [
+   "e47becba",
+   "118b2229",
+   "51a45a95",
+   "58bf7951",
+   "1e043500",
+   "c5e8278d",
+   "6ade9755",
+   "6f9b354f"
+  ],
+  "first40Included35Ids": [
+   "e47becba",
+   "118b2229",
+   "51a45a95",
+   "58bf7951",
+   "1e043500",
+   "c5e8278d",
+   "6ade9755",
+   "6f9b354f",
+   "5d3d2817",
+   "7527f7e2",
+   "c960da58",
+   "726462e0",
+   "94f70d80",
+   "66f24dbb",
+   "ad7109d1",
+   "af8d2e46",
+   "dccbc061",
+   "c8c3f81d",
+   "8ebdbe50",
+   "6b168ec8",
+   "75499fd8",
+   "21436231",
+   "95bcc1c8",
+   "0862e8bf",
+   "853b0a1d",
+   "a06e4cfe",
+   "37d43f65",
+   "d52b4f67",
+   "caf9ead2",
+   "8550ddae",
+   "60d45044",
+   "3f1e9474",
+   "86b68151",
+   "577d4d32",
+   "ec81a493"
+  ]
+ },
+ "endpoint": {
+  "url": "http://localhost:3425/v1/chat/completions",
+  "modelsUrl": "http://localhost:3425/v1/models",
+  "apiKeySource": "/home/agent/.dsh/storages/magpie-connect/settings.json",
+  "apiKeySha256Prefix": "05012e8848c5",
+  "defaultBenchGateway": "http://10.126.126.4:20128/v1 (connection refused)"
+ },
+ "model": {
+  "answer": "group/free",
+  "judge": "group/free (LLM judge on reference vs answer, plus deterministic qa-eval grade)",
+  "reasoningEffort": "high (default)",
+  "temperature": 0
+ },
+ "grading": {
+  "function": "bench/qa-eval.mjs grade",
+  "method": "exact case-sensitive substring of gold answer in Q<i>: line",
+  "caseNormalizedRun": "same answers lowercased vs lowercased anchors",
+  "llmJudge": {
+   "model": "group/free",
+   "endpoint": "http://localhost:3425/v1/chat/completions",
+   "temperature": 0,
+   "rule": "PASS if model answer contains gold reference value (case-insensitive acceptable)",
+   "verdictFiles": [
+    "bench/results/free-qa-20261225-n8-judge.txt",
+    "bench/results/free-qa-20261225-n35-judge.txt"
+   ]
+  }
+ },
+ "context": {
+  "goldSessionTurnsOnly": true,
+  "fullHaystackNotUsed": true,
+  "note": "LongMemEval_S has ~500 turns (~500KB chars) per question; gold answer_session_ids turns (~10-24KB chars each) used as the compacted-memory ceiling arm for smoke."
+ },
+ "runs": [
+  {
+   "label": "n8",
+   "n": 8,
+   "answered": 8,
+   "correct": 7,
+   "rate": 0.875,
+   "caseNormalizedCorrect": 8,
+   "caseNormalizedRate": 1,
+   "promptFile": "bench/results/free-qa-20261225-prompt.txt",
+   "answersFile": "bench/results/free-qa-20261225-answers.txt",
+   "questionsFile": "bench/results/free-qa-20261225-questions.json",
+   "perQuestion": [
+    {
+     "type": "other",
+     "anchor": "Business Administration",
+     "question": "What degree did I graduate with?",
+     "answer": "Business Administration",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "45 minutes each way",
+     "question": "How long is my daily commute to work?",
+     "answer": "45 minutes each way",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Target",
+     "question": "Where did I redeem a $5 coupon on coffee creamer?",
+     "answer": "Target",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "The Glass Menagerie",
+     "question": "What play did I attend at the local community theater?",
+     "answer": "The Glass Menagerie",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Summer Vibes",
+     "question": "What is the name of the playlist I created on Spotify?",
+     "answer": "Summer Vibes",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Johnson",
+     "question": "What was my last name before I changed it?",
+     "answer": "Johnson",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Serenity Yoga",
+     "question": "Where do I take yoga classes?",
+     "answer": "Serenity Yoga",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "a lighter shade of gray",
+     "question": "What color did I repaint my bedroom walls?",
+     "answer": "A lighter shade of gray",
+     "pass": false,
+     "judge": "PASS"
+    }
+   ],
+   "failed": [
+    {
+     "type": "other",
+     "anchor": "a lighter shade of gray",
+     "question": "What color did I repaint my bedroom walls?",
+     "answer": "A lighter shade of gray",
+     "pass": false
+    }
+   ],
+   "judgeFile": "bench/results/free-qa-20261225-n8-judge.txt",
+   "judgeParsed": 8,
+   "judgeCorrect": 8,
+   "judgeRate": 1.0
+  },
+  {
+   "label": "n35",
+   "n": 35,
+   "answered": 35,
+   "correct": 31,
+   "rate": 0.8857,
+   "caseNormalizedCorrect": 33,
+   "caseNormalizedRate": 0.9429,
+   "promptFile": "bench/results/free-qa-20261225-35-prompt.txt",
+   "answersFile": "bench/results/free-qa-20261225-35-answers.txt",
+   "questionsFile": "bench/results/free-qa-20261225-40-questions.json",
+   "perQuestion": [
+    {
+     "type": "other",
+     "anchor": "Business Administration",
+     "question": "What degree did I graduate with?",
+     "answer": "Business Administration",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "45 minutes each way",
+     "question": "How long is my daily commute to work?",
+     "answer": "45 minutes each way",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Target",
+     "question": "Where did I redeem a $5 coupon on coffee creamer?",
+     "answer": "At Target, using the Cartwheel app",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "The Glass Menagerie",
+     "question": "What play did I attend at the local community theater?",
+     "answer": "The Glass Menagerie",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Summer Vibes",
+     "question": "What is the name of the playlist I created on Spotify?",
+     "answer": "Summer Vibes",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Johnson",
+     "question": "What was my last name before I changed it?",
+     "answer": "Johnson",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Serenity Yoga",
+     "question": "Where do I take yoga classes?",
+     "answer": "Serenity Yoga",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "a lighter shade of gray",
+     "question": "What color did I repaint my bedroom walls?",
+     "answer": "A lighter shade of gray",
+     "pass": false,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Marketing specialist at a small startup",
+     "question": "What was my previous occupation?",
+     "answer": "Marketing specialist at a small startup",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "$800",
+     "question": "How much did I spend on a designer handbag?",
+     "answer": "$800",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "20",
+     "question": "How many playlists do I have on Spotify?",
+     "answer": "20",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "10%",
+     "question": "What was the discount I got on my first purchase from the new clothing brand?",
+     "answer": "10% discount",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "4 hours",
+     "question": "How long did it take me to assemble the IKEA bookshelf?",
+     "answer": "4 hours",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "a yellow dress",
+     "question": "What did I buy for my sister's birthday gift?",
+     "answer": "A yellow dress and matching earrings",
+     "pass": false,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "500 Mbps",
+     "question": "What speed is my new internet plan?",
+     "answer": "500 Mbps",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "7",
+     "question": "How many shirts did I pack for my 5-day trip to Costa Rica?",
+     "answer": "7 shirts",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "A staunch atheist",
+     "question": "What was my previous stance on spirituality?",
+     "answer": "Staunch atheist",
+     "pass": false,
+     "judge": "FAIL"
+    },
+    {
+     "type": "other",
+     "anchor": "Nike",
+     "question": "What brand are my favorite running shoes?",
+     "answer": "Nike",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Data Science",
+     "question": "What certification did I complete last month?",
+     "answer": "Data Science certification",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "three",
+     "question": "How many bikes do I own?",
+     "answer": "3",
+     "pass": false,
+     "judge": "FAIL"
+    },
+    {
+     "type": "other",
+     "anchor": "Golden Retriever",
+     "question": "What breed is my dog?",
+     "answer": "Golden Retriever",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "12",
+     "question": "How many largemouth bass did I catch on my fishing trip to Lake Michigan?",
+     "answer": "12",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "10",
+     "question": "How many amateur comedians did I watch perform at the open mic night?",
+     "answer": "10",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Luna",
+     "question": "What is the name of my cat?",
+     "answer": "Luna",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "18",
+     "question": "How old was I when my grandma gave me the silver necklace?",
+     "answer": "18",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "3:1",
+     "question": "What is my preferred gin-to-vermouth ratio for a classic gin martini?",
+     "answer": "3:1",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "16GB",
+     "question": "How much RAM did I upgrade my laptop to?",
+     "answer": "16GB",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "The Grand Ballroom",
+     "question": "Where did I attend my cousin's wedding?",
+     "answer": "The Grand Ballroom",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "5 hours",
+     "question": "How long did it take to move to the new apartment?",
+     "answer": "Around 5 hours",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "lavender gin fizz",
+     "question": "What type of cocktail recipe did I try last weekend?",
+     "answer": "A lavender gin fizz recipe",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Japanese short-grain rice",
+     "question": "What type of rice is my favorite?",
+     "answer": "Japanese short-grain rice",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "Sarah",
+     "question": "Who did I have a conversation with about destiny?",
+     "answer": "Sarah",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "IKEA",
+     "question": "Where did I buy my new bookshelf from?",
+     "answer": "IKEA",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "7 pm",
+     "question": "What time do I stop checking work emails and messages?",
+     "answer": "7 pm",
+     "pass": true,
+     "judge": "PASS"
+    },
+    {
+     "type": "other",
+     "anchor": "500",
+     "question": "How many copies of my favorite artist's debut album were released worldwide?",
+     "answer": "500 copies",
+     "pass": true,
+     "judge": "PASS"
+    }
+   ],
+   "failed": [
+    {
+     "type": "other",
+     "anchor": "a lighter shade of gray",
+     "question": "What color did I repaint my bedroom walls?",
+     "answer": "A lighter shade of gray",
+     "pass": false
+    },
+    {
+     "type": "other",
+     "anchor": "a yellow dress",
+     "question": "What did I buy for my sister's birthday gift?",
+     "answer": "A yellow dress and matching earrings",
+     "pass": false
+    },
+    {
+     "type": "other",
+     "anchor": "A staunch atheist",
+     "question": "What was my previous stance on spirituality?",
+     "answer": "Staunch atheist",
+     "pass": false
+    },
+    {
+     "type": "other",
+     "anchor": "three",
+     "question": "How many bikes do I own?",
+     "answer": "3",
+     "pass": false
+    }
+   ],
+   "judgeFile": "bench/results/free-qa-20261225-n35-judge.txt",
+   "judgeParsed": 35,
+   "judgeCorrect": 33,
+   "judgeRate": 0.9429
+  }
+ ],
+ "failures": [
+  {
+   "stage": "bench/llm.mjs default endpoint",
+   "error": "connect ECONNREFUSED 10.126.126.4:20128",
+   "action": "used local Magpie gateway http://localhost:3425/v1 with group/free"
+  },
+  {
+   "stage": "n8 first attempt",
+   "maxTokens": 1024,
+   "error": "finish_reason=length, 1024 completion tokens all reasoning_tokens, empty content",
+   "action": "retried with max_tokens=4096"
+  },
+  {
+   "stage": "bench/qa-run.mjs",
+   "error": "hardcodes model=balanced-lite and summarize reads /tmp/<span>-<arm>.txt; gateway group/free only",
+   "action": "used bench/qa-eval.mjs grade() for deterministic grading plus direct gateway call with group/free"
+  }
+ ]
+}

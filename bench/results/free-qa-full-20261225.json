@@ -1,0 +1,96 @@
+{
+  "runId": "8244b446-3871-4f91-8787-5d67c253965a",
+  "startedAt": "2026-12-25T01:32:02.948Z",
+  "finishedAt": "2026-12-25T02:27:10.210Z",
+  "env": {
+    "gateway": "http://localhost:3425/v1",
+    "model": "group/free",
+    "dataset": "/home/agent/workspaces/lcmx-study/data/longmemeval_s.json",
+    "datasetSha256": "08d8dad4be43ee2049a22ff5674eb86725d0ce5ff434cde2627e5e8e7e117894",
+    "concurrency": 3,
+    "retries": 1,
+    "answerMaxTokens": 2048,
+    "judgeMaxTokens": 512,
+    "timeoutMs": 900000,
+    "node": "v26.15.0",
+    "platform": "linux",
+    "arch": "x64",
+    "git": "db4c307cf029ab6468d77728c25557f03c467a2b"
+  },
+  "requested": 500,
+  "rowsOnDisk": 500,
+  "selected": 500,
+  "answerSuccess": 485,
+  "answerFailed": 15,
+  "judgeSuccess": 462,
+  "judgeFailed": 38,
+  "exact": 48,
+  "caseNormalized": 89,
+  "goldContained": 180,
+  "judgeCorrect": 244,
+  "judgeWrong": 218,
+  "rates": {
+    "exact": 0.096,
+    "caseNormalized": 0.178,
+    "goldContained": 0.36,
+    "judgeCorrectOfRated": 0.5281,
+    "judgeCorrectOfAll": 0.488
+  },
+  "meanAnswerMs": 16820.06,
+  "meanJudgeMs": 3087.35,
+  "meanRowMs": 19996.25,
+  "totalPromptTokens": 53716096,
+  "totalCompletionTokens": 310681,
+  "errorSamples": [
+    {
+      "question_id": "3b6f954b",
+      "answer_error": null,
+      "judge_error": "socket hang up"
+    },
+    {
+      "question_id": "726462e0",
+      "answer_error": "socket hang up",
+      "judge_error": "answer_failed"
+    },
+    {
+      "question_id": "94f70d80",
+      "answer_error": "socket hang up",
+      "judge_error": "answer_failed"
+    },
+    {
+      "question_id": "66f24dbb",
+      "answer_error": "socket hang up",
+      "judge_error": "answer_failed"
+    },
+    {
+      "question_id": "ad7109d1",
+      "answer_error": "socket hang up",
+      "judge_error": "answer_failed"
+    },
+    {
+      "question_id": "af8d2e46",
+      "answer_error": "socket hang up",
+      "judge_error": "answer_failed"
+    },
+    {
+      "question_id": "dccbc061",
+      "answer_error": "",
+      "judge_error": "answer_failed"
+    },
+    {
+      "question_id": "c8c3f81d",
+      "answer_error": "",
+      "judge_error": "answer_failed"
+    },
+    {
+      "question_id": "8ebdbe50",
+      "answer_error": "",
+      "judge_error": "answer_failed"
+    },
+    {
+      "question_id": "6b168ec8",
+      "answer_error": "read ECONNRESET",
+      "judge_error": "answer_failed"
+    }
+  ]
+}
