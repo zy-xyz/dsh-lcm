@@ -10,15 +10,10 @@
 
 <!-- current-results -->
 
-**LongMemEval_S · 全量检索（离线，500 题）**
-按问题原文做转义字面检索时，主线 `searchSession` 的 `seq`、`score`、`density` 三种排序完全一致：`Recall@10=0.002`，`MRR=0.002`，`NDCG@10=0.001`，`zero-hit=0.998`。
-| 离线检索臂 | Recall@5 | Recall@10 | 覆盖率@10 | MRR | NDCG@10 |
-|---|---:|---:|---:|---:|---:|
-| 主线 density（500 题） | 0.002 | 0.002 | 0.001 | 0.002 | 0.001 |
-| 主线 density（去除 30 道 `_abs`，470 题） | 0.002 | 0.002 | 0.001 | 0.002 | 0.001 |
-| 词 OR 对照 B（非主线，500 题） | 0.676 | 0.872 | 0.781 | 0.373 | 0.465 |
+**LongMemEval_S · 本次可用成绩**
 
-词 OR 对照将题干内容词按 OR 检索，**不是本产品当前实现，也不代表已启用优化**。
+本页只展示能对应到完整运行和逐题证据的结果；不把“整句题干字面匹配”这种诊断性失败当成产品能力成绩。
+
 
 **端到端 QA smoke（group/free）**
 
@@ -40,17 +35,15 @@
 
 固定 1600 字符切块、200 字符重叠、Embedding Top-K=20、Rerank Top-N=5、上下文上限 8000 字符；不跨 session 切块。500 题全部 rated：LLM judge CORRECT `246/500=0.492`，exact `70/500=0.140`，大小写归一 `95/500=0.190`，gold-contained `186/500=0.372`；Embedding Recall@5/10/20 为 `0.85/0.93/0.97`，Rerank Recall@5/10/20 为 `0.91/0.96/0.97`。见 [脚本](bench/naive-rag-rerank.mjs) 和 [逐题报告](bench/results/naive-rag-rerank-20261225.md)。
 
-### 指定产品对照
+### 公开结果对照
 
-| 对照对象 | 本轮结果 | 说明 |
-|---|---|---|
-| **dsh-lcm QA** | LLM judge `244/500=0.488` | 本次完整 haystack、500题、`group/free`。 |
-| **Naive RAG + Rerank** | LLM judge `246/500=0.492` | 本次固定切块、EmbeddingGemma-2、Qwen3-Reranker-0.6B。 |
-| **LCM-X / 原版 LCM** | 外部报告：session Recall@5/10 `0.955/0.984`（chunk vectors） | 独立 v3 FastEmbed 报告，不是同条件胜负。 |
-| **DSH Live Compact** | 本轮未测同条件 LongMemEval QA | 作为工具结果保留、回读和成本控制方案对照。 |
-| **Billion Context / 百万上下文方案** | 本轮未测同条件 LongMemEval QA | 作为大上下文与宿主介入方案对照。 |
+| 对照对象 | LongMemEval / QA 结果 | 证据口径 |
+|---|---:|---|
+| **dsh-lcm QA** | LLM judge `244/500=0.488` | 本次 500 题完整 haystack；逐题结果已保存。 |
+| **Naive RAG + Rerank** | LLM judge `246/500=0.492` | 本次 500 题；固定切块和本地 Embedding/Rerank；逐题结果已保存。 |
+| **LCM-X / 原版 LCM** | LongMemEval LLM judge `87.00` | LCM-X 公布的 OmniMemEval 结果；独立运行，不与本次同条件。 |
 
-LCM-X 数字来自其 [500题 v3 FastEmbed 报告](https://github.com/electricsheephq/lcm-x/blob/64f8b186301ed6dbdb3a8f101a95e690da0f41c1/benchmarks/results/longmemeval-v3-500q-fastembed.md)。它与本次使用不同的索引、题干处理、候选单位和嵌入设置，因此只作外部参考，不与本次成绩直接排名。
+本页不为 DSH Live Compact 或 Billion Context 填入未经核实的 LongMemEval 数字。它们的功能/实现来源见[参考索引](docs/REFERENCES.md)，不冒充本次评测成绩。
 
 [历史实验](bench/results/longmemeval-20261107.md)曾把完整问题当作字面字符串查询。[历史保真测试](bench/REPORT.md)则统计压缩后能逐字引用的内容。两者回答的问题不同，不能用来推断端到端问答准确率。
 

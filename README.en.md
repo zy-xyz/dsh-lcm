@@ -8,15 +8,10 @@ Keep recent turns in context and recover older messages from the append-only Dee
 
 <!-- current-results -->
 
-**LongMemEval_S · full-set retrieval (offline, 500 questions)**
-Escaped literal-question queries produced identical results for the mainline `seq`, `score` and `density` modes: `Recall@10=0.002`, `MRR=0.002`, `NDCG@10=0.001`, and `zero-hit=0.998`.
-| Offline retrieval arm | Recall@5 | Recall@10 | Coverage@10 | MRR | NDCG@10 |
-|---|---:|---:|---:|---:|---:|
-| Mainline density (500 questions) | 0.002 | 0.002 | 0.001 | 0.002 | 0.001 |
-| Mainline density (470 non-`_abs` questions) | 0.002 | 0.002 | 0.001 | 0.002 | 0.001 |
-| OR-of-question-words control B (not mainline; 500 questions) | 0.676 | 0.872 | 0.781 | 0.373 | 0.465 |
+**LongMemEval_S · results with usable evidence**
 
-The word-OR arm is an **experimental control**, not the shipped search mode.
+This page shows only results backed by complete runs and per-question evidence. The failed “literal full-question match” diagnostic is not presented as a product capability score.
+
 
 **End-to-end QA smoke (group/free)**
 
@@ -38,17 +33,15 @@ See the [vector result JSON](bench/results/longmemeval-lmgate768-500.json) and [
 
 Fixed 1,600-character chunks, 200-character overlap, embedding Top-K=20, rerank Top-N=5, and an 8,000-character context cap; chunks do not cross sessions. All 500 questions were rated: LLM judge CORRECT `246/500=0.492`, exact `70/500=0.140`, case-normalized `95/500=0.190`, gold-contained `186/500=0.372`; embedding Recall@5/10/20 was `0.85/0.93/0.97`, and rerank Recall@5/10/20 was `0.91/0.96/0.97`. See the [script](bench/naive-rag-rerank.mjs) and [per-question report](bench/results/naive-rag-rerank-20261225.md).
 
-### Specified product comparison
+### Public result comparison
 
-| Comparison target | Result in this run | Notes |
-|---|---|---|
-| **dsh-lcm QA** | LLM judge `244/500=0.488` | Full haystack, 500 questions, `group/free`. |
-| **Naive RAG + Rerank** | LLM judge `246/500=0.492` | Fixed chunks, EmbeddingGemma-2 and Qwen3-Reranker-0.6B. |
-| **LCM-X / original LCM** | External report: session Recall@5/10 `0.955/0.984` (chunk vectors) | Separate v3 FastEmbed report, not a controlled ranking. |
-| **DSH Live Compact** | No same-condition LongMemEval QA run here | Compared as a tool-result retention, readback and cost-control approach. |
-| **Billion Context / million-context approach** | No same-condition LongMemEval QA run here | Compared as a large-context and host-intervention approach. |
+| Comparison target | LongMemEval / QA result | Evidence basis |
+|---|---:|---|
+| **dsh-lcm QA** | LLM judge `244/500=0.488` | This 500-question full-haystack run; per-question evidence saved. |
+| **Naive RAG + Rerank** | LLM judge `246/500=0.492` | This 500-question run with fixed chunks and local Embedding/Rerank; per-question evidence saved. |
+| **LCM-X / original LCM** | LongMemEval LLM judge `87.00` | LCM-X published OmniMemEval result; independent run, not same-condition. |
 
-LCM-X values come from its [500-question v3 FastEmbed report](https://github.com/electricsheephq/lcm-x/blob/64f8b186301ed6dbdb3a8f101a95e690da0f41c1/benchmarks/results/longmemeval-v3-500q-fastembed.md). Its indexing, question handling, candidate units and embedding setup differ from this run, so it is external reference data, not a direct ranking.
+No LongMemEval number is filled in for DSH Live Compact or Billion Context without a verifiable result from those projects. Their feature and implementation sources are listed in the [references index](docs/REFERENCES.md), not presented as scores from this run.
 
 [Historical retrieval run](bench/results/longmemeval-20261107.md) · [Earlier fidelity experiments](bench/REPORT.md) · [Related systems and papers, in Chinese](docs/REFERENCES.md)
 
