@@ -8,10 +8,13 @@
 
 ## 已验证
 
-- LongMemEval_S 固定数据集 500 题完成离线检索对照。原始逐题结果、基线声明、拒答划分和复现命令见[报告](../bench/results/longmemeval-control-lex-20261224.md)。主线字面查询 Recall@10 为 0.002；问题词 OR 对照是非主线基线，不是已实现优化。没有运行端到端问答、全量向量或混合检索。 同一固定数据集另有 LCM-X v3 FTS/chunk-vector 报告，已列入 README/参考表，但设置不同，明确不作受控排名。
+- LongMemEval_S 500 题完整评测已完成：LMGate vector/hybrid/rerank 的 C470 Recall@10 均为 0.849；dsh-lcm full-haystack QA 的 LLM judge CORRECT 为 244/462 rated（0.5281）和 244/500 全量（0.488）；Naive RAG+Rerank 为 246/500（0.492）。逐题结果见 `bench/results/longmemeval-lmgate768-500.*`、`bench/results/free-qa-full-20261225.*`、`bench/results/naive-rag-rerank-20261225.*`。
 - [预览与回读回放](../bench/preview-replay.mjs)共 36 例，12 个结果被预览，原文按 seq 回读 36/36 逐字一致。
 - `lcm_compact action="handoff"` 可选由主模型直接提供 `summary`；不提供则走后台摘要生成。固定片段和内容指纹在提交前复核，允许尾部追加，拒绝过期替换。重载时无正文的任务标 interrupted。
 - 定向回归 46/46 通过，全量测试 1097 项：1064 通过、33 跳过、0 失败。`npm run check` 与 `git diff --check` 通过。包预检已包含中英文首页、参考文档、基准脚本和逐题结果。
+- Free QA smoke 已完成：8 题精确 7/8、归一 8/8、LLM judge 8/8；35 题精确 31/35、归一 33/35、LLM judge 33/35。
+- FNOS `hindsight-rerank-shim:18099` 已确认在线优先电脑、失败 Cloudflare fallback；shim 全量 Embedding/Hybrid/Rerank 重试任务仍在运行。
+- 全量 shim 评测连续四轮未到 50 题进度，原因是电脑端点不可用时 shim 的在线优先路径按 120 秒超时后才 fallback；已停止无进展任务。当前没有向量/Hybrid/Rerank 全量成绩，不能把 Free QA smoke 或 LCM-X 外部成绩当作替代。
 
 ## 当前文档
 
