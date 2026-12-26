@@ -2419,11 +2419,10 @@ export class LcmCompactionEngine extends CompactionEngine {
     const job = this.backgroundJobs?.get(session.id);
     const batch = job?.atomicBatch;
     if (batch === undefined || batch.bodies.length !== batch.plan.length) return null;
-    // A manual request may prepare while its call is active, but later model/tool
-    // events can legitimately shift the planner's source ranges. Keep the prepared
-    // batch off-surface until the agent is truly idle; then runMaintenance reserves
-    // the idle window and the full identity check still protects the atomic append.
-    if (job.manual === true && owner === "current-turn") return null;
+    // Manual requests commit at the current-turn (pre-step) boundary like the
+    // automatic job: `atomicBatch` exists only after every leaf is prepared, and
+    // the identity check below re-validates the whole plan against the live
+    // surface, retiring a stale batch for a fresh plan instead of publishing it.
     if (owner === null) return agent.runMaintenance((idleSignal) => this._commitBackgroundAtBoundary(agent, idleSignal, "idle-safe"));
     if (signal?.aborted === true || agent?.inbox?.hasPending === true) return null;
     const spec = await this._proactiveSpec(agent);
@@ -2444,8 +2443,9 @@ export class LcmCompactionEngine extends CompactionEngine {
       const currentPlan = selectCompactableRanges(session, this.ctx.tokenMeter.measure(session), spec.retainTokens,
         this.config.summaryFloorTokens, this.config.leafSpanTokens, this.config.condensationFanin, Number.MAX_SAFE_INTEGER);
       if (!batch.plan.every((range, index) => range.start === currentPlan[index]?.start && range.end === currentPlan[index]?.end)) throw new AtomicBatchIdentityError("source-plan", "atomic batch: retention or source plan changed");
-      // This is the ONLY publish point for the ordinary pressure job. It is a
-      // current-turn boundary; idle preparation never calls a commit API.
+      // This is the ONLY publish point for the ordinary pressure job and the
+      // manual background job. It is a current-turn boundary; idle preparation
+      // never calls a commit API.
       this._assertAtomicBatchIdentity(agent, batch.plan, batch.identity, batch.bodies);
       const heuristic = new Array(batch.bodies.length).fill(0);
       const progressBodies = batch.bodies.map((body, index) => ({

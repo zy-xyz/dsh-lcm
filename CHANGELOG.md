@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.43.19 — 2026-12-26 — manual compaction commits at the current-turn boundary
+
+- Manual `/compact` background batches now publish at the current-turn (pre-step) boundary, the same boundary the automatic path uses. The complete atomic batch is required: every leaf summary is prepared before the single append, and a changed source plan retires the batch for a fresh plan. The idle-safe boundary remains as an additional path.
+
 ## 0.43.18 — 2026-12-23 — desktop upgrade compatibility
 
 - Load preset selection independently so an older cached live configuration module cannot prevent the compaction gate from starting during an update.

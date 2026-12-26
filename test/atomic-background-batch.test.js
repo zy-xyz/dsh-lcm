@@ -149,7 +149,7 @@ const summaries = (session) => session.log.filter((e) => e.type === "compaction/
 const starts = (session) => session.log.filter((e) => e.type === "compaction/start");
 const surface = (session) => session.log.filter((e) => e.type === "user/message" && e.surfaceOp?.op === "replace");
 
-test("explicit manual request prepares below threshold with auto off and only publishes at the owned boundary", async () => {
+test("explicit manual request prepares below threshold with auto off and publishes the complete batch at the current-turn boundary", async () => {
   const w = world({ turns: 12, leafConcurrency: 4, contextWindow: 100_000, extraConfig: {
     auto: false,
     contextThresholdRatios: { below128k: 0.9, from128kTo256k: 0.9, from256kTo512k: 0.9, from512k: 0.9 }
@@ -170,6 +170,7 @@ test("explicit manual request prepares below threshold with auto off and only pu
   assert.equal(duplicate.commandId, "manual-command-1", "same-session requests coalesce onto the active job identity");
   assert.equal(w.batchAppends(), 0, "preparation never publishes surface events");
   assert.deepEqual([...w.session.surface.nodes], before);
+  const leaves = w.job().atomicBatch.bodies.length;
   const preStep = async () => await w.ctx.waterfall("agent/pre-step", {
     agent: w.agent, messages: [], signal: new AbortController().signal
   }, () => Promise.resolve({ kind: "enter", messages: [] }));
@@ -177,11 +178,10 @@ test("explicit manual request prepares below threshold with auto off and only pu
   assert.equal(w.batchAppends(), 0, "pending inbox blocks publication through the real pre-step listener");
   w.agent.inbox.hasPending = false;
   await preStep();
-  assert.equal(w.batchAppends(), 0, "manual batches remain off-surface during an open turn");
-  w.session.append("turn/end", { turn: 12 });
-  await w.engine._commitBackgroundAtBoundary(w.agent, undefined, null);
-  assert.equal(w.batchAppends(), 1, "idle-safe boundary publishes the ready batch in one atomic append");
+  assert.equal(w.batchAppends(), 1, "the current-turn pre-step publishes the complete ready batch in one atomic append");
   assert.equal(w.flushes(), 1, "one flush follows the single append");
+  assert.equal(w.session.log.filter((entry) => entry.type === "compaction/summary").length, leaves,
+    "every leaf of the complete batch lands in that one append");
   for (const event of w.session.log.filter((entry) => ["compaction/start", "compaction/summary", "compaction/end"].includes(entry.type))) {
     assert.equal(event.data.sourceCommandId, "manual-command-1", event.type + " keeps the command identity");
   }

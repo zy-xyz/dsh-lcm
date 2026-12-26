@@ -12,6 +12,7 @@ README 对照范围已按用户要求收窄为：Naive RAG + Rerank、dsh-lcm QA
 - 向量/Hybrid/Rerank 的 C470 Recall@10 均为 0.849；详细逐题结果见 `bench/results/longmemeval-lmgate768-500.*`。
 - [预览与回读回放](../bench/preview-replay.mjs)共 36 例，12 个结果被预览，原文按 seq 回读 36/36 逐字一致。
 - `lcm_compact action="handoff"` 支持主模型直接提供 `summary`，并保留后台生成路径；重复请求、过期片段和重启恢复已有回归覆盖。
+- 手动 `/compact` 的原子批改在 current-turn（agent/pre-step）边界提交：整叶摘要备齐后一次原子追加，不再等 idle；`atomic-background-batch.test.js` 37/37 通过。
 - 定向回归 46/46 通过，全量测试 1097 项：1064 通过、33 跳过、0 失败。
 
 ## 当前文档
