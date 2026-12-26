@@ -967,3 +967,17 @@ test('same-leaf retry freezes header tools and history while tail tool updates r
     assert.ok(summaries(w.session).every((event) => !event.data.shadowedSeqs.includes(seq)), 'no summary shadows new tail');
   }
 });
+
+test("manual request with auto on publishes its complete batch at the current-turn pre-step boundary", async () => {
+  const w = world({ turns: 12, leafConcurrency: 4, contextWindow: 100_000 });
+  const before = [...w.session.surface.nodes];
+  const receipt = await w.engine.requestBackgroundCompaction(w.agent, new AbortController().signal, "manual-auto-on-1");
+  assert.equal(receipt.status, "queued");
+  assert.equal(await w.awaitReady(), true);
+  assert.equal(w.batchAppends(), 0, "preparation never publishes surface events");
+  assert.deepEqual([...w.session.surface.nodes], before);
+  const leaves = w.job().atomicBatch.bodies.length;
+  await w.ctx.waterfall("agent/pre-step", { agent: w.agent, messages: [], signal: new AbortController().signal }, () => Promise.resolve({ kind: "enter", messages: [] }));
+  assert.equal(w.batchAppends(), 1, "auto-on pre-step publishes the manual batch");
+  assert.equal(w.session.log.filter((entry) => entry.type === "compaction/summary").length, leaves);
+});
