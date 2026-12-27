@@ -8,12 +8,16 @@
  * `debugLogPath`) only add behavior; none of them change what the shared keys
  * mean.
  *
- * Budget math mirrors basic exactly:
+ * Budget math mirrors basic 0.4 exactly:
  *
- *   messageBudget  = contextWindow − reservedCompletionTokens
- *   pressureBudget = messageBudget − headroomTokens
+ *   pressureBudget  = contextWindow − headroomTokens
  *   thresholdTokens = floor(min(contextWindow × resolvedThresholdRatio, pressureBudget))
- *   retainTokens   = retainTokens ?? floor(messageBudget × retainRatio)
+ *   messageBudget   = contextWindow − reservedCompletionTokens
+ *   retainTokens    = retainTokens ?? floor(messageBudget × retainRatio)
+ *
+ * The request output cap is not deducted from the pressure trigger: a request
+ * whose input leaves less room than its cap is sent with a fitted lower cap by
+ * the LLM runtime.
  *
  * The LCM delta appears only in the summary TARGET, which basic derives from
  * `headroomTokens` alone:
@@ -50,7 +54,7 @@ import {
 const DEFAULT_CONTEXT_THRESHOLD_RATIOS = Object.freeze({ below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 });
 const CONTEXT_THRESHOLD_RATIO_KEYS = new Set(Object.keys(DEFAULT_CONTEXT_THRESHOLD_RATIOS));
 const CONTEXT_THRESHOLD_BOUNDARIES = Object.freeze([128000, 256000, 512000]);
-/** Capacity reserved for the next completion, matching basic's 65536. */
+/** Capacity reserved for the next completion; dsh-lcm keeps basic 0.3's 65536 (0.4 defaults 32768). */
 const DEFAULT_HEADROOM_TOKENS = 65536;
 /**
  * Verbatim-tail fraction of the message budget: ~47 000 tokens on a 1M window.
@@ -700,7 +704,7 @@ export function resolveTargetPolicy(config, target) {
  * Scale one routed policy into concrete token budgets for its model capacity.
  * @param policy - merged policy for the exact routed target.
  * @param contextWindow - positive adapter-owned capacity for that target.
- * @param reservedCompletionTokens - output tokens one routed request reserves.
+ * @param reservedCompletionTokens - output tokens one routed request reserves; only the retainRatio message budget uses it.
  * @returns detached immutable pressure and retention budgets.
  */
 export function resolveCompactSpec(policy, contextWindow, reservedCompletionTokens = 0) {
@@ -711,18 +715,11 @@ export function resolveCompactSpec(policy, contextWindow, reservedCompletionToke
   if (!Number.isInteger(reservedCompletionTokens) || reservedCompletionTokens < 0) {
     throw new TargetPressureConfigError(targetKey, `LcmCompactionConfig: reservedCompletionTokens (${reservedCompletionTokens}) must be a non-negative integer`);
   }
-  const messageBudgetTokens = contextWindow - reservedCompletionTokens;
-  if (messageBudgetTokens <= 0) {
-    throw new TargetPressureConfigError(
-      targetKey,
-      `compaction-lcm: ${targetKey} reserves ${reservedCompletionTokens} completion tokens of its ${contextWindow}-token context window, leaving no message budget; raise the adapter model's contextWindow above the effective request maxTokens`
-    );
-  }
-  const pressureBudgetTokens = messageBudgetTokens - policy.headroomTokens;
+  const pressureBudgetTokens = contextWindow - policy.headroomTokens;
   if (pressureBudgetTokens <= 0) {
     throw new TargetPressureConfigError(
       targetKey,
-      `compaction-lcm: ${targetKey} reserves ${reservedCompletionTokens} completion tokens and ${policy.headroomTokens} headroom tokens of its ${contextWindow}-token context window, leaving no pressure budget; lower maxTokens or headroomTokens, or raise the adapter contextWindow`
+      `compaction-lcm: ${targetKey} keeps ${policy.headroomTokens} headroom tokens free of its ${contextWindow}-token context window, leaving no pressure budget; reduce compaction headroomTokens or configure a larger adapter model contextWindow`
     );
   }
   let thresholdRatio;
@@ -732,9 +729,17 @@ export function resolveCompactSpec(policy, contextWindow, reservedCompletionToke
     throw new TargetPressureConfigError(targetKey, "compaction-lcm: " + (error instanceof Error ? error.message : String(error)));
   }
   const thresholdTokens = Math.floor(Math.min(contextWindow * thresholdRatio, pressureBudgetTokens));
-  const retainTokens = policy.retainTokens === undefined
-    ? Math.floor(messageBudgetTokens * policy.retainRatio)
-    : policy.retainTokens;
+  let retainTokens = policy.retainTokens;
+  if (retainTokens === undefined) {
+    const messageBudgetTokens = contextWindow - reservedCompletionTokens;
+    if (messageBudgetTokens <= 0) {
+      throw new TargetPressureConfigError(
+        targetKey,
+        `compaction-lcm: ${targetKey} reserves ${reservedCompletionTokens} completion tokens of its ${contextWindow}-token context window, leaving no message budget for retainRatio; raise the adapter model's contextWindow above the effective request maxTokens, or set retainTokens`
+      );
+    }
+    retainTokens = Math.floor(messageBudgetTokens * policy.retainRatio);
+  }
   if (retainTokens >= thresholdTokens) {
     throw new TargetPressureConfigError(
       targetKey,

@@ -1266,12 +1266,10 @@ function sidecarCounts(dir) {
  * panel labels the result a share of the DEFAULT threshold rather than claiming to
  * know a tuned one.
  * @param contextWindow - the model's window.
- * @param reserved - the routed request's output budget.
  * @returns the threshold in tokens.
  */
-function thresholdFor(contextWindow, reserved) {
-  const messageBudget = contextWindow - (reserved ?? 0);
-  return Math.floor(Math.min(contextWindow * resolveContextThresholdRatio(contextWindow), messageBudget - 65536));
+function thresholdFor(contextWindow) {
+  return Math.floor(Math.min(contextWindow * resolveContextThresholdRatio(contextWindow), contextWindow - 65536));
 }
 
 /**
@@ -1326,7 +1324,7 @@ export async function livePressure(ctx, sessionId) {
     const info = await llm.resolveModelInfo(target.provider, target.model);
     const window = info?.context?.contextWindow;
     if (window === undefined) return base;
-    return { tokens: measured.totalTokens, threshold: thresholdFor(window, info.defaultMaxTokens), composition };
+    return { tokens: measured.totalTokens, threshold: thresholdFor(window), composition };
   } catch {
     return base;
   }

@@ -14,7 +14,7 @@ import {
   resolveConfig,
   resolveTargetPolicy
 } from "../src/index.js";
-import { resolveSummaryBudget } from "../src/config.js";
+import { resolveContextThresholdRatio, resolveSummaryBudget } from "../src/config.js";
 import { buildHandoffInstruction, buildInstruction, deriveDag, maxAbsorbedDepth, summarizeLeaf } from "../src/summarize.js";
 
 // ── config: basic parity ───────────────────────────────────────────────────
@@ -86,19 +86,19 @@ test("LCM-only keys are accepted and defaulted", () => {
 
 // ── config: budget math (basic's formulas) ─────────────────────────────────
 
-test("resolveCompactSpec reproduces basic's pressure formula", () => {
+test("resolveCompactSpec reproduces basic 0.4's pressure formula", () => {
   const config = resolveConfig({});
   const policy = resolveTargetPolicy(config, { provider: "p", model: "m" });
 
-  // W=200000, O=0: messageBudget=200000, pressureBudget=134464,
+  // W=200000, O=0: pressureBudget=134464,
   // threshold = min(200000*0.8, 134464) = 134464
   assert.equal(resolveCompactSpec(policy, 200000).thresholdTokens, 134464);
 
   // W=1M: pressureBudget=934464, min(750000, 934464) = 750000 (ratio wins)
   assert.equal(resolveCompactSpec(policy, 1000000).thresholdTokens, 750000);
 
-  // W=128K, O=8192: messageBudget=122880, pressureBudget=57344, min(104858, 57344)
-  assert.equal(resolveCompactSpec(policy, 131072, 8192).thresholdTokens, 57344);
+  // W=128K, O=8192: pressureBudget=65536 (the output cap is not deducted), min(104858, 65536)
+  assert.equal(resolveCompactSpec(policy, 131072, 8192).thresholdTokens, 65536);
 
   assert.throws(() => resolveCompactSpec(policy, 0), /contextWindow/);
 });
@@ -429,7 +429,7 @@ test("budget math matches dsh-compaction-basic for a matrix of windows", async (
         spec = resolveCompactSpec(policy, W, O);
       } catch (error) {
         // basic throws the same way when headroom leaves no pressure budget.
-        assert.ok(W - O - 65536 <= 0, `unexpected throw at W=${W} O=${O}`);
+        assert.ok(W - 65536 <= 0, `unexpected throw at W=${W} O=${O}`);
         continue;
       }
       assert.ok(spec.thresholdTokens <= W, "threshold never exceeds the window");
@@ -437,7 +437,7 @@ test("budget math matches dsh-compaction-basic for a matrix of windows", async (
       assert.ok(spec.retainTokens < spec.thresholdTokens, "retention stays under pressure");
       assert.equal(
         spec.thresholdTokens,
-        Math.floor(Math.min(W * 0.75, W - O - 65536)),
+        Math.floor(Math.min(W * resolveContextThresholdRatio(W, policy.contextThresholdRatios), W - 65536)),
         `threshold formula drift at W=${W} O=${O}`
       );
       assert.equal(
@@ -487,24 +487,24 @@ test("static Config exposes every shared basic key (audit D1)", () => {
   }
 });
 
-test("resolveCompactSpec honours the routed output reservation (audit D2)", () => {
+test("resolveCompactSpec does not deduct the routed output reservation from the trigger (audit D2)", () => {
   const config = resolveConfig({});
   const policy = resolveTargetPolicy(config, { provider: "p", model: "m" });
 
-  // The ROUTED reservation still bounds the threshold exactly as it did under
-  // basic's formula; the ratio is selected from the configured capacity bucket, and the
-  // tail fraction (0.05) and per-capacity ratio buckets.
-  //   W=128000 O=8192 -> min(96000, 119808-65536=54272) = 54272, retain floor(119808*0.05)=5990
-  //   W=200000 O=8192 -> min(150000, 191808-65536=126272) = 126272, retain floor(191808*0.05)=9590
-  //   W=1000000 O=16384 -> min(750000, 983616-65536=918080) = 750000, retain floor(983616*0.05)=49180
-  assert.equal(resolveCompactSpec(policy, 128000, 8192).thresholdTokens, 54272);
+  // basic 0.4 dropped the output cap from the trigger; the ratio is selected from
+  // the configured capacity bucket, and the tail fraction (0.05) still scales the
+  // message budget (W − O).
+  //   W=128000 O=8192 -> min(102400, 128000-65536=62464) = 62464, retain floor(119808*0.05)=5990
+  //   W=200000 O=8192 -> min(160000, 200000-65536=134464) = 134464, retain floor(191808*0.05)=9590
+  //   W=1000000 O=16384 -> min(750000, 1000000-65536=934464) = 750000, retain floor(983616*0.05)=49180
+  assert.equal(resolveCompactSpec(policy, 128000, 8192).thresholdTokens, 62464);
   assert.equal(resolveCompactSpec(policy, 128000, 8192).retainTokens, 5990);
-  assert.equal(resolveCompactSpec(policy, 200000, 8192).thresholdTokens, 126272);
+  assert.equal(resolveCompactSpec(policy, 200000, 8192).thresholdTokens, 134464);
   assert.equal(resolveCompactSpec(policy, 200000, 8192).retainTokens, 9590);
   assert.equal(resolveCompactSpec(policy, 1000000, 16384).thresholdTokens, 750000);
   assert.equal(resolveCompactSpec(policy, 1000000, 16384).retainTokens, 49180);
 
-  // No reservation: min(96000, 128000-65536=62464) = 62464
+  // The reservation no longer moves the threshold: with or without it, same value.
   assert.equal(resolveCompactSpec(policy, 128000, 0).thresholdTokens, 62464);
 });
 

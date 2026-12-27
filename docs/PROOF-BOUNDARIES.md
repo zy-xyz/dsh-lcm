@@ -34,7 +34,7 @@
 
 - **键面是 basic 的超集，且未知键直接报错。** 顶层键集合在 `src/config.js:59`（`CONFIG_KEYS = POLICY_KEYS ∪ LCM_KEYS ∪ {modelPolicies, auto}`）声明，`src/config.js:328-330` 对任何不在表里的键抛 `unknown key`。测试覆盖这条拒绝路径：`test/lcm.test.js:65-67`。
 - **默认值逐项等同 basic。** 常量在 `src/config.js:30-40`（0.8 / 65536 / 0.16 / 0.12 / 512 / 16384），`src/config.js:90-96` 做继承（`maxTokens` 缺省取 `headroomTokens`），逐项断言在 `test/lcm.test.js:22-31`。
-- **预算公式与 basic 同式。** `src/config.js:195-198`（`threshold = floor(min(W·ratio, W−O−B))`、`retain = floor(messageBudget·retainRatio)`）；点位断言 `test/lcm.test.js:85-100`、审计推导点 `test/lcm.test.js:410-427`（W=128000/O=8192 → 54272/19169 等三组）。
+- **预算公式与 basic 0.4 同式。** `src/config.js:195-198`（`threshold = floor(min(W·ratio, W−B))`、`retain = floor(messageBudget·retainRatio)`，`W−O` 只进 `retain`）；点位断言 `test/lcm.test.js:85-100`、审计推导点 `test/lcm.test.js:410-427`。
 - **互斥与边界也照抄。** `retainRatio` 与 `retainTokens` 互斥、`retainRatio < thresholdRatio`（`src/config.js:287-289`、`src/config.js:321-325`；测试 `test/lcm.test.js:57-63`）。
 - **静态 Config 声明了全部共享键**（否则严格 loader 会拒），断言在 `test/lcm.test.js:395-408`，实现见 `src/index.js:123-140`。
 

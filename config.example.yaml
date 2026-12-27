@@ -27,7 +27,8 @@ contextThresholdRatios:
 
 # ── 其余共享键 ─────────────────────────────────────────────────────────
 
-# 实际触发点 = floor(min(contextWindow × 已选容量档比例, messageBudget − headroomTokens))
+# 实际触发点 = floor(min(contextWindow × 已选容量档比例, contextWindow − headroomTokens))
+# 请求输出上限不扣阈值（0.4.0-alpha.1 起）；装不下时由 LLM 运行时下调该次请求的输出上限。
 
 # 为下一次补全预留的 token 容量。默认 65536。
 # 也是摘要「目标长度」上限 maxTokens 的默认值来源。

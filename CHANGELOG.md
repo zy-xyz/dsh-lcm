@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.43.21 — 2026-12-27 — pressure trigger follows basic 0.4: output cap not deducted
+
+- Adopt the 0.4.0-alpha.1 `compaction-pressure-trigger` semantics: `thresholdTokens = floor(min(contextWindow × thresholdRatio, contextWindow − headroomTokens))`. The routed output cap (`reservedCompletionTokens`) is no longer deducted from the pressure trigger — the LLM runtime fits a lower output cap to the room — and now only scales the `retainRatio` message budget (`messageBudget = contextWindow − reservedCompletionTokens`).
+- On the 272,000-token window with a 128,000-token request cap the trigger lifts from 78,464 to 206,464 tokens without changing `maxTokens` or any provider setting.
+
 ## 0.43.20 — 2026-12-27 — DSH 0.4 compatibility
 
 - Admit the DSH 0.4 line in every DSH peer range with `>=0.4.0-0 <0.5.0-0` (all 0.4.0 prereleases and 0.4.x stable releases), replacing the per-version `0.4.0-alpha.1` pin so no further minor-version edits are needed.

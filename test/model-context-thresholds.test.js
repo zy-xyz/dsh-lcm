@@ -80,12 +80,12 @@ test("legacy global thresholdRatio is no longer accepted", () => {
   assert.throws(() => resolveConfig({ thresholdRatio: 0.5 }), /unknown key.*thresholdRatio/u);
 });
 
-test("threshold ratio is capped by output reservation and headroom", () => {
+test("threshold ratio is capped by headroom only (0.4 formula)", () => {
   const policy = resolveTargetPolicy(resolveConfig({
     contextThresholdRatios: { below128k: 0.8, from128kTo256k: 0.8, from256kTo512k: 0.8, from512k: 0.75 },
     headroomTokens: 4096, retainTokens: 1
   }), ROUTE);
   const spec = resolveCompactSpec(policy, 131072, 65536);
   assert.equal(spec.thresholdRatio, 0.8);
-  assert.equal(spec.thresholdTokens, Math.floor(Math.min(131072 * 0.8, 131072 - 65536 - 4096)));
+  assert.equal(spec.thresholdTokens, Math.floor(Math.min(131072 * 0.8, 131072 - 4096)));
 });

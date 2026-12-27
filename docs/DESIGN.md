@@ -661,14 +661,19 @@ configuration drops in without noticing (`src/config.js:188`).
 | `compactionRetries` | 1 | one extra pressure attempt, then the real diagnosis |
 | `maxOverflowRetries` | 1 | one forced reduction per confirmed overflow |
 
-The FORMULA is basic's, verbatim — the two ratios feeding it are lcm-x's:
+The FORMULA is basic 0.4's, verbatim — the two ratios feeding it are lcm-x's:
 
 ```
-messageBudget    = contextWindow - reservedCompletionTokens
-pressureBudget   = messageBudget - headroomTokens
-thresholdTokens  = floor(min(contextWindow * 0.75, pressureBudget))   # was min(..., * 0.8)
-retainTokens     = retainTokens ?? floor(messageBudget * 0.05)         # was floor(messageBudget * 0.16)
+pressureBudget  = contextWindow - headroomTokens
+thresholdTokens = floor(min(contextWindow * 0.75, pressureBudget))   # was min(..., * 0.8)
+messageBudget   = contextWindow - reservedCompletionTokens
+retainTokens    = retainTokens ?? floor(messageBudget * 0.05)         # was floor(messageBudget * 0.16)
 ```
+
+Since basic 0.4.0-alpha.1 the request output cap (`reservedCompletionTokens`) is
+not deducted from the trigger: the LLM runtime fits a lower output cap to the
+room when the request would not fit. It still scales the `retainRatio` message
+budget.
 
 Why those two and not basic's: the macOS build session sat at 97% of an 0.8
 threshold across 20 sweeps in two days, because the 60 s soft target of the time
