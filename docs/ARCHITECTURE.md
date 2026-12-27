@@ -24,7 +24,7 @@ DSH 宿主
 | --- | --- | --- |
 | 会话压缩事务与引擎编排 | `src/index.js`, `src/region.js` | `index.js` 接宿主并调度；`region.js` 负责规划、校验与安全边界提交。追加日志为事实来源。 |
 | 压缩输入与生成 | `src/prep.js`, `src/summarize.js`, `src/compiler.js`, `src/prepared-store.js` | 预处理、模型调用、编译及已准备结果存储；不注册 UI。 |
-| 主动压缩与 economics | `src/proactive.js`, `src/penro-cost.js`, `src/penro-estimators.js`, `src/penro-feedback.js` | 候选、确定性成本、在线反馈；反馈按 Session 对象隔离，不存消息正文或秘密。 |
+| 主动压缩与 economics | `src/proactive.js`, `src/penro-cost.js`, `src/penro-estimators.js`, `src/penro-feedback.js` | 候选、确定性成本、在线反馈；反馈按 Session 对象隔离，不存消息正文或秘密。reload 后的 engine-disposal interruption 有一次自动重试与 prepared body 复用。 |
 | 输入归档与本地替换 | `src/ingress.js`, `src/local-cut.js` | `ingress.js` 在安全边界筛选并执行 append-only 预览替换；`local-cut.js` 只计算决策/要点，不直接写 Session。 |
 | 历史恢复与检索 | `src/recall.js`, `src/search.js`, `src/tool.js` | 从原 Session 日志恢复或查找；输出受预算约束，只有实际成功的 seq 才算回读反馈。 |
 | 观测、诊断与旁路状态 | `src/insight.js`, `src/diagnostics.js`, `src/log-store.js`, `src/debug.js`, `src/assertion.js`, `src/rollup.js` | 读取/投影事件、记录诊断、维护独立 sidecar；不成为压缩历史的第二真相源。 |

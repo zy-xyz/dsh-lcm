@@ -28,9 +28,10 @@
  *             durable log event; there is nothing to cancel, and this refuses.
  *
  * Durability: candidate and job METADATA live under `<DSH_HOME>/lcm-jobs`, never
- * message bodies. A job that was mid-preparation when the engine reloaded cannot
- * be resumed (its body lived in memory), so it is reported as `interrupted`
- * rather than silently forgotten - the one production blind spot t3 measured.
+ * message bodies; a ready body is also kept in the proactive PreparedBodyStore. An
+ * engine-disposal interruption is retried once at the next safe boundary: the saved
+ * body is reused if its span and identity still match, otherwise preparation runs once
+ * more. Other interruption causes are never retried.
  *
  * @module dsh-lcm/proactive
  */
@@ -138,6 +139,14 @@ function emphasisPrint(emphasis) {
   };
 }
 
+function retryPending(job) {
+  return job.state === "interrupted" && job.error?.cause === "engine_disposed" && job.autoRetriedAt === undefined;
+}
+
+function bodyKey(job) {
+  return `${job.id}:${job.digest}`;
+}
+
 /**
  * The ONLY job fields the ledger may persist.
  *
@@ -181,7 +190,9 @@ function ledgerJob(job) {
     targetMet: job.targetMet,
     emphasisPrint: job.emphasisPrint,
     error: job.error,
-    rejectionReceipt: job.rejectionReceipt
+    rejectionReceipt: job.rejectionReceipt,
+    direct: job.direct,
+    autoRetriedAt: job.autoRetriedAt
   };
   for (const key of Object.keys(out)) if (out[key] === undefined) delete out[key];
   return out;
@@ -233,11 +244,6 @@ function spanDigest(session, seqs) {
   return hash.digest("hex").slice(0, 32);
 }
 
-/** Render one span as a short human description, with no message text. */
-function describeSpan(prepared) {
-  return "seqs " + prepared.start + "-" + prepared.end + " (" + prepared.shadowedSeqs.length + " nodes)";
-}
-
 /** Build a metadata-only refusal receipt; never includes source text or seqs. */
 function refusalReceipt({ reasonCode, sessionId, jobId, candidateId, preEstimate, postEstimate, reusablePrepared = false }) {
   const tagSource = jobId ?? candidateId ?? randomUUID();
@@ -286,7 +292,7 @@ export class ProactiveCompaction {
   /**
    * @param options - meter, compile hook, config, store dir, clock and logger.
    */
-  constructor({ meter, compile, directHandoff, config, dir, clock = () => Date.now(), log = () => undefined, maxConcurrent = 1 }) {
+  constructor({ meter, compile, directHandoff, config, dir, clock = () => Date.now(), log = () => undefined, maxConcurrent = 1, bodyStore }) {
     /** Set by the engine from its own exported MIN_SUMMARY_TARGET_TOKENS. */
     this.minSummaryTargetTokens = 64;
     this.meter = meter;
@@ -297,6 +303,8 @@ export class ProactiveCompaction {
     this.dir = dir ?? proactiveRoot();
     this.clock = clock;
     this.log = log;
+    /** Durable store for a ready proactive body, so a reload does not lose a paid summary. */
+    this.bodyStore = bodyStore;
     /**
      * How many preparations this session may have in flight.
      *
@@ -330,9 +338,7 @@ export class ProactiveCompaction {
   /**
    * Read one session's ledger once per process.
    *
-   * Anything that was mid-flight is reported `interrupted`: the compiled body
-   * lived in memory, so a reload cannot resume it, and pretending otherwise
-   * would let a commit stamp a summary whose compilation nobody can prove.
+   * A transient record alone cannot prove that the previous engine was disposed.
    * @param sessionId - the session to load.
    */
   ensureLoaded(sessionId) {
@@ -359,12 +365,9 @@ export class ProactiveCompaction {
     const jobs = new Map();
     for (const job of Array.isArray(parsed?.jobs) ? parsed.jobs : []) {
       if (typeof job?.id !== "string") continue;
-      // A ready body lived only in memory too. A reload cannot resurrect it, and
-      // leaving it ready (or committable) would dispatch a body-less job to the
-      // commit boundary. Every in-flight state is therefore closed here.
       if (job.state === "preparing" || job.state === "ready" || job.state === "commit_scheduled") {
         job.state = "interrupted";
-        job.error = { code: "INTERRUPTED", message: "the engine reloaded before this summary could be committed; offer again" };
+        job.error = { code: "INTERRUPTED", message: "the engine reloaded before this summary could be committed" };
         job.endedAt = now;
       }
       jobs.set(job.id, job);
@@ -392,8 +395,9 @@ export class ProactiveCompaction {
       const tmp = file + ".tmp";
       writeFileSync(tmp, JSON.stringify({ version: 1, sessionId, candidates, jobs }, null, 0));
       renameSync(tmp, file);
+      return true;
     } catch {
-      /* a full disk must not fail a compaction; the ledger is best effort */
+      return false;
     }
   }
 
@@ -748,7 +752,8 @@ export class ProactiveCompaction {
       // the ledger persists the fingerprint, never the text.
       emphasis: cleanedEmphasis,
       emphasisPrint: emphasisPrint(cleanedEmphasis),
-      state: direct === undefined ? "preparing" : "ready",
+      direct: direct !== undefined,
+      state: "preparing",
       attempt: 0,
       routeKey,
       stamp,
@@ -762,26 +767,8 @@ export class ProactiveCompaction {
       targetMet: null,
       error: null
     };
-    if (direct !== undefined) {
-      job.compiled = direct.compiled;
-      job.kept = direct.compiled.stats?.tokens ?? null;
-      job.framed = direct.framed;
-      job.promise = Math.max(0, prepared.shadowedTokenCount - direct.framed);
-      job.readyAt = now;
-    }
     jobs.set(job.id, job);
-    if (direct !== undefined) {
-      // The main session wrote this body, so no summarizer call starts. The ready
-      // body is deliberately not persisted on its own: commit() writes the
-      // scheduled ledger record first, which a reload turns into interrupted.
-      const scheduled = this.commit(session, job.id, { routeKey, stamp });
-      if (scheduled.state === "commit_scheduled") {
-        this.log(session, "compaction/proactive", "info", "direct handoff summary ready: " + describeSpan(prepared) + ", framed " + direct.framed + "/" + prepared.shadowedTokenCount + " tokens", {
-          mode: "proactive", phase: "ready", start: job.start, end: job.end, framed: direct.framed, span: prepared.shadowedTokenCount
-        });
-      }
-      return scheduled;
-    }
+    if (direct !== undefined) return this.markReady(session, job, direct.compiled, direct.framed);
     this.save(session.id);
     // Fire and forget: the promise is the job's own state, never the tool's wait.
     this.runPrepare({ session, agent, job, signal }).catch(() => undefined);
@@ -917,50 +904,49 @@ export class ProactiveCompaction {
       const framed = this.framedPrice(prepared, compiled);
       if (framed === null) {
         job.rejectionReceipt = refusalReceipt({ reasonCode: "SPAN_UNSTABLE", sessionId: session.id, jobId: job.id, preEstimate: prepared.shadowedRouteTokenCount, postEstimate: null });
-        this.finish(job, "failed", { error: { code: "FRAMED_PRICE_UNAVAILABLE", message: "the replacement could not be priced; offer again" } });
+        this.finish(session.id, job, "failed", { error: { code: "FRAMED_PRICE_UNAVAILABLE", message: "the replacement could not be priced; offer again" } });
         return;
       }
       if (framed >= prepared.shadowedRouteTokenCount) {
         job.rejectionReceipt = refusalReceipt({ reasonCode: "NO_NET_TOKEN_RECOVERY", sessionId: session.id, jobId: job.id, preEstimate: prepared.shadowedRouteTokenCount, postEstimate: framed });
-        this.finish(job, "failed", {
+        this.finish(session.id, job, "failed", {
           kept: compiled.stats?.tokens ?? null,
           framed,
           error: { code: "SHRINK_FAILED", message: "the framed checkpoint (" + framed + " tokens) would not be smaller than the span it replaces (" + prepared.shadowedRouteTokenCount + ")" }
         });
         return;
       }
-      // The priced snapshot holds the SESSION; it is used here and nowhere else, so it
-      // is deliberately NOT attached to the job (that was how a session ended up in the
-      // ledger projection and made the write circular).
-      job.compiled = compiled;
-      job.kept = compiled.stats?.tokens ?? null;
-      job.framed = framed;
-      job.promise = Math.max(0, prepared.shadowedTokenCount - framed);
-      job.state = "ready";
-      job.readyAt = this.clock();
-      this.save(session.id);
-      this.log(session, "compaction/proactive", "info", "model-requested summary ready: " + describeSpan(prepared) + ", framed " + framed + "/" + prepared.shadowedTokenCount + " tokens", {
-        mode: "proactive", phase: "ready", start: job.start, end: job.end, framed, span: prepared.shadowedTokenCount
-      });
-      if (job.kind === "handoff") {
-        // One model call starts the handoff: preparation is asynchronous and the
-        // commit is scheduled as soon as the body is ready. The boundary consumer,
-        // its identity check and its stability check are unchanged — this is the
-        // same transition the model's commit action performs.
-        this.commit(session, job.id, { routeKey: job.routeKey, stamp: job.stamp });
-      }
+      this.markReady(session, job, compiled, framed);
     } catch (error) {
-      if (!current() && job.state === "cancelled") return;
+      if (!current()) return;
       const aborted = controller.signal.aborted === true || error?.name === "AbortError" || error?.code === "ABORT_ERR";
-      this.finish(job, aborted ? "cancelled" : "failed", {
+      this.finish(session.id, job, aborted ? "cancelled" : "failed", {
         error: aborted
           ? { code: "CANCELLED", message: "the preparation was cancelled" }
           : { code: typeof error?.code === "string" ? error.code : "PREPARE_FAILED", message: error instanceof Error ? error.message : String(error) }
       });
     } finally {
       signal?.removeEventListener?.("abort", relay);
-      job.controller = undefined;
+      if (job.controller === controller) job.controller = undefined;
     }
+  }
+
+  markReady(session, job, compiled, framed) {
+    job.compiled = compiled;
+    job.kept = compiled.stats?.tokens ?? null;
+    job.framed = framed;
+    job.promise = Math.max(0, job.spanTokens - framed);
+    job.readyAt = this.clock();
+    job.state = "ready";
+    this.bodyStore?.save(session.id, {
+      key: bodyKey(job), start: job.start, end: job.end, shadowedTokens: job.spanTokens,
+      compiled, routeKey: job.routeKey, stamp: job.stamp
+    });
+    this.log(session, "compaction/proactive", "info", `model-requested summary ready: seqs ${job.start}-${job.end}, framed ${framed}/${job.spanTokens} tokens`, {
+      mode: "proactive", phase: "ready", start: job.start, end: job.end, framed, span: job.spanTokens
+    });
+    if (job.kind === "handoff" || job.autoRetriedAt !== undefined) return this.commit(session, job.id, job);
+    this.save(session.id);
   }
 
   /**
@@ -977,28 +963,14 @@ export class ProactiveCompaction {
     }
   }
 
-  /**
-   * Move a job to a state and persist it.
-   * @param job - the job.
-   * @param state - the new state.
-   * @param extra - fields to record alongside.
-   */
-  finish(job, state, extra = {}) {
+  finish(sessionId, job, state, extra = {}) {
     job.state = state;
     job.endedAt = this.clock();
     Object.assign(job, extra);
-    const sessionId = this.sessionOf(job);
-    if (sessionId !== undefined) this.save(sessionId);
-  }
-
-  /**
-   * The session a job belongs to, from the map that holds it.
-   * @param job - the job.
-   * @returns the session id, or undefined.
-   */
-  sessionOf(job) {
-    for (const [sessionId, jobs] of this.jobs) if (jobs.has(job.id)) return sessionId;
-    return undefined;
+    this.scheduled.get(sessionId)?.delete(job.id);
+    this.bodyStore?.forget(sessionId, bodyKey(job));
+    this.save(sessionId);
+    return job;
   }
 
   // -- status / commit / cancel --------------------------------------------
@@ -1014,10 +986,7 @@ export class ProactiveCompaction {
     const job = this.jobs.get(session.id)?.get(jobId);
     if (job === undefined) throw new ProactiveError("JOB_UNKNOWN", "No such job_id in this session. Offer and apply first.");
     if (job.state === "ready" && job.endedAt === null && this.clock() - (job.readyAt ?? job.createdAt) > READY_TTL_MS) {
-      job.state = "timed_out";
-      job.error = { code: "READY_WINDOW_EXPIRED", message: "the prepared summary expired before commit; nothing was written" };
-      job.endedAt = this.clock();
-      this.save(session.id);
+      this.finish(session.id, job, "timed_out", { error: { code: "READY_WINDOW_EXPIRED", message: "the prepared summary expired before commit; nothing was written" } });
     }
     return this.jobPayload(job, job.state);
   }
@@ -1043,12 +1012,7 @@ export class ProactiveCompaction {
     const staleWhy = this.identityMismatch(job, identity);
     if (staleWhy !== undefined) {
       job.attempt += 1;
-      job.state = "stale";
-      job.endedAt = this.clock();
-      job.error = { code: "STALE_IDENTITY", message: staleWhy };
-      job.rejectionReceipt = refusalReceipt({ reasonCode: "SPAN_UNSTABLE", sessionId: session.id, jobId: job.id, preEstimate: job.routeTokens });
-      this.scheduled.get(session.id)?.delete(jobId);
-      this.save(session.id);
+      this.settleCommit(session.id, jobId, { error: { code: "STALE_IDENTITY", message: staleWhy, name: "SurfaceChangedError" } });
       return this.jobPayload(job, "stale");
     }
     if (job.state === "committed" || job.state === "stale" || job.state === "failed" || job.state === "cancelled" || job.state === "timed_out" || job.state === "interrupted") {
@@ -1064,9 +1028,7 @@ export class ProactiveCompaction {
       return this.jobPayload(job, "stale");
     }
     if (this.clock() - (job.readyAt ?? job.createdAt) > READY_TTL_MS) {
-      job.state = "timed_out";
-      job.endedAt = this.clock();
-      this.save(session.id);
+      this.finish(session.id, job, "timed_out");
       return this.jobPayload(job, "timed_out");
     }
     job.state = "commit_scheduled";
@@ -1120,18 +1082,12 @@ export class ProactiveCompaction {
     if (job.state === "committed") {
       throw new ProactiveError("JOB_COMMITTED", "This checkpoint is already durable; cancellation cannot undo a committed compaction. Use lcm_expand to read the original span.");
     }
-    if (job.state === "cancelled" || job.state === "failed" || job.state === "stale" || job.state === "timed_out" || job.state === "interrupted") {
+    if (job.state === "cancelled" || job.state === "failed" || job.state === "stale" || job.state === "timed_out" || (job.state === "interrupted" && !retryPending(job))) {
       return this.jobPayload(job, job.state);
     }
-    job.controller?.abort(new Error("cancelled by the model"));
-    // Bump FIRST: anything the aborted call does on its way out is a late result and
-    // must not write a state.
     job.attempt += 1;
-    job.state = "cancelled";
-    job.endedAt = this.clock();
-    job.error = { code: "CANCELLED", message: "the preparation was cancelled before commit" };
-    this.scheduled.get(session.id)?.delete(job.id);
-    this.save(session.id);
+    job.controller?.abort(new Error("cancelled by the model"));
+    this.finish(session.id, job, "cancelled", { error: { code: "CANCELLED", message: "the preparation was cancelled before commit" } });
     return this.jobPayload(job, "cancelled");
   }
 
@@ -1235,12 +1191,7 @@ export class ProactiveCompaction {
   settleSkipped(sessionId, jobId, reason) {
     const job = this.jobs.get(sessionId)?.get(jobId);
     if (job === undefined) return undefined;
-    job.state = "skipped";
-    job.endedAt = this.clock();
-    job.error = { code: "TARGET_ALREADY_MET", message: reason };
-    this.scheduled.get(sessionId)?.delete(jobId);
-    this.save(sessionId);
-    return job;
+    return this.finish(sessionId, job, "skipped", { error: { code: "TARGET_ALREADY_MET", message: reason } });
   }
 
   /**
@@ -1269,44 +1220,88 @@ export class ProactiveCompaction {
         outcome.error?.name === "SurfaceChangedError" ||
         outcome.error?.cause?.name === "SurfaceChangedError" ||
         /not found in surface|no longer on the surface|surface changed|selected span/iu.test(message);
-      job.state = stale ? "stale" : "failed";
-      job.error = { code, message: outcome.error instanceof Error ? outcome.error.message : String(outcome.error) };
       if (stale) job.rejectionReceipt = refusalReceipt({ reasonCode: "SPAN_UNSTABLE", sessionId, jobId: job.id, preEstimate: job.routeTokens });
-    } else {
-      job.state = "committed";
-      job.net = Math.max(0, Math.trunc(outcome.net ?? 0));
-      job.framed = outcome.framed ?? job.framed;
-      // The model chose a SUMMARY length, so that is what `targetMet` compares: the
-      // body it asked for against the body that was written. The framed price includes
-      // the engine's own preamble, recall guide, header and retention footer, which no
-      // model can control; judging the model by that number would report a miss for
-      // every summary that hit its target.
-      job.targetMet = job.kept !== null && job.kept !== undefined && job.budget !== null && job.kept <= job.budget && job.net > 0;
+      return this.finish(sessionId, job, stale ? "stale" : "failed", { error: { code, message: message || String(outcome.error) } });
     }
-    job.endedAt = this.clock();
-    this.scheduled.get(sessionId)?.delete(jobId);
-    this.save(sessionId);
-    return job;
+    job.net = Math.max(0, Math.trunc(outcome.net ?? 0));
+    job.framed = outcome.framed ?? job.framed;
+    // The model controls summary length, not the fixed checkpoint framing.
+    job.targetMet = job.kept !== null && job.kept !== undefined && job.budget !== null && job.kept <= job.budget && job.net > 0;
+    return this.finish(sessionId, job, "committed");
   }
 
   /**
-   * Mark every in-flight job as interrupted; the engine is unloading.
+   * Mark every in-flight job as interrupted.
    * @param reason - why the jobs cannot continue.
    */
   interruptAll(reason) {
+    const interruptionCause = reason === "compaction engine disposed" ? "engine_disposed" : "other";
     for (const [sessionId, jobs] of this.jobs) {
       let dirty = false;
       for (const job of jobs.values()) {
         if (job.state !== "preparing" && job.state !== "ready" && job.state !== "commit_scheduled") continue;
-        job.controller?.abort(new Error(reason));
         job.state = "interrupted";
-        job.error = { code: "INTERRUPTED", message: reason };
+        job.error = { code: "INTERRUPTED", cause: interruptionCause, message: reason };
         job.endedAt = this.clock();
+        job.controller?.abort(new Error(reason));
+        if (!retryPending(job)) this.bodyStore?.forget(sessionId, bodyKey(job));
         dirty = true;
       }
       this.scheduled.get(sessionId)?.clear();
       if (dirty) this.save(sessionId);
     }
+  }
+
+  /** Whether a safe boundary has scheduled work or an eligible interruption. */
+  hasBoundaryWork(sessionId) {
+    this.ensureLoaded(sessionId);
+    return this.hasScheduled(sessionId) || [...(this.jobs.get(sessionId)?.values() ?? [])].some(retryPending);
+  }
+
+  takeBoundaryWork(agent, signal, identity = {}) {
+    const { session } = agent;
+    this.ensureLoaded(session.id);
+    const pending = [...(this.jobs.get(session.id)?.values() ?? [])].filter(retryPending);
+    for (const job of pending.sort((a, b) => a.start - b.start || a.createdAt - b.createdAt)) {
+      if (this.activeJobs(session.id).length >= this.maxConcurrent) break;
+      const moved = this.identityMismatch(job, identity);
+      const reason = moved ?? this.spanStaleReason(session, job.id);
+      if (reason !== undefined) {
+        this.settleCommit(session.id, job.id, { error: {
+          code: moved === undefined ? "STALE_SPAN" : "STALE_IDENTITY", message: reason, name: "SurfaceChangedError"
+        } });
+        continue;
+      }
+
+      // The digest was checked against the live ordered seqs above. Bind it to this request too.
+      const keyFor = (start, end) => start === job.start && end === job.end ? bodyKey(job) : undefined;
+      const stored = this.bodyStore?.verify(session.id, keyFor, identity).accepted.find(
+        (entry) => entry.routeKey === job.routeKey && entry.stamp === job.stamp && entry.compiled.entries.length > 0
+      );
+      // Record the claim before a new model call or transaction can escape this engine.
+      job.autoRetriedAt = this.clock();
+      if (!this.save(session.id)) {
+        delete job.autoRetriedAt;
+        break;
+      }
+      job.error = null;
+      job.endedAt = null;
+      job.attempt += 1;
+      if (stored !== undefined) {
+        job.compiled = stored.compiled;
+        job.state = "ready";
+        job.readyAt = this.clock();
+        this.commit(session, job.id, identity);
+      } else if (job.direct) {
+        this.finish(session.id, job, "failed", { error: { code: "MISSING_BODY", message: "The direct handoff body is unavailable. Supply the summary again." } });
+      } else {
+        job.state = "preparing";
+        job.startedAt = job.autoRetriedAt;
+        this.save(session.id);
+        void this.runPrepare({ session, agent, job, signal });
+      }
+    }
+    return this.takeCommitRequests(session.id);
   }
 
   /**
@@ -1316,10 +1311,11 @@ export class ProactiveCompaction {
    * @returns a plain payload for the tool output schema.
    */
   jobPayload(job, state) {
-    const guidance =
-      (job.kind === "handoff" ? HANDOFF_STATE_GUIDANCE[state] : undefined) ??
-      STATE_GUIDANCE[state] ??
-      "Nothing to do for this state.";
+    const guidance = state === "interrupted" && !retryPending(job)
+      ? "The interruption was not caused by engine disposal, or its one automatic retry was already used. Offer again if the span is still needed."
+      : (job.kind === "handoff" ? HANDOFF_STATE_GUIDANCE[state] : undefined) ??
+        STATE_GUIDANCE[state] ??
+        "Nothing to do for this state.";
     const base = {
       state,
       job_id: job.id,
@@ -1363,7 +1359,7 @@ const STATE_GUIDANCE = {
   failed: "The preparation or commit failed and nothing was written. Read error.code; offer again if it is worth retrying.",
   timed_out: "The prepared body expired before commit; nothing was written. Offer again if you still want to compact.",
   cancelled: "The preparation was cancelled and nothing was written.",
-  interrupted: "The engine reloaded while this job was in flight; the prepared body is gone. Offer again.",
+  interrupted: "The engine reloaded while this job was in flight. It is retried once automatically at the next boundary; if the span changed, offer again.",
   skipped: "An earlier commit already met the compaction target, so this prepared body was deliberately not written. Nothing is lost; offer again only if you still need this span folded.",
   already_started: "This request already has a job; use status on it instead of applying again.",
   nothing_to_compact: "There is no compactable history right now."

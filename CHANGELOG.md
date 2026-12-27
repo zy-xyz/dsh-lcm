@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.43.22 — 2026-12-27 — auto-retry engine-disposal interruptions of model-requested compaction
+
+- Only an explicit engine disposal triggers one automatic retry of a model-requested (`lcm_compact`) job at the next safe boundary. Changed spans or route/config identities become `stale`. A valid saved body skips the model call. A cache miss starts one new preparation and queues its commit, except for direct handoffs, which never invoke a summarizer. Configuration changes, unknown interruptions and `timed_out`/`failed`/`cancelled`/`stale` jobs never trigger retries.
+- Proactive compiled bodies are now saved in `lcm-jobs/prepared/proactive` (a separate `PreparedBodyStore` from the automatic path), so an engine reload no longer loses a paid summary.
+
 ## 0.43.21 — 2026-12-27 — pressure trigger follows basic 0.4: output cap not deducted
 
 - Adopt the 0.4.0-alpha.1 `compaction-pressure-trigger` semantics: `thresholdTokens = floor(min(contextWindow × thresholdRatio, contextWindow − headroomTokens))`. The routed output cap (`reservedCompletionTokens`) is no longer deducted from the pressure trigger — the LLM runtime fits a lower output cap to the room — and now only scales the `retainRatio` message budget (`messageBudget = contextWindow − reservedCompletionTokens`).

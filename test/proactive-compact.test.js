@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { ProactiveCompaction, ProactiveError, CANDIDATE_TTL_MS, READY_TTL_MS, estimateOfferCost } from "../src/proactive.js";
+import { PreparedBodyStore } from "../src/prepared-store.js";
 import { defineCompactTool, renderJob } from "../src/proactive-tool.js";
 
 let foldSurface;
@@ -105,7 +106,7 @@ const CONFIG = {
  * One ledger over a fresh directory.
  * @param options - clock, compile stub and config overrides.
  */
-function ledger({ clock = () => Date.now(), compile, config = CONFIG, dir } = {}) {
+function ledger({ clock = () => Date.now(), compile, config = CONFIG, dir, bodyStore } = {}) {
   const calls = [];
   const store = dir ?? mkdtempSync(path.join(tmpdir(), "lcm-proactive-"));
   const manager = new ProactiveCompaction({
@@ -116,7 +117,8 @@ function ledger({ clock = () => Date.now(), compile, config = CONFIG, dir } = {}
     }),
     config,
     dir: store,
-    clock
+    clock,
+    bodyStore
   });
   return { manager, calls, dir: store };
 }
@@ -315,8 +317,199 @@ test("a reload reports an interrupted preparation instead of forgetting it", { s
   const reloaded = second.manager.status(session, job.job_id);
   assert.equal(reloaded.state, "interrupted");
   assert.equal(reloaded.error.code, "INTERRUPTED");
+  assert.equal(second.manager.hasBoundaryWork(session.id), false, "a transient record alone does not prove disposal");
   first.manager.cancel(session, job.job_id);
   await new Promise((resolve) => setImmediate(resolve));
+});
+
+test("an engine-disposal interruption is retried once and auto-commits", { skip: foldSurface === null }, async () => {
+  const session = fakeSession();
+  const dir = mkdtempSync(path.join(tmpdir(), "lcm-proactive-retry-"));
+  const first = ledger({ dir });
+  const candidate = first.manager.offer(session, SPEC).candidates[0];
+  const job = first.manager.apply({ session, agent: { session }, requestId: "req-retry", candidateId: candidate.candidate_id });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(first.manager.status(session, job.job_id).state, "ready");
+  first.manager.interruptAll("compaction engine disposed");
+  assert.equal(first.manager.status(session, job.job_id).state, "interrupted");
+  assert.equal(first.calls.length, 1);
+
+  const second = ledger({ dir });
+  assert.equal(second.manager.hasBoundaryWork(session.id), true);
+  assert.deepEqual(second.manager.takeBoundaryWork({ session }), []);
+  assert.equal(second.manager.status(session, job.job_id).state, "preparing");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(second.manager.status(session, job.job_id).state, "commit_scheduled", "the retry completes with a scheduled commit");
+  assert.equal(second.calls.length, 1, "the retry paid for one new preparation");
+  assert.equal(second.manager.hasBoundaryWork(session.id), true);
+  assert.deepEqual(second.manager.takeBoundaryWork({ session }).map((item) => item.id), [job.job_id]);
+  assert.deepEqual(second.manager.takeBoundaryWork({ session }), []);
+  assert.equal(second.calls.length, 1);
+});
+
+test("the prepared body survives an engine reload so the retry does not re-summarize", { skip: foldSurface === null }, async () => {
+  const session = fakeSession();
+  const dir = mkdtempSync(path.join(tmpdir(), "lcm-proactive-body-"));
+  const bodyStore = new PreparedBodyStore({ dir: path.join(dir, "prepared") });
+  const first = ledger({ dir, bodyStore });
+  const candidate = first.manager.offer(session, SPEC).candidates[0];
+  const job = first.manager.apply({ session, agent: { session }, requestId: "req-restore", candidateId: candidate.candidate_id });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(first.manager.status(session, job.job_id).state, "ready");
+  const original = first.manager.jobs.get(session.id).get(job.job_id).compiled;
+  assert.equal(bodyStore.load(session.id).size, 1);
+
+  first.manager.interruptAll("compaction engine disposed");
+  let compileCalls = 0;
+  const reloadedStore = new PreparedBodyStore({ dir: path.join(dir, "prepared") });
+  const second = ledger({ dir, bodyStore: reloadedStore, compile: async () => { compileCalls += 1; throw new Error("must not re-summarize when the body survived"); } });
+  const [retried] = second.manager.takeBoundaryWork({ session });
+  assert.equal(retried.state, "commit_scheduled");
+  assert.deepEqual(retried.compiled.entries, original.entries);
+  assert.equal(compileCalls, 0, "the restored body needed no model call");
+  second.manager.settleCommit(session.id, job.job_id, { net: 100, framed: 50 });
+  assert.equal(second.manager.status(session, job.job_id).state, "committed");
+  assert.equal(new PreparedBodyStore({ dir: reloadedStore.dir }).load(session.id).size, 0, "a committed body is forgotten on disk");
+});
+
+test("a mismatched saved body is prepared again once under the original job identity", { skip: foldSurface === null }, async () => {
+  const session = fakeSession();
+  const agent = { session };
+  const identity = { routeKey: "provider/model", stamp: "config" };
+  const dir = mkdtempSync(path.join(tmpdir(), "lcm-proactive-mismatch-"));
+  const store = new PreparedBodyStore({ dir: path.join(dir, "prepared") });
+  const { manager } = ledger({ dir, bodyStore: store });
+  const candidateId = manager.offer(session, SPEC, identity).candidates[0].candidate_id;
+  const { job_id: id } = manager.apply({ session, agent, requestId: "cache-miss", candidateId, ...identity });
+  await new Promise((resolve) => setImmediate(resolve));
+  const [entry] = store.load(session.id).values();
+  store.save(session.id, { ...entry, stamp: "different" });
+  manager.interruptAll("compaction engine disposed");
+  const next = ledger({ dir, bodyStore: new PreparedBodyStore({ dir: store.dir }) });
+  assert.deepEqual(next.manager.takeBoundaryWork(agent, undefined, identity), []);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(next.calls.length, 1);
+  assert.equal(next.manager.takeBoundaryWork(agent, undefined, identity)[0].id, id);
+});
+
+test("an interruption that is not an engine reload does not retry", { skip: foldSurface === null }, async () => {
+  const session = fakeSession();
+  const dir = mkdtempSync(path.join(tmpdir(), "lcm-proactive-noretry-"));
+  const first = ledger({ dir });
+  const candidate = first.manager.offer(session, SPEC).candidates[0];
+  const job = first.manager.apply({ session, agent: { session }, requestId: "req-noretry", candidateId: candidate.candidate_id });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  first.manager.interruptAll("the configuration changed");
+  const second = ledger({ dir });
+  assert.equal(second.manager.hasBoundaryWork(session.id), false);
+  assert.deepEqual(second.manager.takeBoundaryWork({ session }), []);
+  assert.equal(second.calls.length, 0);
+  assert.equal(second.manager.status(session, job.job_id).state, "interrupted");
+});
+
+test("a late prepare rejection cannot overwrite disposal or grant a second reload retry", { skip: foldSurface === null }, async () => {
+  const session = fakeSession();
+  const agent = { session };
+  const signals = [];
+  const compile = (prepared, owner, signal) => new Promise((resolve, reject) => {
+    signals.push(signal);
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  const { dir, manager } = ledger({ compile });
+  const candidateId = manager.offer(session, SPEC).candidates[0].candidate_id;
+  const { job_id: id } = manager.apply({ session, agent, requestId: "in-flight", candidateId });
+  assert.equal(manager.status(session, id).state, "preparing");
+  manager.interruptAll("compaction engine disposed");
+  assert.equal(signals[0].aborted, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(manager.status(session, id).state, "interrupted");
+
+  const second = ledger({ dir, compile }).manager;
+  assert.equal(second.hasBoundaryWork(session.id), true);
+  assert.deepEqual(second.takeBoundaryWork(agent), []);
+  assert.equal(second.status(session, id).state, "preparing");
+  second.interruptAll("compaction engine disposed");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(signals[1].aborted, true);
+  const third = ledger({ dir, compile }).manager;
+  assert.equal(third.hasBoundaryWork(session.id), false);
+  assert.deepEqual(third.takeBoundaryWork(agent), []);
+  assert.equal(third.status(session, id).state, "interrupted");
+  assert.equal(signals.length, 2);
+});
+
+test("a retry waits until the ledger can record its one attempt", { skip: foldSurface === null }, () => {
+  const session = fakeSession();
+  const { manager, dir } = ledger();
+  const candidateId = manager.offer(session, SPEC).candidates[0].candidate_id;
+  manager.apply({ session, agent: { session }, requestId: "blocked-save", candidateId });
+  manager.interruptAll("compaction engine disposed");
+  const next = ledger({ dir });
+  next.manager.save = () => false;
+  assert.deepEqual(next.manager.takeBoundaryWork({ session }), []);
+  assert.equal(next.calls.length, 0);
+  assert.equal(next.manager.hasBoundaryWork(session.id), true);
+  delete next.manager.save;
+  next.manager.takeBoundaryWork({ session });
+  assert.equal(next.calls.length, 1);
+});
+
+test("cancelling an interruption before the next boundary revokes its retry", { skip: foldSurface === null }, () => {
+  const session = fakeSession();
+  const { manager, dir } = ledger();
+  const candidateId = manager.offer(session, SPEC).candidates[0].candidate_id;
+  const job = manager.apply({ session, agent: { session }, requestId: "cancel-pending", candidateId });
+  manager.interruptAll("compaction engine disposed");
+  const next = ledger({ dir });
+  assert.equal(next.manager.cancel(session, job.job_id).state, "cancelled");
+  assert.equal(next.manager.hasBoundaryWork(session.id), false);
+  assert.deepEqual(next.manager.takeBoundaryWork({ session }), []);
+  assert.equal(next.calls.length, 0);
+});
+
+for (const state of ["timed_out", "failed", "cancelled", "stale"]) {
+  test(`engine disposal never retries a ${state} job`, { skip: foldSurface === null }, async () => {
+    const session = fakeSession();
+    let now = 100;
+    const dir = mkdtempSync(path.join(tmpdir(), "lcm-proactive-terminal-"));
+    const bodyStore = new PreparedBodyStore({ dir: path.join(dir, "prepared") });
+    const { manager } = ledger({ clock: () => now, dir, bodyStore });
+    const candidateId = manager.offer(session, SPEC).candidates[0].candidate_id;
+    const { job_id: id } = manager.apply({ session, agent: { session }, requestId: state, candidateId });
+    await new Promise((resolve) => setImmediate(resolve));
+    if (state === "timed_out") now += READY_TTL_MS + 1;
+    if (state === "cancelled") manager.cancel(session, id);
+    if (state === "failed") manager.settleCommit(session.id, id, { error: new Error("commit failed") });
+    if (state === "stale") manager.settleCommit(session.id, id, { error: { code: "changed" } });
+    assert.equal(manager.status(session, id).state, state);
+    assert.equal(bodyStore.load(session.id).size, 0);
+    manager.interruptAll("compaction engine disposed");
+    const next = ledger({ dir });
+    assert.equal(next.manager.hasBoundaryWork(session.id), false);
+    assert.deepEqual(next.manager.takeBoundaryWork({ session }), []);
+    assert.equal(next.manager.status(session, id).state, state);
+    assert.equal(next.calls.length, 0);
+  });
+}
+
+test("a changed span or identity closes the interrupted job before any new preparation", { skip: foldSurface === null }, () => {
+  for (const change of ["digest", "routeKey", "stamp"]) {
+    const session = fakeSession();
+    const identity = { routeKey: "provider/model", stamp: "config" };
+    const { manager, dir } = ledger();
+    const candidate = manager.offer(session, SPEC, identity).candidates[0];
+    const { job_id: id } = manager.apply({ session, agent: { session }, requestId: change, candidateId: candidate.candidate_id, ...identity });
+    manager.interruptAll("compaction engine disposed");
+    if (change === "digest") session.events.find((event) => event.type === "user/message").data.content[0].text = "changed";
+    else identity[change] = "changed";
+    const next = ledger({ dir });
+    assert.deepEqual(next.manager.takeBoundaryWork({ session }, undefined, identity), []);
+    assert.equal(next.manager.status(session, id).state, "stale", change);
+    assert.equal(next.calls.length, 0);
+  }
 });
 
 test("a body that would not shrink fails before it can be committed", { skip: foldSurface === null }, async () => {
@@ -532,6 +725,39 @@ test("the engine's tool offers candidates, prepares off-surface, and commits at 
   assert.ok(final.reclaimed_tokens > 0, "the measured drop is reported");
   assert.equal(final.target_met, true, "the framed body fits the budget the model asked for");
   assert.equal(final.span.nodes > 0, true);
+});
+
+test("an engine-disposal interruption is retried and committed at the next boundary", { skip: skipReal }, async () => {
+  const w = realWorld();
+  const offer = await w.engine.lcmCompact({ action: "offer" }, { agent: w.agent });
+  const applied = await w.engine.lcmCompact(
+    { action: "apply", request_id: "req-dispose", candidate_id: offer.candidates[0].candidate_id },
+    { agent: w.agent }
+  );
+  await until(w.engine.proactive, w.session, applied.job_id, "ready");
+  w.engine.proactive.interruptAll("compaction engine disposed");
+  assert.equal(w.engine.proactive.status(w.session, applied.job_id).state, "interrupted");
+
+  const calls = w.llmCalls.length;
+  await w.engine._commitProactive(w.agent, undefined, "current-turn");
+  assert.equal(w.llmCalls.length, calls);
+  assert.equal(w.engine.proactive.status(w.session, applied.job_id).state, "committed", "the retry reached the surface");
+  assert.equal(w.starts(), 1, "exactly one transaction");
+  assert.equal(w.checkpoints(), 1);
+});
+
+test("an interrupted direct handoff restores the original body without requesting a summary", { skip: skipReal }, async () => {
+  const w = realWorld();
+  const summary = "## 逐字锚点\n- question 1 (seq 3)\n## 进展\n- retained direct handoff text";
+  const job = await w.engine.lcmCompact({ action: "handoff", request_id: "direct-dispose", summary }, { agent: w.agent });
+  assert.equal(job.state, "commit_scheduled");
+  w.engine.proactive.interruptAll("compaction engine disposed");
+  await w.engine._commitProactive(w.agent, undefined, "current-turn");
+  assert.equal(w.engine.proactive.status(w.session, job.job_id).state, "committed");
+  assert.equal(w.llmCalls.length, 0);
+  assert.equal(w.checkpoints(), 1);
+  const checkpoint = w.session.log.find((event) => event.data?.source?.kind === "compact-checkpoint");
+  assert.match(JSON.stringify(checkpoint.data), /retained direct handoff text/u);
 });
 
 test("the idle gate commits a scheduled body with no open turn", { skip: skipReal }, async () => {

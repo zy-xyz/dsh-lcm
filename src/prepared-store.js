@@ -31,6 +31,11 @@ export function preparedRoot(home = process.env.DSH_HOME ?? path.join(os.homedir
   return path.join(home, "lcm-jobs", "prepared");
 }
 
+/** The separate directory for model-requested (proactive) prepared bodies. */
+export function proactivePreparedRoot(home = process.env.DSH_HOME ?? path.join(os.homedir(), ".dsh")) {
+  return path.join(preparedRoot(home), "proactive");
+}
+
 /**
  * The durable store of prepared checkpoint bodies for one session.
  *

@@ -16,6 +16,7 @@ README 对照范围已按用户要求收窄为：Naive RAG + Rerank、dsh-lcm QA
 - 定向回归 46/46 通过，全量测试 1097 项：1064 通过、33 跳过、0 失败。
 - DSH 0.4 兼容：DSH peer ranges 用 `>=0.4.0-0 <0.5.0-0` 覆盖整个 0.4 线（不再逐个小版本枚举，取代原来的 `0.4.0-alpha.1` 精确项）；按 0.4.0-alpha.1 → 0.4.0-rc.1 的三个升级指南目录核对，没有新的需要改代码的破坏面（cordis 监听器选项已是对象形式，未使用关联服务键，无 TypeScript 类型合并）。0.4.0-rc.1 夹具下 rc1-compat 4/4 通过，全量测试失败集与 0.3.0-rc.5 基线一致。
 - 阈值公式对齐 0.4.0-alpha.1 的 `compaction-pressure-trigger`：`thresholdTokens = floor(min(contextWindow × thresholdRatio, contextWindow − headroomTokens))`，请求输出上限 `reservedCompletionTokens` 不再从压力阈值扣（只用于 `retainRatio` 的 messageBudget）。272,000 窗口 / 128,000 `maxTokens` 的路由阈值从 78,464 回到 206,464，无需改 `maxTokens` 或 provider 配置。
+- 主动压缩（`lcm_compact`）只对明确记录为 `engine_disposed` 的中断在下一安全边界自动重试一次。原片段或路由、配置已变化时标记 `stale`。正文按任务和片段保存在 `lcm-jobs/prepared/proactive`，验证通过直接复用，缺失时后台重新准备并排队提交。直接交接不会改调摘要模型。配置变更中断、未知中断及 `timed_out`、`failed`、`cancelled`、`stale` 均不自动重试。
 
 ## 当前文档
 

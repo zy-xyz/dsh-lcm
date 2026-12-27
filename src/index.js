@@ -33,7 +33,7 @@ import {
   resolveTargetPolicy
 } from "./config.js";
 import { BackgroundCompactionJob, LeafPrepCache, preparedLeafKey } from "./prep.js";
-import { PreparedBodyStore, preparedRoot } from "./prepared-store.js";
+import { PreparedBodyStore, preparedRoot, proactivePreparedRoot } from "./prepared-store.js";
 import { manualBudget } from "./manual-budget.js";
 import { appendAssertions, buildAssertionInstruction, markMined, parseAssertions, readMined, unminedCheckpoints } from "./assertion.js";
 import { appendRollup, buildRollupInstruction, buildRollupRecord, isChronology, pendingRollups, planDayRollups, readRollups } from "./rollup.js";
@@ -847,6 +847,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       directHandoff: (prepared, agent, options) => this.compileDirectHandoff(prepared, agent, options),
       config: this.config,
       dir: proactiveRoot(),
+      bodyStore: new PreparedBodyStore({ dir: proactivePreparedRoot() }),
       // The model's preparation window is the SAME resource decision the automatic
       // sweep makes, so the two cannot disagree about how many calls one route carries.
       maxConcurrent: this.leafConcurrency(),
@@ -884,9 +885,6 @@ export class LcmCompactionEngine extends CompactionEngine {
           this._manualBoundaryDisposer = null;
           this._proactiveIdleDisposer?.();
           this._proactiveIdleDisposer = null;
-          // A model-requested preparation is a detached model call as well, and its
-          // body only lives in memory: report it as interrupted rather than letting a
-          // reload erase the fact that it ever existed (the t3 blind spot).
           this.proactive?.interruptAll("compaction engine disposed");
           unregister?.();
         };
@@ -1228,7 +1226,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       // automatic pre-step is not registered at all, and `lcm_compact commit` only queues
       // the body. This is the same safe boundary the automatic path uses — between steps,
       // where the tool-call/result pair of the requesting call is closed.
-      if (signal?.aborted !== true && this.proactive?.hasScheduled(sessionId) === true) {
+      if (signal?.aborted !== true) {
         try {
           const requested = await this._commitProactive(agent, signal, "current-turn");
           if (requested !== null) return next();
@@ -1268,14 +1266,7 @@ export class LcmCompactionEngine extends CompactionEngine {
       if (status !== "idle" || this.config.auto === true) return;
       const session = agent?.session;
       if (session === undefined || session === null) return;
-      if (!this.ownsAgent(agent)) return;
-      if (this.proactive?.hasScheduled(session.id) !== true) return;
-      // A manual request is the operator's own work and is already driving its job.
       if (this.manualBackgroundRequests?.has(session.id) === true) return;
-      // The host reports `maintenance` as idle too. A body committed with `owner: null`
-      // while a turn is still open is refused as busy and would be settled `failed`,
-      // burning the prepared span; leave it queued for the next real boundary instead.
-      if (inspectCompactionEntryState(sessionEvents(session)).openTurn !== null) return;
       this._runScheduledCommit(agent);
     });
     return typeof dispose === "function" ? dispose : () => {};
@@ -2738,7 +2729,9 @@ export class LcmCompactionEngine extends CompactionEngine {
     // Latched: the last checkpoint did not reach the disk, so this boundary adds nothing.
     if (this._flushLatched(agent)) return null;
     const proactive = this.proactive;
-    const jobs = proactive?.takeCommitRequests(agent.session.id) ?? [];
+    if (!proactive?.hasBoundaryWork(agent.session.id)) return null;
+    const identity = this.proactiveIdentity(agent);
+    const jobs = proactive.takeBoundaryWork(agent, signal, identity);
     if (jobs.length === 0) return null;
     // The floor a sweep already owes is the ENGINE's target, and it outranks the
     // model's remaining bodies: once it is met, committing another prepared span
@@ -2747,7 +2740,6 @@ export class LcmCompactionEngine extends CompactionEngine {
     // blocking automatic compaction forever.
     const floor = this.pendingFloors?.get(agent.session.id)?.floorTokens;
     let result = null;
-    const identity = this.proactiveIdentity(agent);
     let committed = 0;
     let reclaimed = 0;
     for (let index = 0; index < jobs.length; index += 1) {
@@ -2846,8 +2838,10 @@ export class LcmCompactionEngine extends CompactionEngine {
    */
   _runScheduledCommit(agent) {
     const session = agent?.session;
-    if (session === undefined || session === null) return;
-    if (this.proactivePasses?.has(session.id) === true) return;
+    if (!session || !this.ownsAgent(agent) || !this.proactive?.hasBoundaryWork(session.id)) return false;
+    // Maintenance can report idle while a turn is still open.
+    if (inspectCompactionEntryState(sessionEvents(session)).openTurn !== null) return true;
+    if (this.proactivePasses?.has(session.id) === true) return true;
     this.proactivePasses?.add(session.id);
     void (async () => {
       try {
@@ -2858,6 +2852,7 @@ export class LcmCompactionEngine extends CompactionEngine {
         this.proactivePasses?.delete(session.id);
       }
     })();
+    return true;
   }
 
   async requestBackgroundCompaction(agent, signal, commandId) {
@@ -2890,10 +2885,7 @@ export class LcmCompactionEngine extends CompactionEngine {
     // `auto` off: the conversation's owner asked for this one explicitly. The idle
     // gate is the second safe boundary — no turn is open, so the commit takes the
     // `owner: null` shape the background path already proves.
-    if (this.proactive?.hasScheduled(session.id) === true && !manual) {
-      this._runScheduledCommit(agent);
-      return;
-    }
+    if (!manual && this._runScheduledCommit(agent)) return;
     // NO feature flag here, and deliberately NOT `backgroundLeafPrep`: this is the idle
     // continuation of an automatic sweep, so `auto` is the switch. The prep switch would
     // be wrong twice over — off by default it would make this path dead, and on it would
