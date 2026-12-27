@@ -4,7 +4,7 @@ import test from "node:test";
 
 const toolsManifestPath = new URL("../node_modules/@deepseek-ai/dsh-tools/package.json", import.meta.url);
 const toolsManifest = existsSync(toolsManifestPath) ? JSON.parse(readFileSync(toolsManifestPath, "utf8")) : null;
-const isSupportedDsh = toolsManifest && (toolsManifest.version === "0.4.0-alpha.1" || /^0\.3\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(toolsManifest.version));
+const isSupportedDsh = toolsManifest && /^(?:0\.3|0\.4)\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(toolsManifest.version);
 const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const DSH_PEERS = [
   "@deepseek-ai/dsh-compaction",
@@ -16,9 +16,9 @@ const DSH_PEERS = [
   "@deepseek-ai/dsh-util-values"
 ];
 const PRE_03_RANGE = ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0";
-const DSH_03_RANGE = ">=0.3.0-0 <0.4.0-0 || 0.4.0-alpha.1";
+const DSH_03_RANGE = ">=0.3.0-0 <0.4.0-0 || >=0.4.0-0 <0.5.0-0";
 
-test("DSH peer ranges admit the 0.3 line and the tested 0.4 alpha", () => {
+test("DSH peer ranges admit the 0.3 and 0.4 lines", () => {
   for (const peer of DSH_PEERS) {
     const expected = peer === "@deepseek-ai/dsh-credentials" ? DSH_03_RANGE : `${PRE_03_RANGE} || ${DSH_03_RANGE}`;
     assert.equal(manifest.peerDependencies[peer], expected, `${peer} supported range`);

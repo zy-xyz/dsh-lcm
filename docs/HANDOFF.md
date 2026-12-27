@@ -14,6 +14,7 @@ README 对照范围已按用户要求收窄为：Naive RAG + Rerank、dsh-lcm QA
 - `lcm_compact action="handoff"` 支持主模型直接提供 `summary`，并保留后台生成路径；重复请求、过期片段和重启恢复已有回归覆盖。
 - 手动 `/compact` 的原子批改在 current-turn（agent/pre-step）边界提交：整叶摘要备齐后一次原子追加，不再等 idle；`atomic-background-batch.test.js` 37/37 通过。
 - 定向回归 46/46 通过，全量测试 1097 项：1064 通过、33 跳过、0 失败。
+- DSH 0.4 兼容：DSH peer ranges 用 `>=0.4.0-0 <0.5.0-0` 覆盖整个 0.4 线（不再逐个小版本枚举，取代原来的 `0.4.0-alpha.1` 精确项）；按 0.4.0-alpha.1 → 0.4.0-rc.1 的三个升级指南目录核对，没有新的需要改代码的破坏面（cordis 监听器选项已是对象形式，未使用关联服务键，无 TypeScript 类型合并）。0.4.0-rc.1 夹具下 rc1-compat 4/4 通过，全量测试失败集与 0.3.0-rc.5 基线一致。
 
 ## 当前文档
 

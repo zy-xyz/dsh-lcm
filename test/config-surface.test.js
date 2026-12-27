@@ -200,18 +200,18 @@ test("every peer range accepts the installed prerelease", { skip: skipSemver }, 
   assert.deepEqual(unsatisfied, []);
 });
 
-test("DSH peers admit supported releases and only the verified 0.4 alpha", { skip: skipSemver }, () => {
+test("DSH peers admit the supported 0.3 line and the whole 0.4 line", { skip: skipSemver }, () => {
   const pkg = JSON.parse(readPackageJson());
   const dshPeers = Object.entries(pkg.peerDependencies).filter(([name]) => name.startsWith("@deepseek-ai/dsh-"));
   assert.ok(dshPeers.length > 0, "this test is meaningless with no dsh peers");
   const broken = [];
   for (const [name, range] of dshPeers) {
     const legacy = name === "@deepseek-ai/dsh-credentials" ? [] : ["0.2.5", "0.2.3-rc.1", "0.2.4-rc.1"];
-    for (const probe of [...legacy, "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4", "0.3.0", "0.4.0-alpha.1"]) {
+    for (const probe of [...legacy, "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4", "0.3.0", "0.4.0-alpha.1", "0.4.0-alpha.2", "0.4.0-alpha.3", "0.4.0-rc.1", "0.4.0", "0.4.1"]) {
       if (!semver.satisfies(probe, range)) broken.push(`${name} ${range} rejects ${probe}`);
     }
     // And it must still refuse what it cannot support.
-    for (const probe of ["0.1.7-rc.2", "0.4.0-alpha.2", "0.4.0"]) {
+    for (const probe of ["0.1.7-rc.2", "0.5.0-alpha.1", "0.5.0"]) {
       if (semver.satisfies(probe, range)) broken.push(`${name} ${range} wrongly accepts ${probe}`);
     }
   }

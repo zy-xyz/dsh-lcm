@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.43.20 — 2026-12-27 — DSH 0.4 compatibility
+
+- Admit the DSH 0.4 line in every DSH peer range with `>=0.4.0-0 <0.5.0-0` (all 0.4.0 prereleases and 0.4.x stable releases), replacing the per-version `0.4.0-alpha.1` pin so no further minor-version edits are needed.
+- Review the 0.4.0-alpha.1 → 0.4.0-rc.1 upgrade guides: no other dsh-lcm code change is required. The cordis listener-options item is already satisfied, associated service keys are unused, and the LLM type-map declaration change only affects TypeScript plugins.
+
 ## 0.43.19 — 2026-12-26 — manual compaction commits at the current-turn boundary
 
 - Manual `/compact` background batches now publish at the current-turn (pre-step) boundary, the same boundary the automatic path uses. The complete atomic batch is required: every leaf summary is prepared before the single append, and a changed source plan retires the batch for a fresh plan. The idle-safe boundary remains as an additional path.
