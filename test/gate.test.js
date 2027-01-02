@@ -593,14 +593,17 @@ test("sweep degrades on a host without the loader, without update, or without re
   assert.equal(dshLcmCompactionGateTelemetry(), null);
 });
 
-test("the bundle patch gates exactly the four presets on the service the gate provides", async () => {
+test("the bundle patch gates exactly the three shipped presets on the service the gate provides", async () => {
   const patch = await readFile(new URL("../cordis.patch.yml", import.meta.url), "utf8");
   // Anchored at line start so the prose mention in the header is not counted.
   const gated = patch.match(/^  inject: \[lcmCompactionPolicy\]$/gm) ?? [];
-  assert.equal(gated.length, 4);
-  for (const id of ["preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"]) {
+  assert.equal(gated.length, 3);
+  for (const id of ["preset-standard", "preset-ptc", "preset-minimal"]) {
     assert.match(patch, new RegExp("- id: " + id + "\n  inject: \\[lcmCompactionPolicy\\]"));
   }
+  // DSH 0.4.1-alpha.1 removed the built-in Creator preset; overriding that
+  // missing row makes the Loader warn and skip the patch.
+  assert.doesNotMatch(patch, /preset-cordis/);
   // The gate row the patch inserts is the entry this module backs.
   assert.match(patch, /- id: lcm-compaction-gate\n      name: dsh-lcm\/gate/);
   // No preset config is restated anywhere: the override snapshot is gone.

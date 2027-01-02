@@ -207,7 +207,7 @@ test("DSH peers admit the supported 0.3 line and the whole 0.4 line", { skip: sk
   const broken = [];
   for (const [name, range] of dshPeers) {
     const legacy = name === "@deepseek-ai/dsh-credentials" ? [] : ["0.2.5", "0.2.3-rc.1", "0.2.4-rc.1"];
-    for (const probe of [...legacy, "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4", "0.3.0", "0.4.0-alpha.1", "0.4.0-alpha.2", "0.4.0-alpha.3", "0.4.0-rc.1", "0.4.0", "0.4.1"]) {
+    for (const probe of [...legacy, "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4", "0.3.0", "0.4.0-alpha.1", "0.4.0-alpha.2", "0.4.0-alpha.3", "0.4.0-rc.1", "0.4.0", "0.4.1-alpha.1", "0.4.1-alpha.2", "0.4.1"]) {
       if (!semver.satisfies(probe, range)) broken.push(`${name} ${range} rejects ${probe}`);
     }
     // And it must still refuse what it cannot support.

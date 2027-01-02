@@ -16,7 +16,7 @@ const DSH_PEERS = [
   "@deepseek-ai/dsh-util-values"
 ];
 const PRE_03_RANGE = ">=0.2.2-0 <0.3.0-0 || >=0.2.3-0 <0.3.0-0 || >=0.2.4-0 <0.3.0-0 || >=0.2.5-0 <0.3.0-0";
-const DSH_03_RANGE = ">=0.3.0-0 <0.4.0-0 || >=0.4.0-0 <0.5.0-0";
+const DSH_03_RANGE = ">=0.3.0-0 <0.4.0-0 || >=0.4.0-0 <0.5.0-0 || >=0.4.1-0 <0.5.0-0";
 
 test("DSH peer ranges admit the 0.3 and 0.4 lines", () => {
   for (const peer of DSH_PEERS) {

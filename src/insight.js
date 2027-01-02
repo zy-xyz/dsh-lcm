@@ -1878,7 +1878,7 @@ const vectorReadyForStats = resolved.enabled === true;
       async handler(req, res) {
         if (refused(req, res, allowLan)) return;
         if (req.method === "GET") {
-          const registry = ctx.get?.("agentPresets", false);
+          const registry = ctx.get?.("agentPresets");
           const roster = registry ? await registry.remoteExportList() : { presets: [] };
           sendJson(res, 200, {
             keys: describeKeys(), values: describeLive(),

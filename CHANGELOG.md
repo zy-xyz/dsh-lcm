@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.43.23 — 2027-01-02 — DSH 0.4.1-alpha.1 / alpha.2 compatibility
+
+- Admit DSH 0.4.1-alpha.1 and 0.4.1-alpha.2 in every DSH peer range by adding `>=0.4.1-0 <0.5.0-0`; npm semver's prerelease rule means the previous `>=0.4.0-0 <0.5.0-0` comparator did not match 0.4.1 prereleases. Also admit the `@deepseek-ai/cordis` 4.3.1 alpha line (`>=4.3.1-alpha.1 <4.4.0-0`) and `@deepseek-ai/schemastery` 3.21.1 alpha line (`>=3.21.1-alpha.1 <3.22.0-0`), covering the `4.3.1-alpha.3` / `3.21.1-alpha.3` versions shipped with alpha.2.
+- Apply the 0.4.1-alpha.1 preset change: remove the `preset-cordis` inject override, because the built-in Creator preset is gone (the Loader warns and skips overrides of missing rows). Unlatched presets on older releases remain covered by the gate's runtime sweep.
+- Follow the alpha.2 Cordis changes: `ctx.get(name)` no longer accepts the removed `strict` second argument (removed from `src/insight.js` and `gate/index.js`), and the gate now uses the `Context.services` symbol host with a fallback to the deprecated `ctx.reflect` alias on older Cordis. dsh-lcm does not write `fiber.inject`, use `ctx.use()`/fiber settlement, implement workspace clients, or touch the other alpha.2 guide surfaces.
+- Verified against npm fixtures of `@deepseek-ai/dsh@0.4.1-alpha.1` and `@deepseek-ai/dsh@0.4.1-alpha.2`: compatibility/config/gate tests pass, and the full suite has 1042 pass / 37 known baseline failures / 33 skipped with the same failure set as the 0.4.0-rc.1 fixture.
+
 ## 0.43.22 — 2026-12-27 — auto-retry engine-disposal interruptions of model-requested compaction
 
 - Only an explicit engine disposal triggers one automatic retry of a model-requested (`lcm_compact`) job at the next safe boundary. Changed spans or route/config identities become `stale`. A valid saved body skips the model call. A cache miss starts one new preparation and queues its commit, except for direct handoffs, which never invoke a summarizer. Configuration changes, unknown interruptions and `timed_out`/`failed`/`cancelled`/`stale` jobs never trigger retries.

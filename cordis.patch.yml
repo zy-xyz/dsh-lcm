@@ -20,7 +20,7 @@
 #
 # Instead each preset row carries `inject: [lcmCompactionPolicy]`. A Loader
 # entry cannot register until every service in its inject list is provided, so
-# the four Web presets WAIT for the gate. The gate entry
+# the three shipped Web presets WAIT for the gate. The gate entry
 # (`lcm-compaction-gate`, name `dsh-lcm/gate`) provides that service, and
 # before providing it registers a GLOBAL middleware on the `internal/config`
 # event. That middleware receives each resolved plugin config and rewrites any
@@ -233,6 +233,4 @@
 - id: preset-ptc
   inject: [lcmCompactionPolicy]
 - id: preset-minimal
-  inject: [lcmCompactionPolicy]
-- id: preset-cordis
   inject: [lcmCompactionPolicy]

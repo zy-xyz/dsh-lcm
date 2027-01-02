@@ -27,7 +27,7 @@
  * The inject latch is what makes the COMMON case deterministic, but it is not
  * the whole story: cordis.patch.yml can only latch the ids it names, and a
  * profile composes further presets from other bundles. Measured on the live web
- * profile, six preset entries exist — the four latched ones plus
+ * profile, six preset entries exist — the three latched ones plus
  * 'preset-router-spec' / 'preset-router-standard' from
  * @dsh-external/dsh-router-*, which --dump-config shows nesting
  * 'id: compaction-basic' with NO inject on the row
@@ -47,7 +47,7 @@
  * Degradation is per-layer and fail-safe, never a brick:
  *   - no `ctx.on` (host predates the internal/config hook) → nothing is rewritten
  *     and every preset boots with stock basic compaction;
- *   - no `ctx.reflect.provide` → the presets never latch on this service and boot
+ *   - no service-registry `provide` → the presets never latch on this service and boot
  *     exactly as they did before this bundle was mounted;
  *   - no reachable loader / no `entry.update` → the sweep does nothing and the
  *     profile keeps the pre-sweep composition (the latch and the middleware
@@ -55,8 +55,15 @@
  *
  * @module dsh-lcm/gate
  */
+import { Context } from "@deepseek-ai/cordis";
 import z from "@deepseek-ai/schemastery";
 import { presetUsesLcm } from "../src/preset-selection.js";
+
+/** The service registry host, preferring Cordis's symbol key over the deprecated alias. */
+function servicesOf(ctx) {
+  const key = Context?.services;
+  return (key !== undefined ? ctx?.[key] : undefined) ?? ctx?.reflect;
+}
 
 /** The stock engine this gate evicts from every preset compaction group. */
 const DSH_COMPACTION_BASIC_PACKAGE = "@deepseek-ai/dsh-compaction-basic";
@@ -75,7 +82,7 @@ const LCM_COMPACTION_ROW_NAME = "dsh-lcm";
 /** The row that takes the basic row's place. */
 const LCM_COMPACTION_ROW = Object.freeze({ id: LCM_COMPACTION_ROW_ID, name: LCM_COMPACTION_ROW_NAME });
 
-/** Gate service the four Web preset rows inject (cordis.patch.yml). A preset
+/** Gate service the three shipped Web preset rows inject (cordis.patch.yml). A preset
  *  cannot register until this is provided, so the middleware below is
  *  guaranteed live before any protected preset resolves its config. */
 const LCM_COMPACTION_POLICY_SERVICE = "lcmCompactionPolicy";
@@ -380,7 +387,7 @@ function stalledPresetEntries(loader) {
  */
 async function sweepStalledPresets(ctx) {
   for (let round = 0; round < SWEEP_ROUNDS; round += 1) {
-    const loader = ctx?.reflect?.get?.("loader", false);
+    const loader = servicesOf(ctx)?.get?.("loader");
     if (loader === undefined) return; // host without a Loader service: nothing to sweep
     // Settle BEFORE looking: this entry and the presets it protects are created
     // in the same concurrent batch, so at the moment apply() runs a preset may
@@ -413,7 +420,7 @@ export function _sweepStalledPresetsForTest(ctx) {
 /**
  * @typedef {object} CompactionGateHost
  * @property {(event: string, listener: (fiber: unknown, next: () => unknown) => unknown, options?: { global?: boolean }) => void} [on]
- * @property {{ provide?: (name: string, value: unknown) => void, get?: (name: string, strict?: boolean) => unknown }} [reflect]
+ * @property {{ provide?: (name: string, value: unknown) => void, get?: (name: string) => unknown }} [reflect]
  * @property {{ warn?: (...args: unknown[]) => void }} [logger]
  */
 
@@ -439,7 +446,7 @@ export function registerCompactionGate(ctx) {
     }, { global: true });
   }
   // Publish only after the middleware is registered; the host owns both lifetimes.
-  ctx.reflect?.provide?.(LCM_COMPACTION_POLICY_SERVICE, Object.freeze({ owner: "dsh-lcm", takes: DSH_COMPACTION_BASIC_PACKAGE }));
+  servicesOf(ctx)?.provide?.(LCM_COMPACTION_POLICY_SERVICE, Object.freeze({ owner: "dsh-lcm", takes: DSH_COMPACTION_BASIC_PACKAGE }));
 }
 
 /**
